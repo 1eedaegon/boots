@@ -10,7 +10,10 @@ function App() {
 
   useEffect(() => {
     fetch('/api/health')
-      .then((res) => res.json())
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.json()
+      })
       .then((data) => setHealth(data))
       .catch((err) => setError(err.message))
   }, [])

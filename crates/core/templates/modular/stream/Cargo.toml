@@ -1,0 +1,13 @@
+[package]
+name = "{{project_name}}-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+{{project_name}}-core = { path = "../../core" }
+axum = "0.8.9"
+tokio.workspace = true
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+{{project_name}}-lib = { path = "../../lib" }
+serde_json = "1"

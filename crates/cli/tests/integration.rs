@@ -152,6 +152,7 @@ fn test_lib_generation() {
         !project.join("crates/cli").exists(),
         "cli module should not exist"
     );
+    assert!(!project.join("Dockerfile").exists());
 }
 
 #[test]
@@ -194,7 +195,7 @@ async fn test_service_runtime() {
 
     // Start the server
     let port = 18080u16;
-    let mut server = start_server(&project, "test-runtime", port);
+    let _server = start_server(&project, "test-runtime", port);
 
     // Wait for server to be ready
     let health_url = format!("http://127.0.0.1:{}/health", port);
@@ -210,9 +211,6 @@ async fn test_service_runtime() {
     let metrics_url = format!("http://127.0.0.1:{}/metrics", port);
     let metrics_resp = client.get(&metrics_url).send().await.unwrap();
     assert_eq!(metrics_resp.status(), 200);
-
-    // Cleanup
-    server.kill().ok();
 }
 
 // gRPC Test
@@ -248,9 +246,11 @@ fn test_service_with_grpc() {
         "tonic dependency missing in api"
     );
     assert!(
-        cargo_content.contains("tonic-build"),
-        "tonic-build dependency missing in api"
+        cargo_content.contains("tonic-prost-build"),
+        "tonic-prost-build dependency missing in api"
     );
+    let dockerfile = std::fs::read_to_string(project.join("Dockerfile")).unwrap();
+    assert!(dockerfile.contains("protobuf-compiler"));
 }
 
 #[test]

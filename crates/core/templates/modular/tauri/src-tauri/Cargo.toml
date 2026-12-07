@@ -1,0 +1,15 @@
+[package]
+name = "{{project_name}}-{{component}}"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "{{project_name_snake}}_{{component}}_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+tauri = "2.13"

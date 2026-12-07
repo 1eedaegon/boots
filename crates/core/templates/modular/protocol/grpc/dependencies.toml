@@ -1,0 +1,8 @@
+prost = "0.14.6"
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+
+[build-dependencies]
+prost-build = "0.14.6"
+protoc-bin-vendored = "3.3.0"
+tonic-prost-build = "0.14.9"

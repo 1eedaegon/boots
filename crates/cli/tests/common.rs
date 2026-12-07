@@ -78,8 +78,17 @@ pub fn project_path(temp: &TempProject, name: &str) -> PathBuf {
     temp.path().join(name)
 }
 
-pub fn start_server(project_path: &Path, project_name: &str, port: u16) -> Child {
-    Command::new("cargo")
+pub struct TestServer(Child);
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn start_server(project_path: &Path, project_name: &str, port: u16) -> TestServer {
+    let child = Command::new("cargo")
         .args([
             "run",
             "-p",
@@ -92,7 +101,8 @@ pub fn start_server(project_path: &Path, project_name: &str, port: u16) -> Child
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("Failed to start server")
+        .expect("Failed to start server");
+    TestServer(child)
 }
 
 pub async fn wait_for_server(url: &str, max_wait: Duration) -> bool {
@@ -100,10 +110,10 @@ pub async fn wait_for_server(url: &str, max_wait: Duration) -> bool {
     let start = std::time::Instant::now();
 
     while start.elapsed() < max_wait {
-        if let Ok(resp) = client.get(url).send().await {
-            if resp.status().is_success() {
-                return true;
-            }
+        if let Ok(response) = client.get(url).send().await
+            && response.status().is_success()
+        {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

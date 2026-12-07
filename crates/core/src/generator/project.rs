@@ -109,9 +109,19 @@ impl ProjectGenerator {
         let workflow_dir = path.join(".github/workflows");
         fs::create_dir_all(&workflow_dir)?;
 
+        let mut engine = self.engine.clone();
+        engine.set(
+            "ci_build_dependencies",
+            if self.config.has_grpc {
+                "      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler\n"
+            } else {
+                ""
+            },
+        );
+
         for name in &["build.yml", "test.yml", "release.yml"] {
             if let Some(template) = Templates::get_template(&format!("github/{}", name)) {
-                let content = self.engine.render(&template);
+                let content = engine.render(&template);
                 fs::write(workflow_dir.join(name), content)?;
             }
         }
@@ -119,8 +129,17 @@ impl ProjectGenerator {
     }
 
     fn create_docker(&self, path: &Path) -> Result<()> {
+        if self.config.project_type == ProjectType::Lib {
+            return Ok(());
+        }
         if let Some(template) = Templates::get_template("docker/Dockerfile") {
-            let content = self.engine.render(&template);
+            let mut engine = self.engine.clone();
+            engine.set("docker_build_dependencies", if self.config.has_grpc {
+                "RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*\n"
+            } else {
+                ""
+            });
+            let content = engine.render(&template);
             fs::write(path.join("Dockerfile"), content)?;
         }
 
@@ -241,10 +260,10 @@ impl ProjectGenerator {
             if *module == Module::Persistence {
                 let persistence_deps = match self.config.persistence {
                     Some(PersistenceType::Postgres) => {
-                        r#"sqlx = { version = "0.7", features = ["runtime-tokio", "postgres"] }"#
+                        r#"sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres"] }"#
                     }
                     Some(PersistenceType::Sqlite) => {
-                        r#"sqlx = { version = "0.7", features = ["runtime-tokio", "sqlite"] }"#
+                        r#"sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }"#
                     }
                     _ => "",
                 };
@@ -254,14 +273,15 @@ impl ProjectGenerator {
             if *module == Module::Api && self.config.has_grpc {
                 engine.set(
                     "grpc_deps",
-                    r#"tonic = "0.11"
-prost = "0.12""#,
+                    r#"tonic = "0.14.9"
+tonic-prost = "0.14.9"
+prost = "0.14.6""#,
                 );
                 engine.set(
                     "build_deps",
                     r#"
 [build-dependencies]
-tonic-build = "0.11""#,
+tonic-prost-build = "0.14.9""#,
                 );
             } else {
                 engine.set("grpc_deps", "");
@@ -444,6 +464,10 @@ tonic-build = "0.11""#,
     }
 
     fn create_spa_files(&self, frontend_dir: &Path) -> Result<()> {
+        if let Some(template) = Templates::get_template("frontend/spa/eslint.config.mjs") {
+            fs::write(frontend_dir.join("eslint.config.mjs"), template)?;
+        }
+
         // vite.config.ts
         if let Some(template) = Templates::get_template("frontend/spa/vite.config.ts") {
             fs::write(frontend_dir.join("vite.config.ts"), template)?;
@@ -484,6 +508,10 @@ tonic-build = "0.11""#,
         // next.config.ts
         if let Some(template) = Templates::get_template("frontend/ssr/next.config.ts") {
             fs::write(frontend_dir.join("next.config.ts"), template)?;
+        }
+
+        if let Some(template) = Templates::get_template("frontend/ssr/eslint.config.mjs") {
+            fs::write(frontend_dir.join("eslint.config.mjs"), template)?;
         }
 
         // app directory

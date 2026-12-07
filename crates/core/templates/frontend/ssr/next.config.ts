@@ -6,7 +6,7 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/api/:path*",
-        destination: "http://localhost:8080/:path*",
+        destination: `${process.env.API_ORIGIN ?? "http://127.0.0.1:8080"}/:path*`,
       },
     ];
   },

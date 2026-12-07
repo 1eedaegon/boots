@@ -1,0 +1,10 @@
+[package]
+name = "{{project_name}}-lib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+{{project_name}}-core = { path = "../core" }
+{{graphql_dependency}}

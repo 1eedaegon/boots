@@ -1,0 +1,23 @@
+name: Test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: cargo test
+      - name: Test client frontends
+        run: |
+          for app in apps/client/*; do
+            [ -f "$app/package.json" ] || continue
+            (
+              cd "$app"
+              if [ -f package-lock.json ]; then npm ci; else npm install; fi
+              npm test --if-present
+              npm run build
+            ) || exit
+          done

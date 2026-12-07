@@ -1,13 +1,13 @@
-FROM rust:1.75-slim as builder
+FROM rust:slim-trixie AS builder
 
 WORKDIR /app
 COPY . .
 
-RUN cargo build --release -p {{project_name}}-cli
+{{docker_build_dependencies}}RUN cargo build --release -p {{project_name}}-cli
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/{{project_name}} /usr/local/bin/{{project_name}}
 

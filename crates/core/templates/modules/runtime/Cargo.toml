@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 {{project_name}}-api = { path = "../api" }
 anyhow.workspace = true
-axum = "0.7"
+axum = "0.8.9"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

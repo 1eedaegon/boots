@@ -1,3 +1,6 @@
+mod doctor;
+mod modular;
+
 use anyhow::Result;
 use boots_core::{ProjectGenerator, ProjectType, parse_options};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -10,6 +13,8 @@ const LONG_ABOUT: &str = "A CLI tool for bootstrapping modular Rust project stru
 fn examples(prefix: &str) -> String {
     format!(
         "Examples:\n  \
+        {prefix} init my-app --server api,stream --web vite\n  \
+        {prefix} doctor\n  \
         {prefix} service my-api --options postgres,grpc\n  \
         {prefix} cli my-tool --options client\n  \
         {prefix} lib my-crate"
@@ -26,6 +31,23 @@ struct Cli {
 
 #[derive(Subcommand, Clone)]
 enum Commands {
+    /// Create a modular workspace with selected components.
+    Init(modular::Init),
+    /// Show disk usage for directories below the current directory.
+    Doctor,
+    /// Show configured targets and local build support.
+    Status,
+    /// Preview component build readiness.
+    Plan(modular::Build),
+    /// Build components in a modular workspace.
+    Build(modular::Build),
+    /// Run the modular workspace's Rust and frontend tests.
+    Test {
+        /// Include native Rust tests for generated Tauri packages.
+        #[arg(long)]
+        native: bool,
+    },
+
     /// Create a full-stack service project
     #[command(
         long_about = "Creates a service project with the following modules:\n  \
@@ -123,6 +145,12 @@ fn main() -> Result<()> {
     };
 
     let config = match cli.command {
+        Commands::Init(options) => return options.run(),
+        Commands::Doctor => return doctor::run(&env::current_dir()?),
+        Commands::Status => return modular::status(),
+        Commands::Plan(options) => return options.run(true),
+        Commands::Build(options) => return options.run(false),
+        Commands::Test { native } => return modular::test(native),
         Commands::Service { name, options } => {
             parse_options(ProjectType::Service, &name, options.as_deref())?
         }

@@ -10,16 +10,16 @@ pub fn create_router() -> Router {
         .route("/health", get(handlers::health))
         // Posts
         .route("/posts", get(handlers::list_posts).post(handlers::create_post))
-        .route("/posts/:id", get(handlers::get_post))
-        .route("/posts/:id", put(handlers::update_post))
-        .route("/posts/:id", delete(handlers::delete_post))
+        .route("/posts/{id}", get(handlers::get_post))
+        .route("/posts/{id}", put(handlers::update_post))
+        .route("/posts/{id}", delete(handlers::delete_post))
         // Comments
         .route(
-            "/posts/:id/comments",
+            "/posts/{id}/comments",
             get(handlers::list_comments).post(handlers::create_comment),
         )
-        .route("/comments/:id", put(handlers::update_comment))
-        .route("/comments/:id", delete(handlers::delete_comment))
+        .route("/comments/{id}", put(handlers::update_comment))
+        .route("/comments/{id}", delete(handlers::delete_comment))
         // Auth
         .route("/auth/login", post(handlers::login))
         .route("/auth/logout", post(handlers::logout))

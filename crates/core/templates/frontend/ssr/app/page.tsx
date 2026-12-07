@@ -1,9 +1,10 @@
 async function getHealth() {
   try {
-    const res = await fetch("http://localhost:8080/health", {
+    const api = process.env.API_ORIGIN ?? "http://127.0.0.1:8080";
+    const res = await fetch(new URL("/health", api), {
       cache: "no-store",
     });
-    return res.json();
+    return res.ok ? await res.json() : null;
   } catch {
     return null;
   }

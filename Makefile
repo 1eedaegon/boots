@@ -9,7 +9,7 @@ test-unit:
 	cargo test --lib --all
 
 test-integration:
-	cargo test --test integration -- --test-threads=1
+	cargo test --test integration --test modular -- --test-threads=1
 
 run:
 	cargo run -p boots -- --help

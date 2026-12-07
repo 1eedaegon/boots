@@ -17,7 +17,7 @@ pub enum PersistenceType {
 pub enum FrontendType {
     /// SPA: React + Vite, served by Nginx
     Spa,
-    /// SSR: Next.js 15 with App Router
+    /// SSR: Next.js with App Router
     Ssr,
 }
 

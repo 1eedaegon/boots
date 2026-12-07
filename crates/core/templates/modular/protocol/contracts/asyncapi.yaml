@@ -1,0 +1,41 @@
+asyncapi: 3.1.0
+info:
+  title: {{project_name}} Stream
+  version: 1.0.0
+channels:
+  events:
+    address: /events
+    description: Live server-sent events. The published SSE event carries JSON in its data field.
+    messages:
+      published:
+        $ref: '#/components/messages/Published'
+      lagged:
+        $ref: '#/components/messages/Lagged'
+operations:
+  sendPublished:
+    action: send
+    channel:
+      $ref: '#/channels/events'
+    messages:
+      - $ref: '#/channels/events/messages/published'
+  sendLagged:
+    action: send
+    channel:
+      $ref: '#/channels/events'
+    messages:
+      - $ref: '#/channels/events/messages/lagged'
+components:
+  messages:
+    Published:
+      name: published
+      contentType: application/json
+      payload:
+        schemaFormat: 'application/schema+json;version=draft-07'
+        schema:
+          $ref: './event.schema.json'
+    Lagged:
+      name: lagged
+      description: The subscriber fell behind and missed events.
+      contentType: application/json
+      payload:
+        $ref: '#/components/messages/Published/payload'
