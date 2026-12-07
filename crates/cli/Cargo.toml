@@ -24,7 +24,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-boots-core = { version = "0.2.0", path = "../core" }
+boots-core = { version = "0.2.1", path = "../core" }
 clap.workspace = true
 
 [dev-dependencies]

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/1eedaegon/boots/compare/boots-v0.2.0...boots-v0.2.1) - 2026-12-07
+
+### Added
+
+- bootstrap modular workspaces and shared API contracts
+
+### Other
+
+- trim boilerplate and document the actual sample routes
+- streamline docs and update build tooling
+
 ## [0.2.0](https://github.com/1eedaegon/boots/compare/boots-v0.1.4...boots-v0.2.0) - 2026-01-20
 
 ### Added
