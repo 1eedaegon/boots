@@ -137,7 +137,7 @@ jobs:
         working-directory: e2e
         run: npx playwright test
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: playwright-report

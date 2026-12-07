@@ -4,41 +4,35 @@ on:
   push:
     branches: [main]
   pull_request:
-  release:
-    types: [created]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 1. Lint & Format
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-  # 2. Test
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Run tests
-        run: cargo test --all-features
+        run: cargo test --locked --workspace --all-features
 
-  # 3. Build matrix (실패해도 계속 진행)
   build:
     needs: [lint, test]
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -46,10 +40,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             name: linux-x64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             name: linux-arm64
-            cross: true
           - os: macos-latest # Apple Silicon runner
             target: aarch64-apple-darwin
             name: macos-arm64
@@ -58,25 +51,17 @@ jobs:
             name: windows-x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ${{ matrix.target }}
-
-      - name: Install cross-compilation tools (Linux ARM)
-        if: matrix.cross == true
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Add target
         run: rustup target add ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross == true && 'aarch64-linux-gnu-gcc' || '' }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
@@ -96,14 +81,14 @@ jobs:
           (Get-FileHash boots-${{ matrix.name }}.zip -Algorithm SHA256).Hash | Out-File -Encoding ASCII boots-${{ matrix.name }}.zip.sha256
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: boots-${{ matrix.name }}
           path: |
             boots-${{ matrix.name }}.*
+          if-no-files-found: error
           retention-days: 7
 
-  # 4. crates.io Release + GitHub Release (main 브랜치만)
   release:
     needs: build
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
@@ -112,48 +97,37 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
 
       # Download artifacts from build job
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
-          path: artifacts
+          pattern: boots-*
+          path: release
+          merge-multiple: true
 
-      # Prepare binaries
-      - name: Prepare release files
-        run: |
-          mkdir -p release
-          find artifacts -name 'boots-*' -type f -exec cp {} release/ \;
-          ls -lah release/
-
-      # Create checksums
       - name: Create checksums
-        run: |
-          cd release
-          shasum -a 256 boots-*.tar.gz boots-*.zip > checksums.txt || true
-          cat checksums.txt
+        working-directory: release
+        run: sha256sum boots-*.tar.gz boots-*.zip > checksums.txt
 
-      # Run release-plz (creates tag and release)
       - name: Run release-plz
         id: release-plz
-        uses: MarcoIeni/release-plz-action@v0.5
+        uses: MarcoIeni/release-plz-action@v0.5.149
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
-      # Upload binaries to the release created by release-plz
-      - name: Upload binaries to release
+      - name: Upload binaries to the CLI release
         if: steps.release-plz.outputs.releases_created == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: |
-          # Get the latest release tag
-          TAG=$(git describe --tags --abbrev=0)
-          echo "Uploading to release $TAG"
-
-          # Upload all files in release/ directory
-          gh release upload "$TAG" release/* --clobber
+          tag=$(jq -r '.[] | select(.package_name == "boots") | .tag' <<< "$RELEASES")
+          if [[ -n "$tag" ]]; then
+            gh release upload --clobber "$tag" release/*
+          fi

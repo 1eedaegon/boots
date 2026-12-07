@@ -12,7 +12,7 @@ test-integration:
 	cargo test --test integration --test modular -- --test-threads=1
 
 run:
-	cargo run -p boots -- --help
+	cargo run -p boots --bin boots -- --help
 
 fmt:
 	cargo fmt --all

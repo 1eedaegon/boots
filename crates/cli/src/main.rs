@@ -6,24 +6,17 @@ use boots_core::{ProjectGenerator, ProjectType, parse_options};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::env;
 
-const ABOUT: &str = "Bootstrap modular Rust projects";
-const LONG_ABOUT: &str = "A CLI tool for bootstrapping modular Rust project structures.\n\n\
-    Creates workspace-based projects with optional modules like API, runtime, persistence, and more.";
-
 fn examples(prefix: &str) -> String {
-    format!(
-        "Examples:\n  \
-        {prefix} init my-app --server api,stream --web vite\n  \
-        {prefix} doctor\n  \
-        {prefix} service my-api --options postgres,grpc\n  \
-        {prefix} cli my-tool --options client\n  \
-        {prefix} lib my-crate"
-    )
+    format!("Example: {prefix} init my-app --server api,stream,grpc,graphql --web vite")
 }
 
 #[derive(Parser)]
 #[command(name = "boots", bin_name = "boots")]
-#[command(author, version, about = ABOUT, long_about = LONG_ABOUT)]
+#[command(
+    author,
+    version,
+    about = "Scaffold, build, and test modular Rust workspaces"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -48,73 +41,43 @@ enum Commands {
         native: bool,
     },
 
-    /// Create a full-stack service project
-    #[command(
-        long_about = "Creates a service project with the following modules:\n  \
-        - core: Business logic and domain types\n  \
-        - api: HTTP/gRPC handlers and routes\n  \
-        - runtime: Server startup and configuration\n  \
-        - cli: Command-line interface\n  \
-        - persistence: Database access layer"
-    )]
+    /// Create a service from the service preset
     Service {
-        /// Project name (e.g., my-api, user-service)
+        /// Project name
         #[arg(value_name = "NAME")]
         name: String,
 
-        /// Comma-separated options: postgres, sqlite, grpc, http
+        /// Options: postgres, sqlite, grpc, http, fe:spa, fe:ssr
         #[arg(short, long, value_name = "OPTIONS")]
-        #[arg(help = "Additional features [possible: postgres, sqlite, grpc, http]")]
         options: Option<String>,
     },
 
-    /// Create a CLI application project
-    #[command(long_about = "Creates a CLI project with the following modules:\n  \
-        - core: Business logic and domain types\n  \
-        - cli: Command-line interface\n\n\
-        Optional modules via --options:\n  \
-        - client: HTTP client for external APIs\n  \
-        - persistence: Local data storage")]
+    /// Create a project from the CLI preset
     Cli {
-        /// Project name (e.g., my-tool, file-processor)
+        /// Project name
         #[arg(value_name = "NAME")]
         name: String,
 
-        /// Comma-separated options: client, persistence
+        /// Options: client, persistence
         #[arg(short, long, value_name = "OPTIONS")]
-        #[arg(help = "Additional features [possible: client, persistence]")]
         options: Option<String>,
     },
 
-    /// Create a library crate project
-    #[command(long_about = "Creates a minimal library project with:\n  \
-        - core: Library code with examples\n  \
-        - Basic documentation setup\n  \
-        - Example usage files")]
+    /// Create a project from the library preset
     Lib {
-        /// Library name (e.g., my-lib, utils)
+        /// Library name
         #[arg(value_name = "NAME")]
         name: String,
     },
 
-    /// Create a sample board application with RBAC
-    #[command(
-        long_about = "Creates a full-stack board (게시판) sample project with:\n  \
-        - Role-based access control (Admin, Writer, Reader)\n  \
-        - Posts: Writer/Admin can edit own/all posts\n  \
-        - Comments: Reader/Admin can edit own/all comments\n  \
-        - File upload with image preview\n  \
-        - E2E tests with Playwright\n  \
-        - PostgreSQL + MinIO (S3) + React SPA"
-    )]
+    /// Generate the sample board application
     Sample {
-        /// Project name (e.g., my-board, community)
+        /// Project name
         #[arg(value_name = "NAME")]
         name: String,
 
-        /// Options (use 'sample' to create full board project)
+        /// Comma-separated sample options
         #[arg(short, long, value_name = "OPTIONS")]
-        #[arg(help = "Use 'sample' to create full board project (ignores other options)")]
         options: Option<String>,
     },
 }

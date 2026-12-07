@@ -1,6 +1,6 @@
 [workspace]
-resolver = "2"
-members = ["crates/core","crates/cli"]
+resolver = "3"
+members = ["crates/core", "crates/cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -9,18 +9,15 @@ authors = ["1eedaegon"]
 description = "Rust template generator for modular architectures(monorepo)"
 license = "MIT"
 repository = "https://github.com/1eedaegon/boots"
-homepage = "https://github.com/1eedaegon/boots"
 documentation = "https://github.com/1eedaegon/boots"
-readme = "README.md"
 keywords = ["bootstrap", "template", "generator", "cargo", "monorepo"]
 categories = ["development-tools"]
-rust-version = "1.90"
-
+rust-version = "1.100"
 
 [workspace.dependencies]
-anyhow = "1.0.100"
-thiserror = "1"
-toml_edit = "0.23.6"
-serde = "1.0.228"
-serde_json = "1"
-clap = { version = "4.5.48", features = ["derive"] }
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+toml_edit = "0.25.21"
+serde = "1.0.229"
+serde_json = "1.0.157"
+clap = { version = "4.6.10", features = ["derive"] }
