@@ -1,6 +1,6 @@
 # {{project_name}}
 
-Generated with [Boots](https://github.com/1eedaegon/boots). Use Rust stable.
+Rust stable.
 
 ```sh
 cargo build

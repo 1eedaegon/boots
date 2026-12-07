@@ -7,8 +7,9 @@ boots build
 boots test
 ```
 
-Configure targets in `boots.toml`. Add integration tests in `tests/tests/` and use `boots test --native` to include native Tauri Rust tests.
-
-For an API workspace, run `cargo run -p {{project_name}}-api`. The listener defaults to port 8080. Optional adapters expose `/events`, `/graphql`, and the gRPC service in `crates/server/api/proto/service.proto`. See `contracts/` for the HTTP and event schemas.
-
-Run `npm install && npm run dev` from a generated client directory. Native builds use the target platform's SDK.
+- Targets: `boots.toml`
+- Integration tests: `tests/tests/`
+- Native Tauri tests: `boots test --native`
+- API: `cargo run -p {{project_name}}-api` (port 8080, if selected)
+- API and event schemas: `contracts/`
+- Frontend dev server: `npm install && npm run dev` from the app directory

@@ -1,92 +1,21 @@
-# Architecture
+# Board layout
 
-## Layer Structure
+| Path | Contents |
+| --- | --- |
+| `frontend/` | React app |
+| `crates/api/` | Axum routes and sample handlers |
+| `crates/runtime/` | HTTP server |
+| `crates/core/src/board/` | Models and permission checks |
+| `crates/persistence/` | Store scaffold and migration directory |
+| `docker-compose.yml` | PostgreSQL, MinIO, API, and frontend services |
+| `e2e/` | Playwright fixtures and test cases |
 
-```
-┌─────────────────────────────────────────┐
-│            Frontend (React)             │
-├─────────────────────────────────────────┤
-│              API (Axum)                 │
-│  ┌─────────────────────────────────┐   │
-│  │  Routes → Handlers → Services    │   │
-│  └─────────────────────────────────┘   │
-├─────────────────────────────────────────┤
-│              Core (Domain)              │
-│  ┌─────────────────────────────────┐   │
-│  │  Models, Permissions, Validation │   │
-│  └─────────────────────────────────┘   │
-├─────────────────────────────────────────┤
-│           Persistence (SQLx)            │
-│  ┌─────────────────────────────────┐   │
-│  │   Repositories, Migrations       │   │
-│  └─────────────────────────────────┘   │
-├─────────────────────────────────────────┤
-│       Infrastructure (S3, etc.)         │
-└─────────────────────────────────────────┘
-```
+The domain permission functions are separate from the HTTP handlers.
 
-## Permission Flow
-
-```
-Request
-   │
-   ▼
-┌──────────────┐
-│ Auth Guard   │ ─── Token invalid ───► 401 Unauthorized
-└──────────────┘
-   │
-   ▼ (Extract User + Role)
-┌──────────────┐
-│ Permission   │ ─── No permission ───► 403 Forbidden
-│ Middleware   │
-└──────────────┘
-   │
-   ▼
-┌──────────────┐
-│ Handler      │ ─► Business logic
-└──────────────┘
-```
-
-## File Upload Flow
-
-```
-1. Client: POST /api/files/presign
-   │
-   ▼
-2. Server: Generate presigned URL & return
-   │
-   ▼
-3. Client: PUT presigned_url (direct upload to S3)
-   │
-   ▼
-4. Client: POST /api/posts (with file_keys)
-   │
-   ▼
-5. Server: Save file metadata
-```
-
-## Data Model
-
-```
-User ─────────┬────────── Post
-  │           │             │
-  │ author_id │             │ post_id
-  │           │             │
-  └───────────┼─────────────┤
-              │             │
-              ▼             ▼
-           Comment ◄─────── FileAttachment
-```
-
-## Permission Matrix
-
-| Resource | Action | Admin | Writer | Reader |
-|----------|--------|-------|--------|--------|
-| Post | View | ✓ | ✓ | ✓ |
-| Post | Create | ✓ | ✓ | ✗ |
-| Post | Edit | ✓ | Own only | ✗ |
-| Post | Delete | ✓ | Own only | ✗ |
-| Comment | View | ✓ | ✓ | ✓ |
-| Comment | Create | ✓ | ✓ | ✓ |
-| Comment | Edit | ✓ | ✗ | Own only |
-| Comment | Delete | ✓ | ✗ | Own only |
+| Operation | Admin | Writer | Reader |
+| --- | --- | --- | --- |
+| Create post | Yes | Yes | No |
+| Edit or delete post | Any | Own | No |
+| Create comment | Yes | Yes | Yes |
+| Edit or delete comment | Any | No | Own |
+| Delete file | Any | Own | Own |
