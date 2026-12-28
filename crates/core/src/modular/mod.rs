@@ -5,7 +5,7 @@ mod flow;
 mod generate;
 mod plan;
 
-pub use deploy::{Backend, Deployment, deploy};
+pub use deploy::{Backend, Deployment, POSTGRES_VERSIONS, deploy};
 pub use dev::{Clients, check, dev};
 pub use execute::{build, test};
 pub use generate::generate;
@@ -41,6 +41,12 @@ pub struct Workspace {
     pub cli: bool,
     pub lib: bool,
     pub targets: Vec<String>,
+    /// The major version of PostgreSQL the app is deployed with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<u8>,
+    /// Where `boots deploy` puts the app unless told otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<Backend>,
 }
 
 impl Default for Workspace {
@@ -59,6 +65,8 @@ impl Default for Workspace {
             cli: false,
             lib: false,
             targets: Vec::new(),
+            postgres: None,
+            deploy: None,
         }
     }
 }
@@ -159,6 +167,19 @@ impl Workspace {
         ensure!(
             !self.flow || !matches!(self.web, Some(Web::Nextjs)),
             "The flow server goes with --web vite, which the desktop and mobile apps share"
+        );
+        if let Some(version) = self.postgres {
+            ensure!(self.flow, "Only the flow server has a PostgreSQL version");
+            ensure!(
+                POSTGRES_VERSIONS.contains(&version),
+                "PostgreSQL {version} is not one of {} to {}",
+                POSTGRES_VERSIONS.start(),
+                POSTGRES_VERSIONS.end()
+            );
+        }
+        ensure!(
+            self.deploy.is_none() || self.api,
+            "Deploying requires the API component"
         );
         Ok(())
     }

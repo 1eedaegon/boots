@@ -12,6 +12,9 @@ pub fn generate(base: &Path, config: &Workspace) -> Result<PathBuf> {
         web: config
             .web
             .or((config.flow && (config.desktop || config.mobile)).then_some(Web::Vite)),
+        postgres: config
+            .postgres
+            .or(config.flow.then_some(super::deploy::POSTGRES_DEFAULT)),
         ..config.clone()
     };
     let root = base.join(&config.name);

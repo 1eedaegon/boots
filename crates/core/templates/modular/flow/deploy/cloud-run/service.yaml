@@ -1,0 +1,47 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: {{deployment_name}}
+  annotations:
+    # Anyone may reach it: the app itself asks who they are.
+    run.googleapis.com/invoker-iam-disabled: "true"
+spec:
+  template:
+    metadata:
+      annotations:
+        # The server works on after it has answered: calls to other services, retries, timers.
+        run.googleapis.com/cpu-throttling: "false"
+        # 0 costs nothing while nobody uses the app, but then waits that run out and flows that
+        # run `every` so often go on only with the next request. 1 keeps an instance running.
+        autoscaling.knative.dev/minScale: "0"
+        # Each instance opens up to 10 connections: 5 of them need 50 of the database.
+        autoscaling.knative.dev/maxScale: "5"
+        # For Cloud SQL, with DATABASE_URL postgres://USER:PASSWORD@localhost/DB?host=/cloudsql/PROJECT:REGION:INSTANCE
+        # run.googleapis.com/cloudsql-instances: PROJECT:REGION:INSTANCE
+    spec:
+      containers:
+        - image: {{image_placeholder}}
+          ports:
+            - containerPort: 8080
+          # From Secret Manager; the service account needs the role Secret Manager Secret Accessor.
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{deployment_name}}-database-url
+                  key: latest
+            - name: APP_TOKEN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{deployment_name}}-token-key
+                  key: latest
+            # The first admin, as email:password.
+            # - name: APP_ADMIN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: {{deployment_name}}-admin
+            #       key: latest
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080

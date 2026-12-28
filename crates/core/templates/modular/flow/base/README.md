@@ -24,8 +24,15 @@ What the app is stands in `crates/core/app.yaml`; `AGENTS.md` says how to write 
 
 ## Shipping
 
-- Server and web app: one image, `boots deploy --backend compose` (or `helm`, `kustomize`). Compose reads
-  `deploy/.env`; on Kubernetes put the settings in a secret: `kubectl create secret generic {{project_name}}-env --from-env-file=deploy/.env`.
+- Server and web app are one image. `boots deploy --backend` says where to; `deploy` in `boots.toml` is used if it is left out.
+  - `compose`: containers on one machine, with PostgreSQL. It reads `deploy/.env`.
+  - `helm`, `kustomize`: containers on Kubernetes. Put the settings in a secret: `kubectl create secret generic {{project_name}}-env --from-env-file=deploy/.env`.
+  - `cloud-run`: serverless on Google Cloud, over a database of yours. Put the settings in Secret Manager under the names in
+    `deploy/cloud-run/service.yaml`, and build for x86: `boots build --component api --output image --target x86_64-unknown-linux-gnu`.
+    Anyone on the internet can reach it and sign up; `signup: closed` in `app.yaml` leaves that to admins.
+    With `minScale: "0"` waits that run out and `every` flows go on only with the next request.
+- `postgres` in `boots.toml` is the major version Compose runs (15 to 19). To change it once there is data, save the data with
+  `pg_dumpall` first: PostgreSQL does not read that of another major version.
 - Desktop and mobile: set the server's address in `apps/client/web/.env.native`, then `boots build --component desktop --release`.
 
 When a step is left half done and nobody can tell how it stands, the event `run.stuck` says so: look for it at

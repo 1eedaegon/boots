@@ -1,6 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use boots_core::modular::{
-    self, Backend, Clients, Deployment, Executor, Output, Profile, Request, Web, Workspace,
+    self, Backend, Clients, Deployment, Executor, Output, POSTGRES_VERSIONS, Profile, Request, Web,
+    Workspace,
 };
 use clap::{Args, ValueEnum};
 use std::{env, path::PathBuf};
@@ -47,6 +48,23 @@ pub struct Init {
     /// Default build targets, as Rust triples or host, ios and android.
     #[arg(long, value_delimiter = ',')]
     target: Vec<String>,
+    #[command(flatten)]
+    place: Place,
+}
+
+/// What the app runs on, kept in boots.toml.
+#[derive(Debug, Clone, Args)]
+struct Place {
+    /// Major version of PostgreSQL, 15 to 19 (18 if left out).
+    #[arg(long, value_name = "VERSION", value_parser = clap::value_parser!(u8).range(postgres_range()))]
+    postgres: Option<u8>,
+    /// Where `boots deploy` puts the app: containers or serverless.
+    #[arg(long, value_enum, value_name = "BACKEND")]
+    deploy: Option<DeployBackend>,
+}
+
+fn postgres_range() -> std::ops::RangeInclusive<i64> {
+    i64::from(*POSTGRES_VERSIONS.start())..=i64::from(*POSTGRES_VERSIONS.end())
 }
 
 impl Init {
@@ -67,6 +85,8 @@ impl Init {
             cli: self.cli,
             lib: self.lib,
             targets: self.target,
+            postgres: self.place.postgres,
+            deploy: self.place.deploy.map(Backend::from),
             ..Workspace::default()
         };
         let root = modular::generate(&env::current_dir()?, &config)?;
@@ -79,6 +99,8 @@ impl Init {
 pub struct App {
     /// Project directory name.
     name: String,
+    #[command(flatten)]
+    place: Place,
 }
 
 impl App {
@@ -93,6 +115,7 @@ impl App {
             cli: false,
             lib: false,
             target: Vec::new(),
+            place: self.place,
         }
         .run()
     }
@@ -213,19 +236,43 @@ pub fn test(native: bool) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum DeployBackend {
-    Helm,
+    /// Containers on one machine, built here, with PostgreSQL.
     #[value(alias = "dockercompose", alias = "docker-compose")]
     Compose,
+    /// Containers on Kubernetes, as a Helm release.
+    Helm,
+    /// Containers on Kubernetes, with kubectl.
     Kustomize,
+    /// No container: a Linux binary as a user service.
     Systemd,
+    /// Serverless: Google Cloud Run, nothing to pay while nobody uses it.
+    CloudRun,
 }
+
+impl From<DeployBackend> for Backend {
+    fn from(backend: DeployBackend) -> Self {
+        match backend {
+            DeployBackend::Compose => Self::Compose,
+            DeployBackend::Helm => Self::Helm,
+            DeployBackend::Kustomize => Self::Kustomize,
+            DeployBackend::Systemd => Self::Systemd,
+            DeployBackend::CloudRun => Self::CloudRun,
+        }
+    }
+}
+
+const WHERE_TO: &str =
+    "Say where to with --backend, or once and for all with `deploy = \"...\"` in boots.toml:
+  container    compose, helm, kustomize
+  serverless   cloud-run
+  neither      systemd";
 
 #[derive(Debug, Clone, Args)]
 pub struct Deploy {
-    /// Deployment backend.
-    #[arg(long)]
-    backend: DeployBackend,
-    /// Registry image for Helm or Kustomize.
+    /// Where to; `deploy` in boots.toml if left out.
+    #[arg(long, value_enum)]
+    backend: Option<DeployBackend>,
+    /// Registry image for Helm, Kustomize or Cloud Run.
     #[arg(long)]
     image: Option<String>,
     /// Kubernetes namespace.
@@ -234,6 +281,12 @@ pub struct Deploy {
     /// Kubernetes context.
     #[arg(long)]
     context: Option<String>,
+    /// Google Cloud region for Cloud Run.
+    #[arg(long)]
+    region: Option<String>,
+    /// Google Cloud project for Cloud Run.
+    #[arg(long)]
+    project: Option<String>,
     /// Linux API binary for systemd. Relative paths use the workspace root.
     #[arg(long)]
     binary: Option<PathBuf>,
@@ -245,19 +298,17 @@ pub struct Deploy {
 impl Deploy {
     pub fn run(self) -> Result<()> {
         let (root, config) = Workspace::load(&env::current_dir()?)?;
+        let backend = self.backend.map(Backend::from).or(config.deploy);
         modular::deploy(
             &root,
             &config,
             &Deployment {
-                backend: match self.backend {
-                    DeployBackend::Helm => Backend::Helm,
-                    DeployBackend::Compose => Backend::Compose,
-                    DeployBackend::Kustomize => Backend::Kustomize,
-                    DeployBackend::Systemd => Backend::Systemd,
-                },
+                backend: backend.context(WHERE_TO)?,
                 image: self.image,
                 namespace: self.namespace,
                 context: self.context,
+                region: self.region,
+                project: self.project,
                 binary: self.binary,
                 dry_run: self.dry_run,
             },

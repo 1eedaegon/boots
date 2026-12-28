@@ -69,9 +69,10 @@ boots deploy --backend compose --dry-run
 boots deploy --backend helm --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
 boots deploy --backend kustomize --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
 boots deploy --backend systemd --binary target/x86_64-unknown-linux-gnu/release/my-app-api --dry-run
+boots deploy --backend cloud-run --image docker.io/org/my-app-api:v1 --region europe-west1 --dry-run
 ```
 
-Remove `--dry-run` to deploy. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
+Remove `--dry-run` to deploy. Compose, Helm and Kustomize run containers; Cloud Run is serverless. `boots app NAME --deploy cloud-run --postgres 17` chooses both when the app is made and keeps them in `boots.toml`, so that `boots deploy` needs no `--backend`. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
 
 ## Checks
 
