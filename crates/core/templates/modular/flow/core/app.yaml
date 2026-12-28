@@ -1,0 +1,15 @@
+name: {{project_name}}
+
+records:
+  note:
+    fields: { title: text(200)!, body: text, summary: text ro }
+    crud: customer
+
+flows:
+  summarize:
+    on: POST /note/{id}/summarize
+    as: customer
+    about: note
+    steps:
+      ask: { call: true }
+      save: { after: ask }

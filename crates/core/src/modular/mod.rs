@@ -1,9 +1,12 @@
 mod deploy;
+mod dev;
 mod execute;
+mod flow;
 mod generate;
 mod plan;
 
 pub use deploy::{Backend, Deployment, deploy};
+pub use dev::{Clients, check, dev};
 pub use execute::{build, test};
 pub use generate::generate;
 pub use plan::{Executor, Output, Profile, Request, show_plan, status};
@@ -27,6 +30,8 @@ pub struct Workspace {
     pub version: u8,
     pub name: String,
     pub api: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flow: bool,
     pub stream: bool,
     pub grpc: bool,
     pub graphql: bool,
@@ -44,6 +49,7 @@ impl Default for Workspace {
             version: 1,
             name: String::new(),
             api: false,
+            flow: false,
             stream: false,
             grpc: false,
             graphql: false,
@@ -144,6 +150,15 @@ impl Workspace {
         ensure!(
             !self.stream || self.api,
             "The stream component requires api"
+        );
+        ensure!(!self.flow || self.api, "The flow component requires api");
+        ensure!(
+            !self.flow || !(self.stream || self.grpc || self.graphql || self.cli || self.lib),
+            "The flow server stands alone: leave out stream, grpc, graphql, --cli and --lib"
+        );
+        ensure!(
+            !self.flow || !matches!(self.web, Some(Web::Nextjs)),
+            "The flow server goes with --web vite, which the desktop and mobile apps share"
         );
         Ok(())
     }

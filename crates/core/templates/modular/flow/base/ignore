@@ -1,0 +1,6 @@
+# Kept out of searches: nothing here is to be read or changed by hand.
+/crates/flow/
+/apps/client/*/src-tauri/icons/
+/apps/client/*/src-tauri/gen/
+Cargo.lock
+package-lock.json

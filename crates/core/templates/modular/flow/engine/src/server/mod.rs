@@ -1,0 +1,250 @@
+//! The app over HTTP: sign-in, records, flows, what outside services send, and
+//! the web build if there is one.
+
+mod auth;
+mod http;
+mod postgres;
+mod schema;
+mod signed;
+mod tester;
+
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::HeaderMap;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use crate::app::App;
+use crate::engine::{Caller, Engine, Fault};
+use crate::store::{Key, Memory, Store, StoreError};
+use crate::tx::Tx;
+use auth::Auth;
+use postgres::Postgres;
+pub use tester::{Answer, Client, Tester};
+
+/// How often due runs are looked for: those a crash cut short, waits that ran
+/// out, flows that run `every` so often.
+const SWEEP: Duration = Duration::from_secs(1);
+/// How long requests under way have when the process is told to stop.
+const LAST_WORDS: Duration = Duration::from_secs(10);
+/// The shortest key tokens may be signed with.
+const SHORTEST_KEY: usize = 32;
+
+type Outcome<T> = Result<T, String>;
+
+/// Runs the app as its arguments say: `check` tells the problems of `app.yaml`,
+/// `types [file]` and `openapi [file]` write what clients need, and nothing serves.
+pub fn main(app: App) -> ExitCode {
+    main_with(app, |_| Router::new())
+}
+
+/// The running app, for routes of your own to ask who calls them.
+#[derive(Clone)]
+pub struct Server(Arc<Auth>);
+
+impl Server {
+    /// Who sent a request with `headers`, or an answer that turns it away.
+    pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
+        self.0.caller(headers).await
+    }
+}
+
+/// The same, with routes of the app's own next to those of `app.yaml`. Anyone
+/// may call them: each has to ask `Server::caller` first unless it is public.
+pub fn main_with(app: App, routes: impl FnOnce(Server) -> Router) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match args.as_slice() {
+        [] | ["serve"] => serve(app, routes),
+        ["check"] => app.check().map(|spec| println!("app.yaml is sound: {} flows", spec.flows.len())).map_err(told),
+        ["types", file @ ..] => app.check().map_err(told).and_then(|spec| write(file, schema::typescript(&spec))),
+        ["openapi", file @ ..] => {
+            app.check().map_err(told).and_then(|spec| write(file, format!("{:#}\n", schema::openapi(&spec))))
+        }
+        _ => Err("usage: [serve | check | types [file] | openapi [file]]".to_owned()),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn told(problems: Vec<String>) -> String {
+    format!("app.yaml does not stand:\n  {}", problems.join("\n  "))
+}
+
+/// Writes `text` to the file named, if it says something else, or prints it.
+fn write(file: &[&str], text: String) -> Outcome<()> {
+    let Some(file) = file.first() else {
+        print!("{text}");
+        return Ok(());
+    };
+    if std::fs::read_to_string(file).is_ok_and(|was| was == text) {
+        return Ok(());
+    }
+    std::fs::write(file, text).map_err(|error| format!("{file}: {error}"))
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn serve(app: App, routes: impl FnOnce(Server) -> Router) -> Outcome<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let address = var("BIND_ADDRESS").unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+        let address: SocketAddr =
+            address.parse().map_err(|_| format!("BIND_ADDRESS: `{address}` is not an address such as 0.0.0.0:8080"))?;
+        let (store, file) = store().await?;
+        let key = token_key(address, &store).await?;
+        let hooks = app.hooks.clone();
+        let engine = Engine::new(app, store).map_err(told)?;
+        let auth = Arc::new(Auth::new(Arc::clone(&engine), key));
+        if let Some(admin) = var("APP_ADMIN") {
+            let (email, password) = admin.split_once(':').ok_or("APP_ADMIN is written `email:password`")?;
+            auth.ensure_admin(email, password).await.map_err(|fault| format!("APP_ADMIN: {}", fault.message))?;
+        }
+        let own = routes(Server(Arc::clone(&auth)));
+        let router = http::router(Arc::clone(&engine), auth, hooks, own);
+        let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address}: {error}"))?;
+        eprintln!("listening on http://{address}");
+        tokio::spawn(look_after(Arc::clone(&engine), file.clone()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(async move {
+            let ending = async {
+                let _ = stopped.await;
+            };
+            axum::serve(listener, router).with_graceful_shutdown(ending).await
+        });
+        told_to_stop().await;
+        let _ = stop.send(());
+        engine.lives.stop();
+        // A call cut short is made again under the same key by the process that
+        // takes it up.
+        let last = async {
+            let _ = serving.await;
+            engine.quiet().await;
+        };
+        let _ = tokio::time::timeout(LAST_WORDS, last).await;
+        file.map_or(Ok(()), |file| file.save())
+    })
+}
+
+/// Looks for due runs, and writes down what a file is to hold, now and then.
+async fn look_after(engine: Arc<Engine>, file: Option<Kept>) {
+    loop {
+        tokio::time::sleep(SWEEP).await;
+        if let Err(fault) = engine.sweep().await {
+            eprintln!("the due runs were not looked at: {}", fault.message);
+        }
+        if let Some(Err(error)) = file.as_ref().map(Kept::save) {
+            eprintln!("{error}");
+        }
+    }
+}
+
+/// A file that holds what is in memory, for development: it is up to a second
+/// behind, and one process at a time may use it.
+#[derive(Clone)]
+struct Kept {
+    path: PathBuf,
+    memory: Arc<Memory>,
+}
+
+impl Kept {
+    fn open(path: &str) -> Outcome<Self> {
+        let memory = match std::fs::read_to_string(path) {
+            Ok(text) => Memory::of(&text).map_err(|error| format!("{path}: {error}"))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Memory::default(),
+            Err(error) => return Err(format!("{path}: {error}")),
+        };
+        Ok(Self { path: path.into(), memory: Arc::new(memory) })
+    }
+
+    fn save(&self) -> Outcome<()> {
+        let Some(text) = self.memory.told().map_err(|error| error.to_string())? else {
+            return Ok(());
+        };
+        let new = self.path.with_extension("new");
+        let dir = self.path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        let written = dir.and_then(|()| std::fs::write(&new, text));
+        let written = written.and_then(|()| std::fs::rename(&new, &self.path));
+        written.map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+}
+
+/// The store that `DATABASE_URL` names.
+async fn store() -> Outcome<(Arc<dyn Store>, Option<Kept>)> {
+    let Some(url) = var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL is not set: everything is kept in memory, and gone when this stops");
+        return Ok((Arc::new(Memory::default()), None));
+    };
+    if let Some(path) = url.strip_prefix("file:") {
+        let file = Kept::open(path)?;
+        return Ok((Arc::clone(&file.memory) as Arc<dyn Store>, Some(file)));
+    }
+    let store = Postgres::connect(&url).await.map_err(|error| format!("DATABASE_URL: {error}"))?;
+    Ok((Arc::new(store), None))
+}
+
+/// What tokens are signed with. For this machine alone, one is made up and kept
+/// in the store.
+async fn token_key(address: SocketAddr, store: &Arc<dyn Store>) -> Outcome<Vec<u8>> {
+    match var("APP_TOKEN_KEY") {
+        Some(key) if key.len() < SHORTEST_KEY => {
+            Err(format!("APP_TOKEN_KEY is shorter than {SHORTEST_KEY}; make one with `openssl rand -hex 32`"))
+        }
+        Some(key) => Ok(key.into_bytes()),
+        None if address.ip().is_loopback() => made_up_key(store).await.map_err(|error| error.to_string()),
+        None => {
+            Err("APP_TOKEN_KEY is not set, and others can reach this address; make one with `openssl rand -hex 32`"
+                .to_owned())
+        }
+    }
+}
+
+async fn made_up_key(store: &Arc<dyn Store>) -> Result<Vec<u8>, StoreError> {
+    let at = Key::new("_dev", "token key");
+    loop {
+        let mut tx = Tx::new(Arc::clone(store), 0);
+        if let Some(key) = tx.get(&at).await?.body.as_ref().and_then(serde_json::Value::as_str) {
+            return Ok(key.as_bytes().to_vec());
+        }
+        let mut key = [0_u8; SHORTEST_KEY];
+        getrandom::fill(&mut key).map_err(|error| StoreError::Failed(error.to_string()))?;
+        tx.put(at.clone(), "", Some(base64url(&key).into()), None).await?;
+        // Read again: another process may have been first.
+        tx.commit().await?;
+    }
+}
+
+async fn told_to_stop() {
+    let interrupted = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminated) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                () = interrupted => {}
+                _ = terminated.recv() => {}
+            }
+            return;
+        }
+    }
+    interrupted.await;
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}

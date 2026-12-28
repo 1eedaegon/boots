@@ -180,13 +180,33 @@ pub fn test(root: &Path, config: &Workspace, native: bool) -> Result<()> {
         println!("Testing {}", component.name());
         install_client(&dir)?;
         run(&dir, npm(), &["test", "--if-present"])?;
-        run(&dir, npm(), &["run", "build"])?;
+        run(&dir, npm(), &["run", "build", "--if-present"])?;
         if native && component.is_native_app() {
             let package = component.package(&config.name);
             run(root, "cargo", &["test", "-p", &package])?;
         }
     }
     Ok(())
+}
+
+/// Installs what the clients of a workspace share, if it is not there yet or
+/// their manifests have changed since.
+pub(super) fn npm_install(root: &Path) -> Result<()> {
+    let changed = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+    let installed = changed(&root.join("node_modules/.package-lock.json"));
+    let clients = std::fs::read_dir(root.join("apps/client"))?;
+    let newest = clients
+        .flatten()
+        .filter_map(|client| changed(&client.path().join("package.json")))
+        .max();
+    if installed.is_some() && installed >= newest {
+        return Ok(());
+    }
+    run(
+        root,
+        npm(),
+        &["install", "--no-fund", "--no-audit", "--loglevel=error"],
+    )
 }
 
 fn install_client(dir: &Path) -> Result<()> {

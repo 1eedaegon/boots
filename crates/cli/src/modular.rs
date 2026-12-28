@@ -1,6 +1,6 @@
 use anyhow::Result;
 use boots_core::modular::{
-    self, Backend, Deployment, Executor, Output, Profile, Request, Web, Workspace,
+    self, Backend, Clients, Deployment, Executor, Output, Profile, Request, Web, Workspace,
 };
 use clap::{Args, ValueEnum};
 use std::{env, path::PathBuf};
@@ -8,6 +8,8 @@ use std::{env, path::PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ServerComponent {
     Api,
+    /// Records and flows from one YAML file, with sign-in and storage.
+    Flow,
     Stream,
     Grpc,
     Graphql,
@@ -24,7 +26,7 @@ enum WebFramework {
 pub struct Init {
     /// Project directory name.
     name: String,
-    /// Server components. Stream, gRPC and GraphQL include the API.
+    /// Server components. Flow, stream, gRPC and GraphQL include the API.
     #[arg(long, value_delimiter = ',')]
     server: Vec<ServerComponent>,
     /// Browser framework.
@@ -52,6 +54,7 @@ impl Init {
         let config = Workspace {
             name: self.name,
             api: !self.server.is_empty(),
+            flow: self.server.contains(&ServerComponent::Flow),
             stream: self.server.contains(&ServerComponent::Stream),
             grpc: self.server.contains(&ServerComponent::Grpc),
             graphql: self.server.contains(&ServerComponent::Graphql),
@@ -70,6 +73,59 @@ impl Init {
         println!("Created {}", root.display());
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct App {
+    /// Project directory name.
+    name: String,
+}
+
+impl App {
+    /// A backend of flows, and one UI as a web, desktop and mobile app.
+    pub fn run(self) -> Result<()> {
+        Init {
+            name: self.name,
+            server: vec![ServerComponent::Flow],
+            web: Some(WebFramework::Vite),
+            desktop: true,
+            mobile: true,
+            cli: false,
+            lib: false,
+            target: Vec::new(),
+        }
+        .run()
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct Dev {
+    /// Run the desktop app as well.
+    #[arg(long)]
+    desktop: bool,
+    /// Run the mobile app in the iOS simulator or on a connected device.
+    #[arg(long)]
+    ios: bool,
+    /// Run the mobile app in an Android emulator or on a connected device.
+    #[arg(long)]
+    android: bool,
+}
+
+impl Dev {
+    pub fn run(self) -> Result<()> {
+        let (root, config) = Workspace::load(&env::current_dir()?)?;
+        let clients = Clients {
+            desktop: self.desktop,
+            ios: self.ios,
+            android: self.android,
+        };
+        modular::dev(&root, &config, clients)
+    }
+}
+
+pub fn check() -> Result<()> {
+    let (root, config) = Workspace::load(&env::current_dir()?)?;
+    modular::check(&root, &config)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

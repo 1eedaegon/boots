@@ -12,6 +12,21 @@ cargo install --locked --git https://github.com/1eedaegon/boots boots
 
 Rust 1.100+. Node.js 24+ for frontends. [Releases](https://github.com/1eedaegon/boots/releases)
 
+## One command, four apps
+
+```sh
+boots app my-app
+cd my-app
+boots dev
+```
+
+This makes a backend and one UI that runs as a web, desktop and mobile app. The backend is one file,
+`crates/core/app.yaml`, that names records and flows, and a Rust function for each step. Sign-in, permissions, storage in
+PostgreSQL, retries, undoing, webhooks, live updates, OpenAPI and a typed client come with it, in source, in `crates/flow`.
+
+`AGENTS.md` tells a coding agent all it needs in one page, so that it writes only what is particular to your app.
+`boots check` formats, lints and tests, and prints only what is wrong.
+
 ## Generate a project
 
 ```sh
@@ -29,6 +44,8 @@ cargo run -p my-app-api
 
 | Command | Output |
 | --- | --- |
+| `boots dev --desktop` | Server, web and desktop app, rebuilt as files change |
+| `boots check` | What is wrong with a workspace of flows, if anything |
 | `boots doctor` | Disk usage by directory |
 | `boots status` | Targets and available build tools |
 | `boots plan --component api` | API build plan |

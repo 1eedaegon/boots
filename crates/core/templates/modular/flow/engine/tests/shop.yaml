@@ -1,0 +1,98 @@
+name: shop
+roles: [customer, clerk]
+records:
+  note:
+    fields: { title: text(20)!, done: bool, stars: int, state: open|closed ro }
+    crud: customer
+  item:
+    fields: { name: text!, stock: int! }
+    crud: clerk
+    read: all
+  post:
+    fields: { text: text }
+    crud: customer
+    read: clerk
+  order:
+    fields: { item: text, count: int, state: text }
+  mail:
+    fields: { about: text, note: text }
+  total:
+    fields: { count: int }
+flows:
+  buy:
+    on: POST /buy
+    as: customer
+    input: { item: text!, count: int(1..100)!, card: text }
+    steps:
+      reserve: { undo: true, shows: [left] }
+      pay: { after: reserve, call: true, retry: 2, undo: true, shows: [payment] }
+      paid: { after: pay, wait: payment.confirmed, of: pay.payment, timeout: 3d, then: [ok, declined] }
+      ship: { after: paid.ok }
+      decline: { after: paid.declined }
+  refund:
+    on: POST /order/{id}/refund
+    as: customer
+    about: order
+    input: { why: text }
+    steps:
+      size: { then: [small, large] }
+      review: { after: size.large, ask: clerk, timeout: 2d, then: [approve, reject] }
+      give: { after: [size.small, review.approve], any: true }
+      keep: { after: [review.reject, review.timeout], any: true }
+  welcome:
+    on: note.created
+    steps:
+      write:
+  count:
+    on: POST /count
+    as: customer
+    steps:
+      add:
+  collect:
+    on: POST /collect
+    as: customer
+    input: { code: text! }
+    steps:
+      code: { shows: [code] }
+      ready: { after: code, wait: parcel.ready, of: code.code, shows: [shelf] }
+  chain:
+    on: POST /chain
+    as: customer
+    steps:
+      first:
+  leave:
+    on: POST /leave/{day}/{who}
+    as: customer
+    steps:
+      go:
+  drop:
+    on: POST /item/{id}/drop
+    as: [customer, clerk]
+    about: item
+    steps:
+      go:
+  whoami:
+    on: POST /whoami
+    as: customer
+    steps:
+      tell: { shows: [email, hidden, notes] }
+  like:
+    on: POST /post/{id}/like
+    as: [customer, clerk]
+    about: any post
+    steps:
+      go:
+  raise:
+    on: POST /raise
+    as: clerk
+    steps:
+      approve: { ask: clerk }
+      confirm: { after: approve, ask: starter }
+  loop:
+    on: mail.created
+    steps:
+      again:
+  tidy:
+    on: every 1h
+    steps:
+      sweep:

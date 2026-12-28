@@ -24,8 +24,14 @@ struct Cli {
 
 #[derive(Subcommand, Clone)]
 enum Commands {
+    /// Create an app: a backend of flows, and one UI for web, desktop and mobile.
+    App(modular::App),
     /// Create a modular workspace with selected components.
     Init(modular::Init),
+    /// Run the server and the clients together, rebuilding as files change.
+    Dev(modular::Dev),
+    /// Check and test everything, printing only what is wrong.
+    Check,
     /// Show disk usage for directories below the current directory.
     Doctor,
     /// Show configured targets and local build support.
@@ -110,7 +116,10 @@ fn main() -> Result<()> {
     };
 
     let config = match cli.command {
+        Commands::App(options) => return options.run(),
         Commands::Init(options) => return options.run(),
+        Commands::Dev(options) => return options.run(),
+        Commands::Check => return modular::check(),
         Commands::Doctor => return doctor::run(&env::current_dir()?),
         Commands::Status => return modular::status(),
         Commands::Plan(options) => return options.run(true),

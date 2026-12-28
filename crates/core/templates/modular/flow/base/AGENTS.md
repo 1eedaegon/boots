@@ -1,0 +1,162 @@
+# {{project_name}}
+
+One backend and one UI, shipped as web, desktop and mobile apps. Write only these:
+
+| File | What it holds |
+|---|---|
+| `crates/core/app.yaml` | records, roles, flows: the whole API |
+| `crates/core/src/lib.rs` | a handler for each `do` and `call` step |
+| `tests/tests/app.rs` | tests, in memory |
+| `apps/client/web/src/App.tsx` | the UI of all three apps |
+
+Routes, sign-in, storage, retries, OpenAPI, TypeScript types and the API client follow
+from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx` or `schema.ts`: this page says all
+there is to know. Run `boots check` after each change; it prints only what is wrong.
+
+## app.yaml
+
+```yaml
+name: shop
+roles: [customer, clerk]        # the first is given at sign-up; `admin` always exists and may do everything,
+                                # also start any flow and answer any `ask`
+signup: open                    # or closed: only an admin opens accounts
+records:
+  item:
+    fields: { name: text(80)!, price: int(0..)!, stock: int(0..)! }
+    crud: clerk                 # role(s) that create, change and delete their own over HTTP; none if left out
+    read: all                   # who sees everyone's: all, or role(s); only their own if left out
+  order:                        # no crud: only handlers write it
+    fields: { item: text!, count: int!, state: reserved|paid|cancelled ro }
+flows:
+  buy:
+    on: POST /buy               # or an event `order.created|updated|deleted`, or `every 10m`
+    as: customer                # role(s) that may start it
+    input: { item: text!, count: int(1..100)! }
+    steps:                      # run in order of `after`; without it, at once
+      reserve: { undo: true }                                  # do: reads and writes records
+      pay: { after: reserve, call: true, undo: true, shows: [url] }  # call: the outside world
+      paid: { after: pay, wait: payment.done, of: pay.payment, timeout: 1h, then: [ok, declined] }
+      ship: { after: paid.ok }
+      stop: { after: [paid.declined, paid.timeout], any: true }
+  refund:
+    on: POST /order/{id}/refund
+    as: customer
+    about: order                # needed with {id}: one of their own; `any order`: one they may read
+    steps:
+      check: { undo: true }                                    # refuses unless it is paid; marks it `refunding`
+      review: { after: check, ask: clerk, then: [approve, reject] }  # a person of that role, never who started it;
+      give: { after: review.approve }                          # `ask: starter` asks who did
+      keep: { after: review.reject }
+```
+
+- What grows without end, such as the messages of a conversation, is a record each with the id of what it belongs to
+  (`message: { fields: { conversation: text!, ... } }`), not a `list` in one record: each change keeps a copy.
+- Types: `text`, `text(80)`, `int`, `int(1..)`, `int(1..100)`, `num`, `bool`, `list`, `map`, `any`, `a|b|c`. `!` required, ` ro` only handlers write it.
+  Every record also has `id` and `owner`. Money is `int`, in the smallest unit.
+- `after: step` needs it done; `after: step.outcome` needs that outcome; a list needs all, `any: true` one of them.
+  A step nothing leads to is skipped.
+- `do` steps that follow each other commit together or not at all. If a step fails, the run fails and each
+  finished step with `undo: true` is undone, the last first.
+- `call` steps cannot write; they hand on a value for a `do` step after. They are tried again (`retry: 3`,
+  `timeout: 60s`) with the same `cx.key()`; after a crash another server does so within seconds, however long the timeout.
+  Work that blocks its thread goes in `tokio::task::spawn_blocking`.
+- `wait` needs `of: step.field`, the reference the signal comes with. It is one made for this run (the id a
+  provider gave), never one from the input. A wait that times out with no `.timeout` step fails the run; a signal after
+  that tells `run.late` with `{flow, step, ref, told: {outcome, data}}`, so start a flow `on: run.late` to give money back.
+- A flow may be started many times for one record, at once too: have its first `do` step check the state and change it.
+- `shows` names the output fields a client may see.
+
+## Handlers
+
+`.on("<flow>.<step>", handler)`, and `.on("<flow>.<step>.undo", handler)` if it has `undo`.
+
+```rust
+async fn buy_reserve(cx: Cx) -> Result {
+    let input: Buy = cx.input()?;                       // the body, or the record of an event
+    let mut item: Item = cx.get("item", &input.item).await?.ok_or_else(|| refuse("no such item"))?;
+    if item.stock < input.count { return Err(refuse("out of stock")); }  // ends the run; the caller is told
+    item.stock -= input.count;
+    cx.put("item", &input.item, &item).await?;          // replaces the record
+    cx.put("order", cx.id(), Order { state: "reserved".into(), .. }).await?;
+    Ok(Reply::out(json!({"total": 1200})))              // or Reply::done(), Reply::to("ok"), Reply::to("ok").with(..)
+}
+```
+
+- `cx.id()`: the `{id}` of the route, the record of the event, or else a new id for the record the flow makes.
+- `cx.by()`, `cx.role()`: who started it. `cx.param("name")`: another `{name}` of the route.
+- `cx.get(record, id)` reads anyone's; use `cx.mine(record, id)` for an id that came in the input.
+- `cx.list(record, Some(owner), limit)`, `cx.find(record, json!({"conversation": id}), limit)` (anyone's): newest first.
+  They do not guard against changes meanwhile, so keep totals and limits in a record of their own and `get` that.
+- `cx.from::<T>("step")`, `cx.outcome("step")`: what an earlier step gave.
+- `cx.key()`: the idempotency key to send with an outside call; an undo has its own. `cx.emit(value)`: streams to the UI.
+- `cx.tell("order.shipped", id, data)`: an event of your own. `cx.delete(record, id)`. `cx.now()` in ms.
+- `cx.email(account)`: the email of `cx.by()` or of an `owner`, if there is one.
+- `?` works on any error, and `Err(broken("why"))` is one of your own: it is logged, and the caller sees "something went
+  wrong".
+- Structs read from records may leave out fields, but `put` replaces everything: use a struct with all of them.
+
+Settings of your own (keys, addresses): read them in `crates/server/api/src/main.rs` and hand them to `app(...)`.
+For outside calls run `cargo add reqwest -p {{project_name}}-core --no-default-features -F rustls,json`.
+
+Webhooks end a `wait`; the signature is checked with the secret in that environment variable:
+
+```rust
+.hook("stripe", Signed::Stripe("STRIPE_WEBHOOK_SECRET"), |event: Value| {   // POST /api/hooks/stripe
+    let id = event["data"]["object"]["id"].as_str()?;
+    (event["type"] == "payment_intent.succeeded").then(|| Signal::new("payment.done", id).to("ok"))
+})
+```
+
+Also `Signed::Paddle` and `Signed::Standard` (Standard Webhooks). An admin may send
+`POST /api/signals {"name": "payment.done", "ref": "...", "outcome": "ok"}` by hand.
+
+## Tests
+
+The engine's own tests cover the promises made here (all or nothing, many at once, the same key once, retries, undoing, a
+server that is killed and what others take up, signatures, sign-in), over memory and PostgreSQL. Test your own rules, not these.
+
+```rust
+let tester = Tester::new(app());
+let (ann, clerk) = (tester.customer().await, tester.someone("clerk").await);   // or tester.admin()
+let run = ann.post("/buy", json!({"item": id, "count": 1})).await;             // also get, patch, delete
+assert_eq!((run.status, run.state(), run.error()), (202, "waiting", ""));      // 200 done, 202 goes on, 422 failed
+tester.signal(Signal::new("payment.done", "pay_1").to("ok")).await;
+tester.later("1h").await;                                                      // timeouts and `every`
+assert_eq!(ann.get(&format!("/order/{}", run.about())).await.body["state"], "paid");
+```
+
+## UI
+
+```tsx
+const account = useAccount()                                  // {id, email, role} or null
+const { items, loaded, error } = useRecords('item')           // read again after every write here; also
+                                                              // {mine, limit, where: {field: value}, every: 2000}:
+                                                              // every so many ms, to see what others change
+const { data } = useQuery(() => api.get('order', id), [id])
+await api.create('item', { name, price, stock })              // update(record, id, changes), remove(record, id)
+const buy = useFlow('buy')                                    // one per button or form
+buy.start({ item, count }, {})                                // the last is the route's {id: ...}
+// live: buy.busy, buy.error, buy.run?.state, buy.run?.steps.pay.out?.url, buy.sent.<step> (what it emitted; a new try begins anew)
+await openPage(url)                                           // a page outside, such as one to pay at
+const { data: tasks } = useQuery(api.tasks, [])               // who an `ask` asks: api.answer(task, 'approve')
+```
+
+Record types come from `./schema` (`import type { Item } from './schema'`). `app.css` styles plain elements;
+add `.card`, `.quiet` and `button.link`.
+
+## Accounts
+
+Who signs up gets the first role. `APP_ADMIN` makes the first admin, who opens and changes the others, from the UI with
+`api.accounts.list()`, `.open({ email, password, role })`, `.change(id, { role, password, blocked })`, or at `GET`, `POST`
+`/api/accounts` and `PATCH /api/accounts/{id}`. `role` is `admin` or one of `roles`.
+
+## Not included
+
+Email, password reset by email, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
+`flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
+with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`) unless it is public.
+
+## Commands
+
+`boots dev` runs the server and the web app (`--desktop`, `--ios`, `--android` for the others). `boots check` checks and tests.
+`.env.local` holds settings for `boots dev`: `DATABASE_URL` (PostgreSQL; memory if unset), `APP_ADMIN=email:password`.

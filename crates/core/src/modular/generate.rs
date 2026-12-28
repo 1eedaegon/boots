@@ -1,4 +1,4 @@
-use super::{CONFIG_FILE, Component, Web, Workspace};
+use super::{CONFIG_FILE, Component, Web, Workspace, flow};
 use crate::{TemplateEngine, Templates};
 use anyhow::{Context, Result};
 use std::fs;
@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 pub fn generate(base: &Path, config: &Workspace) -> Result<PathBuf> {
     config.validate()?;
     let config = Workspace {
-        lib: config.lib || config.api,
+        lib: config.lib || config.api && !config.flow,
+        // The desktop and mobile apps of flows show the web app.
+        web: config
+            .web
+            .or((config.flow && (config.desktop || config.mobile)).then_some(Web::Vite)),
         ..config.clone()
     };
     let root = base.join(&config.name);
@@ -30,8 +34,19 @@ fn render_workspace(root: &Path, config: &Workspace) -> Result<()> {
     engine.set("default_members", &member_list(&components, false));
     engine.set("workspace_dependencies", &workspace_dependencies(config));
 
+    if config.flow {
+        for (key, members) in [
+            ("modules", member_list(&components, true)),
+            ("default_members", member_list(&components, false)),
+        ] {
+            engine.set(key, &format!("\"{}\", {members}", flow::ENGINE_PATH));
+        }
+    }
     configure_api(&mut engine, config)?;
     write_workspace(root, config, &engine)?;
+    if config.flow {
+        flow::render_base(root, config, &engine)?;
+    }
     if config.api {
         super::deploy::write_templates(root, config, None)?;
     }
@@ -180,6 +195,9 @@ fn render_component(
                 Web::Nextjs => "ssr",
             };
             copy_tree(&dest, &format!("frontend/{framework}/"), engine)?;
+            if config.flow {
+                return flow::render_component(&dest, component, engine);
+            }
             if framework == "ssr" {
                 fs::create_dir_all(dest.join("public"))?;
                 fs::write(dest.join("public/.gitkeep"), "")?;
@@ -199,8 +217,13 @@ fn render_component(
                     "1421"
                 },
             );
+            if config.flow {
+                copy_tree(&dest.join("src-tauri"), "modular/tauri/src-tauri/", &native)?;
+                return flow::render_component(&dest, component, &native);
+            }
             copy_tree(&dest, "modular/tauri/", &native)?;
         }
+        _ if config.flow => return flow::render_component(&dest, component, engine),
         _ => copy_tree(&dest, &format!("modular/{}/", component.name()), engine)?,
     }
     if component == Component::Api {
@@ -281,7 +304,7 @@ fn render_protocols(
     Ok(())
 }
 
-fn copy_tree(dest: &Path, prefix: &str, engine: &TemplateEngine) -> Result<()> {
+pub(super) fn copy_tree(dest: &Path, prefix: &str, engine: &TemplateEngine) -> Result<()> {
     let files = Templates::list_templates(prefix);
     anyhow::ensure!(!files.is_empty(), "No files in template {prefix}");
     for source in files {
@@ -296,7 +319,12 @@ fn copy_tree(dest: &Path, prefix: &str, engine: &TemplateEngine) -> Result<()> {
         {
             continue;
         }
-        write(dest, &source, relative, engine)?;
+        // Named so that neither git nor cargo takes them for its own here.
+        let relative = match relative {
+            "ignore" | "env.native" => format!(".{relative}"),
+            relative => relative.to_owned(),
+        };
+        write(dest, &source, &relative, engine)?;
     }
     Ok(())
 }

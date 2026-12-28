@@ -1,0 +1,354 @@
+// The app's API, typed by schema.ts. AGENTS.md says how to use it.
+import { isTauri } from '@tauri-apps/api/core'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { routes, type Flows, type Records, type Role } from './schema'
+
+const BASE = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
+const KEPT = 'session'
+const TRIES = 3
+const RETRY_MS = 500
+const BUSY_MS = 5000
+
+export interface Account {
+  id: string
+  email: string
+  role: Role
+  blocked: boolean
+}
+
+export interface Run<F extends keyof Flows = keyof Flows> {
+  id: string
+  flow: F
+  about: string
+  state: 'running' | 'waiting' | 'done' | 'undoing' | 'failed'
+  error: string | null
+  steps: Flows[F]['steps']
+}
+
+export interface Task {
+  id: string
+  run: string
+  step: string
+  flow: keyof Flows
+  about: string
+  then: string[]
+}
+
+export interface Page<T> {
+  items: T[]
+  next: string | null
+}
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+interface Session {
+  token: string
+  account: Account
+}
+
+/** What the server gives a device, so that others who guess do not lock it out. */
+const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
+
+function signedIn({ device, ...next }: Session & { device: string }) {
+  localStorage.setItem(deviceOf(next.account.email), device)
+  setSession(next)
+}
+
+function kept(): Session | null {
+  try {
+    return JSON.parse(localStorage.getItem(KEPT) ?? 'null') as Session | null
+  } catch {
+    return null
+  }
+}
+
+let session = kept()
+const listeners = new Set<() => void>()
+let writes = 0
+
+function tell() {
+  writes += 1
+  listeners.forEach((listener) => listener())
+}
+
+function setSession(next: Session | null) {
+  session = next
+  if (next) localStorage.setItem(KEPT, JSON.stringify(next))
+  else localStorage.removeItem(KEPT)
+  tell()
+}
+
+function listen(listener: () => void) {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+async function send(method: string, path: string, body?: unknown, more: Record<string, string> = {}) {
+  const sent = session?.token
+  const response = await fetch(`${BASE}/api${path}`, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      ...(sent ? { authorization: `Bearer ${sent}` } : {}),
+      ...more,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (response.ok) return response
+  // The token does not hold any more; one taken meanwhile still may.
+  if (response.status === 401 && sent && sent === session?.token) setSession(null)
+  const said = (await response.json().catch(() => null)) as { error?: string } | null
+  throw new ApiError(response.status, said?.error ?? `the server answered ${response.status}`)
+}
+
+async function call<T>(method: string, path: string, body?: unknown, more?: Record<string, string>): Promise<T> {
+  const response = await send(method, path, body, more)
+  const answer = response.status === 204 ? undefined : await response.json()
+  if (method !== 'GET') tell()
+  return answer as T
+}
+
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms))
+
+function newKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+type Named = keyof Records & string
+
+export interface Query<R extends Named> {
+  /** Only those with these values in their fields. */
+  where?: Partial<Omit<Records[R]['is'], 'id' | 'owner'>>
+  /** Only the caller's own, of records others may read. */
+  mine?: boolean
+  limit?: number
+}
+
+export const api = {
+  signUp: async (email: string, password: string) =>
+    signedIn(await call('POST', '/signup', { email, password })),
+  signIn: async (email: string, password: string) =>
+    signedIn(await call('POST', '/login', { email, password, device: localStorage.getItem(deviceOf(email)) })),
+  signOut: () => {
+    // It is over here even if the server cannot be told.
+    void call('POST', '/logout').catch(() => undefined)
+    setSession(null)
+  },
+  newPassword: async (old: string, password: string) =>
+    signedIn(await call('POST', '/password', { old, new: password })),
+
+  list: <R extends Named>(record: R, { where, ...query }: Query<R> & { before?: string } = {}) => {
+    const given = Object.entries({ ...where, ...query }).filter(([, value]) => value !== undefined)
+    const search = new URLSearchParams(given.map(([name, value]) => [name, String(value)]))
+    return call<Page<Records[R]['is']>>('GET', `/${record}?${search}`)
+  },
+  get: <R extends Named>(record: R, id: string) =>
+    call<Records[R]['is']>('GET', `/${record}/${encodeURIComponent(id)}`),
+  create: <R extends Named>(record: R, input: Records[R]['input']) =>
+    call<Records[R]['is']>('POST', `/${record}`, input),
+  update: <R extends Named>(record: R, id: string, input: Partial<Records[R]['input']>) =>
+    call<Records[R]['is']>('PATCH', `/${record}/${encodeURIComponent(id)}`, input),
+  remove: <R extends Named>(record: R, id: string) =>
+    call<void>('DELETE', `/${record}/${encodeURIComponent(id)}`),
+
+  /** Starts a flow, once however often the line is cut. Throws if it fails. */
+  start: async <F extends keyof Flows>(flow: F, input: Flows[F]['input'], params: Flows[F]['params']) => {
+    const [method, route] = routes[flow]
+    const given = params as Record<string, string>
+    const path = route.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(given[name] ?? ''))
+    const key = { 'idempotency-key': newKey() }
+    for (let tried = 1; ; tried += 1) {
+      try {
+        return await call<Run<F>>(method, path, input, key)
+      } catch (error) {
+        if (error instanceof ApiError || tried >= TRIES) throw error
+        await pause(RETRY_MS * tried)
+      }
+    }
+  },
+  /** For an admin. */
+  accounts: {
+    list: (before?: string) => call<Page<Account>>('GET', `/accounts${before ? `?before=${before}` : ''}`),
+    open: (account: { email: string; password: string; role: Role }) => call<Account>('POST', '/accounts', account),
+    change: (id: string, to: { role?: Role; password?: string; blocked?: boolean }) =>
+      call<Account>('PATCH', `/accounts/${id}`, to),
+  },
+  run: (id: string) => call<Run>('GET', `/runs/${id}`),
+  tasks: () => call<Page<Task>>('GET', '/tasks'),
+  answer: (task: Pick<Task, 'run' | 'step'>, outcome?: string, data?: unknown) =>
+    call<Run>('POST', `/runs/${task.run}/${task.step}`, { outcome, data }),
+}
+
+/** Goes to a web page outside the app, such as one to pay at: in the browser if this is a desktop or mobile app. */
+export async function openPage(url: string) {
+  const { protocol, href } = new URL(url, location.href)
+  // Anything else, such as `javascript:`, could act as whoever is signed in.
+  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('This is not the address of a web page.')
+  if (isTauri()) await openUrl(href)
+  else location.assign(href)
+}
+
+/** The account signed in, or null. */
+export function useAccount(): Account | null {
+  return useSyncExternalStore(listen, () => session)?.account ?? null
+}
+
+/** What `read` gives, read again after every write made here, and `every` so many ms for what others write. */
+export function useQuery<T>(read: () => Promise<T>, deps: unknown[], every?: number) {
+  // What was found for other `deps` is not shown for these.
+  const key = JSON.stringify(deps)
+  const [kept, setKept] = useState<{ key: string; data?: T; error?: string }>({ key })
+  const wrote = useSyncExternalStore(listen, () => writes)
+  const [asked, setAsked] = useState(0)
+  useEffect(() => {
+    let wanted = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const look = async () => {
+      try {
+        const data = document.hidden && timer ? undefined : await read()
+        if (wanted && data !== undefined) setKept({ key, data })
+      } catch (error) {
+        const { message } = error as Error
+        if (wanted) setKept((was) => ({ key, data: was.key === key ? was.data : undefined, error: message }))
+      }
+      if (wanted && every) timer = setTimeout(look, every)
+    }
+    void look()
+    return () => {
+      wanted = false
+      clearTimeout(timer)
+    }
+    // `read` is new at each render; `deps` say when it means something else.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wrote, asked, every, key])
+  const { data, error } = kept.key === key ? kept : {}
+  return { data, error, reload: useCallback(() => setAsked((n) => n + 1), []) }
+}
+
+/** The newest records, read again after every write made here. */
+export function useRecords<R extends Named>(record: R, { every, ...query }: Query<R> & { every?: number } = {}) {
+  const { data, ...rest } = useQuery(() => api.list(record, query), [record, JSON.stringify(query)], every)
+  return { items: data?.items ?? [], loaded: data !== undefined, ...rest }
+}
+
+export interface Watched<F extends keyof Flows = keyof Flows> {
+  run: Run<F> | null
+  /** What each step sent with `cx.emit`, so far. */
+  sent: Partial<Record<keyof Flows[F]['steps'], unknown[]>>
+}
+
+/** A run as it goes, until it ends; none while `id` is null. */
+export function useRun<F extends keyof Flows>(id: string | null): Watched<F> {
+  const [watched, setWatched] = useState<{ id: string | null; is: Watched<F> }>({ id: null, is: { run: null, sent: {} } })
+  useEffect(() => {
+    if (!id) return
+    const stop = new AbortController()
+    void watch<F>(id, stop.signal, (is) => setWatched({ id, is }))
+    return () => stop.abort()
+  }, [id])
+  return watched.id === id ? watched.is : { run: null, sent: {} }
+}
+
+/** One flow to start from a button or a form: how it goes, and why it did not. */
+export function useFlow<F extends keyof Flows>(flow: F) {
+  const [id, setId] = useState<string | null>(null)
+  const [refused, setRefused] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
+  const watched = useRun<F>(id)
+  const start = async (input: Flows[F]['input'], params: Flows[F]['params']) => {
+    setRefused(null)
+    setId(null)
+    setStarting(true)
+    try {
+      const run = await api.start(flow, input, params)
+      setId(run.id)
+      return run
+    } catch (cause) {
+      setRefused((cause as Error).message)
+      return null
+    } finally {
+      setStarting(false)
+    }
+  }
+  const state = watched.run?.state
+  const busy = starting || state === 'running' || state === 'undoing' || (id !== null && !state)
+  return { ...watched, start, busy, error: refused ?? watched.run?.error ?? null }
+}
+
+interface Emitted {
+  step: string
+  attempt: number
+  data: unknown
+}
+
+async function watch<F extends keyof Flows>(id: string, stop: AbortSignal, onChange: (is: Watched<F>) => void) {
+  while (!stop.aborted) {
+    try {
+      const response = await fetch(`${BASE}/api/runs/${id}/watch`, {
+        headers: { authorization: `Bearer ${session?.token ?? ''}` },
+        signal: stop,
+      })
+      if (response.status === 429 || response.status >= 500) {
+        await pause(BUSY_MS)
+        continue
+      }
+      if (!response.ok || !response.body) return
+      // All that was sent is sent again to who connects anew.
+      let run: Run<F> | null = null
+      let sent: Record<string, { attempt: number; values: unknown[] }> = {}
+      for await (const [name, data] of messages(response.body)) {
+        if (name === 'run') {
+          run = data as Run<F>
+        } else {
+          const { step, attempt, data: value } = data as Emitted
+          // A step tried again starts over.
+          const before = sent[step]?.attempt === attempt ? sent[step].values : []
+          sent = { ...sent, [step]: { attempt, values: [...before, value] } }
+        }
+        const values = Object.fromEntries(Object.entries(sent).map(([step, one]) => [step, one.values]))
+        onChange({ run, sent: values as Watched<F>['sent'] })
+        if (run?.state === 'done' || run?.state === 'failed') {
+          tell()
+          return
+        }
+      }
+    } catch {
+      if (stop.aborted) return
+    }
+    await pause(RETRY_MS)
+  }
+}
+
+/** The messages of an event stream, by name. */
+async function* messages(body: ReadableStream<Uint8Array>): AsyncGenerator<[string, unknown]> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let rest = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      const parts = (rest + decoder.decode(value, { stream: true })).split('\n\n')
+      rest = parts.pop() ?? ''
+      for (const part of parts) {
+        const lines = part.split('\n')
+        const field = (name: string) =>
+          lines.filter((line) => line.startsWith(`${name}: `)).map((line) => line.slice(name.length + 2))
+        const data = field('data').join('\n')
+        if (data) yield [field('event')[0] ?? 'message', JSON.parse(data)]
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}

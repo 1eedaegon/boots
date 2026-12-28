@@ -1,0 +1,55 @@
+/* Plain elements look right by themselves; .card, .link and .quiet are all there is to add. */
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#1d2025, #eceef1);
+  --quiet: light-dark(#5d6470, #a3abb8);
+  --page: light-dark(#f5f6f8, #14161a);
+  --card: light-dark(#fff, #1e2127);
+  --line: light-dark(#d9dde3, #343943);
+  --accent: light-dark(#1f5fd0, #8db4ff);
+  --on-accent: light-dark(#fff, #10141c);
+  --wrong: light-dark(#b3261e, #ffb4ab);
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--page);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main {
+  max-width: 44rem;
+  margin: auto;
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(2rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  display: grid;
+  gap: 1rem;
+}
+header, footer { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
+h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 1.4rem; }
+h2 { font-size: 1.1rem; }
+.card { display: grid; gap: 0.75rem; padding: 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 0.75rem; }
+.quiet { color: var(--quiet); }
+[role='alert'] { color: var(--wrong); }
+label { display: grid; gap: 0.25rem; }
+input, textarea, select {
+  font: inherit;
+  color: inherit;
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  background: var(--page);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+button {
+  font: inherit;
+  min-height: 2.75rem;
+  padding: 0 1rem;
+  color: var(--on-accent);
+  background: var(--accent);
+  border: 0;
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+button.link { color: var(--accent); background: none; }
+button:disabled { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

@@ -1,0 +1,15 @@
+{
+  "name": "{{project_name}}-{{component}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,0 +1,30 @@
+//! Runs what `app.yaml` says with the handlers of the app.
+//!
+//! You should not need to read this crate to write an app: AGENTS.md says all
+//! there is to know. What is public here is [`App`], [`Cx`], [`Reply`],
+//! [`Result`], [`refuse`] and, with the feature `server`, `main` and `Tester`.
+
+#![cfg_attr(not(feature = "server"), allow(dead_code, reason = "handlers are written against the types alone"))]
+
+mod answers;
+mod app;
+mod cx;
+mod engine;
+mod fields;
+mod live;
+mod run;
+#[cfg(feature = "server")]
+mod server;
+mod spec;
+mod steps;
+mod store;
+mod tx;
+
+pub use app::{App, Signal, Signed};
+pub use cx::{Cx, Error, Reply, Result, broken, refuse};
+pub use engine::{Caller, Engine, Fault};
+pub use serde_json::{Value, json};
+pub use store::{Memory, Store};
+
+#[cfg(feature = "server")]
+pub use server::{Answer, Client, Server, Tester, main, main_with};

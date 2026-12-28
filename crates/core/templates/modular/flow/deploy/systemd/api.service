@@ -1,0 +1,13 @@
+[Unit]
+Description={{project_name}} API
+After=network.target
+
+[Service]
+ExecStart="%h/.local/bin/{{project_name}}-api"
+Environment=BIND_ADDRESS=127.0.0.1:8080
+EnvironmentFile=%h/.config/{{project_name}}.env
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

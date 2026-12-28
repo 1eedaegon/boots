@@ -1,0 +1,248 @@
+//! Where everything is kept: documents with a version, and the events told of
+//! them. All a store does is read, and commit a batch whole if nothing the batch
+//! was worked out from has changed since. Everything else (one start per key,
+//! one run per event, no lost update) is made of that.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::Mutex;
+
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// How long an id may be, in bytes, so that a store can have an index of them.
+const LONGEST_ID: usize = 1_000;
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The store itself failed; it may well work in a moment.
+    Failed(String),
+    /// What it was given can never be kept.
+    Unfit(&'static str),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) => write!(f, "the store failed: {why}"),
+            Self::Unfit(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+pub type Stored<'a, T> = BoxFuture<'a, Result<T, StoreError>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Key {
+    pub kind: String,
+    pub id: String,
+}
+
+impl Key {
+    pub fn new(kind: &str, id: &str) -> Self {
+        Self { kind: kind.to_owned(), id: id.to_owned() }
+    }
+
+    /// Whether every store can keep something under it.
+    pub fn fits(&self) -> bool {
+        self.id.len() <= LONGEST_ID && !self.id.contains('\0')
+    }
+}
+
+/// Whether every store can keep `value`: PostgreSQL has no text with a zero byte.
+pub(crate) fn fits(value: &Value) -> Result<(), StoreError> {
+    let sound = |text: &str| !text.contains('\0');
+    let whole = match value {
+        Value::String(text) => sound(text),
+        Value::Array(items) => return items.iter().try_for_each(fits),
+        Value::Object(map) => {
+            map.values().try_for_each(fits)?;
+            map.keys().all(|key| sound(key))
+        }
+        _ => true,
+    };
+    if whole { Ok(()) } else { Err(StoreError::Unfit("a text has a zero byte in it")) }
+}
+
+/// A document as kept. One never written is version 0; one deleted has no body.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Doc {
+    pub version: i64,
+    pub owner: String,
+    pub body: Option<Value>,
+    /// When a run is to be looked at again, in milliseconds since the epoch.
+    pub due_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: i64,
+    pub at: i64,
+    /// Such as `note.created`.
+    pub name: String,
+    /// The record it is about.
+    pub kind: String,
+    pub id: String,
+    /// The account that brought it about.
+    pub by: String,
+    /// The run that did, if one did.
+    pub run: Option<String>,
+    pub data: Value,
+}
+
+/// What is committed together, if every document in `expect` still has its version.
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub expect: Vec<(Key, i64)>,
+    /// Each with the version it will have.
+    pub put: Vec<(Key, Doc)>,
+    /// Their `seq` is given by the store.
+    pub events: Vec<Event>,
+}
+
+/// Which documents are listed: those that are there, newest id first.
+#[derive(Debug, Clone, Default)]
+pub struct Listed<'a> {
+    pub kind: &'a str,
+    pub owner: Option<&'a str>,
+    /// Only those that have all of this in them.
+    pub having: Option<&'a Map<String, Value>>,
+    /// Only from below this id.
+    pub before: Option<&'a str>,
+    pub limit: i64,
+}
+
+/// Which events are read.
+#[derive(Debug, Clone, Default)]
+pub struct Told {
+    pub of: Option<Key>,
+    pub after: i64,
+    pub limit: i64,
+}
+
+pub trait Store: Send + Sync {
+    /// The documents under `keys`, in the same order.
+    fn get<'a>(&'a self, keys: &'a [Key]) -> Stored<'a, Vec<Doc>>;
+    /// Whether `batch` was committed; if not, something it expected has changed.
+    fn commit(&self, batch: Batch) -> Stored<'_, bool>;
+    fn list<'a>(&'a self, of: Listed<'a>) -> Stored<'a, Vec<(String, Doc)>>;
+    /// The runs to be looked at by `now`, the longest due first.
+    fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>>;
+    fn events(&self, told: Told) -> Stored<'_, Vec<Event>>;
+}
+
+/// Keeps everything in this process, for tests and a first look.
+#[derive(Default)]
+pub struct Memory(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    docs: BTreeMap<Key, Doc>,
+    events: Vec<Event>,
+    /// Whether it changed since it was last told whole.
+    changed: bool,
+}
+
+impl Memory {
+    /// What another told whole.
+    pub fn of(text: &str) -> Result<Self, StoreError> {
+        let (docs, events): (Vec<(Key, Doc)>, Vec<Event>) =
+            serde_json::from_str(text).map_err(|error| StoreError::Failed(error.to_string()))?;
+        Ok(Self(Mutex::new(Kept { docs: docs.into_iter().collect(), events, changed: false })))
+    }
+
+    /// Tells all it keeps, if that changed since it was last told.
+    pub fn told(&self) -> Result<Option<String>, StoreError> {
+        self.with(|kept| {
+            let changed = std::mem::take(&mut kept.changed);
+            changed.then(|| serde_json::to_string(&(kept.docs.iter().collect::<Vec<_>>(), &kept.events)))
+        })?
+        .transpose()
+        .map_err(|error| StoreError::Failed(error.to_string()))
+    }
+
+    fn with<T>(&self, work: impl FnOnce(&mut Kept) -> T) -> Result<T, StoreError> {
+        let mut kept = self.0.lock().map_err(|_| StoreError::Failed("poisoned".to_owned()))?;
+        Ok(work(&mut kept))
+    }
+}
+
+/// Whether they are the same to PostgreSQL, where 5 is 5.0.
+fn same(one: &Value, other: &Value) -> bool {
+    one == other || (one.is_number() && other.is_number() && one.as_f64() == other.as_f64())
+}
+
+impl Store for Memory {
+    fn get<'a>(&'a self, keys: &'a [Key]) -> Stored<'a, Vec<Doc>> {
+        let found = self.with(|kept| keys.iter().map(|key| kept.docs.get(key).cloned().unwrap_or_default()).collect());
+        Box::pin(async { found })
+    }
+
+    fn commit(&self, batch: Batch) -> Stored<'_, bool> {
+        let done = self.with(|kept| {
+            let held =
+                batch.expect.iter().all(|(key, version)| kept.docs.get(key).map_or(0, |doc| doc.version) == *version);
+            if held {
+                kept.changed = true;
+                kept.docs.extend(batch.put);
+                for event in batch.events {
+                    let seq = kept.events.len() as i64 + 1;
+                    kept.events.push(Event { seq, ..event });
+                }
+            }
+            held
+        });
+        Box::pin(async { done })
+    }
+
+    fn list<'a>(&'a self, of: Listed<'a>) -> Stored<'a, Vec<(String, Doc)>> {
+        let Listed { kind, owner, having, before, limit } = of;
+        let has = |body: &Value| {
+            having.is_none_or(|all| all.iter().all(|(name, value)| body.get(name).is_some_and(|had| same(had, value))))
+        };
+        let found = self.with(|kept| {
+            let end = match before {
+                Some(id) => Bound::Excluded(Key::new(kind, id)),
+                None => Bound::Excluded(Key::new(&format!("{kind}\0"), "")),
+            };
+            kept.docs
+                .range((Bound::Included(Key::new(kind, "")), end))
+                .rev()
+                .filter(|(_, doc)| doc.body.as_ref().is_some_and(has) && owner.is_none_or(|owner| doc.owner == owner))
+                .take(usize::try_from(limit).unwrap_or(0))
+                .map(|(key, doc)| (key.id.clone(), doc.clone()))
+                .collect()
+        });
+        Box::pin(async { found })
+    }
+
+    fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>> {
+        let found = self.with(|kept| {
+            let mut due: Vec<(i64, String)> = kept
+                .docs
+                .iter()
+                .filter_map(|(key, doc)| Some((doc.due_at.filter(|at| *at <= now)?, key.id.clone())))
+                .collect();
+            due.sort();
+            due.truncate(usize::try_from(limit).unwrap_or(0));
+            due.into_iter().map(|(_, id)| id).collect()
+        });
+        Box::pin(async { found })
+    }
+
+    fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
+        let found = self.with(|kept| {
+            kept.events
+                .iter()
+                .filter(|event| event.seq > told.after)
+                .filter(|event| told.of.as_ref().is_none_or(|key| key.kind == event.kind && key.id == event.id))
+                .take(usize::try_from(told.limit).unwrap_or(0))
+                .cloned()
+                .collect()
+        });
+        Box::pin(async { found })
+    }
+}

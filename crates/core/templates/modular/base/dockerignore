@@ -3,5 +3,7 @@ target/
 **/dist/
 **/.next/
 .git/
-.env
-.env.*
+**/.env
+**/.env.*
+# What the web build is told, which anyone who opens the app can read.
+!apps/client/web/.env.production

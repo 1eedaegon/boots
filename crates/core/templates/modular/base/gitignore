@@ -1,9 +1,11 @@
 /target/
 node_modules/
 dist/
+dist-native/
 .next/
 .env
 .env.local
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+/apps/client/*/src-tauri/gen/schemas/

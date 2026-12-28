@@ -133,7 +133,8 @@ pub(super) fn write_templates(
             continue;
         }
         for file in files(backend) {
-            let template = Templates::get_template(&format!("modular/deploy/{file}"))
+            let source = if config.flow { "flow/deploy" } else { "deploy" };
+            let template = Templates::get_template(&format!("modular/{source}/{file}"))
                 .with_context(|| format!("Missing deployment template {file}"))?;
             let path = root.join("deploy").join(file);
             write_if_missing(&path, &engine.render(&template))?;
