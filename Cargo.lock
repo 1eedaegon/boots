@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "boots"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "boots-core",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "boots-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "ctrlc",
