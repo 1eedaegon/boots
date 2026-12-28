@@ -1,0 +1,9 @@
+# What stays here when `boots deploy` sends the project to Vercel, which builds from what it gets.
+.env
+.env.*
+# What the web build is told, which anyone who opens the app can read.
+!apps/client/web/.env.production
+target/
+node_modules/
+dist/
+dist-native/

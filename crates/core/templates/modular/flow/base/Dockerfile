@@ -2,7 +2,8 @@
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make && rm -rf /var/lib/apt/lists/*
 COPY . .
-ARG PACKAGE
+# Named here for who builds it without arguments, as Vercel does.
+ARG PACKAGE={{project_name}}-api
 ARG PROFILE=release
 RUN if [ -f Cargo.lock ]; then set -- --locked; fi \
     && cargo build --profile "$PROFILE" -p "$PACKAGE" "$@" \

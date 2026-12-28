@@ -160,7 +160,9 @@ pub(crate) fn finish(run: &mut Run, step: &Step, reply: Reply) -> Result<(), Err
 
 pub(crate) fn end(run: &mut Run, step: &Step, reply: Reply) {
     let attempt = run.steps.get(&step.name).map_or(0, |at| at.attempt);
-    set(run, step, StepRun { state: StepState::Done, outcome: reply.outcome, out: reply.out, attempt, due_at: None });
+    let done =
+        StepRun { state: StepState::Done, outcome: reply.outcome, out: reply.out, attempt, ..StepRun::default() };
+    set(run, step, done);
 }
 
 /// `run` with `step` failed, and what was done before it to be undone.

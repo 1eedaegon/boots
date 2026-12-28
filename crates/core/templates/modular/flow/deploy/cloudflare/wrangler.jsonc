@@ -1,0 +1,29 @@
+// The web app on Cloudflare's network, and the server in one container behind /api. The database is
+// yours: any PostgreSQL that can be reached over the internet.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "{{deployment_name}}",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "../../apps/client/web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "containers": [
+    {
+      "class_name": "Server",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../../Dockerfile", "build_context": "../.." } }
+      // Each request asks the database several times, so keep the two close to each other.
+      // "constraints": { "regions": ["WEUR"] }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "SERVER", "class_name": "Server" }] },
+  "exports": { "Server": { "type": "durable-object", "storage": "sqlite" } },
+  // Every minute, which keeps the server running for timers, `every` flows and retries. Without it
+  // the container stops 10 minutes after the last request, and those go on with the next one.
+  "triggers": { "crons": ["* * * * *"] },
+  "secrets": { "required": ["DATABASE_URL", "APP_TOKEN_KEY"] },
+  "observability": { "enabled": true }
+}

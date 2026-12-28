@@ -69,10 +69,12 @@ boots deploy --backend compose --dry-run
 boots deploy --backend helm --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
 boots deploy --backend kustomize --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
 boots deploy --backend systemd --binary target/x86_64-unknown-linux-gnu/release/my-app-api --dry-run
-boots deploy --backend cloud-run --image docker.io/org/my-app-api:v1 --region europe-west1 --dry-run
+boots deploy --backend aws --image 123456789012.dkr.ecr.eu-west-1.amazonaws.com/my-app-api:v1 --region eu-west-1 --dry-run
+boots deploy --backend vercel --dry-run
+boots deploy --backend cloudflare --dry-run
 ```
 
-Remove `--dry-run` to deploy. Compose, Helm and Kustomize run containers; Cloud Run is serverless. `boots app NAME --deploy cloud-run --postgres 17` chooses both when the app is made and keeps them in `boots.toml`, so that `boots deploy` needs no `--backend`. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
+Remove `--dry-run` to deploy. Compose, Helm and Kustomize run containers of your own. An app made with `boots app` can also go to a provider's stack: `aws` (ECS Express Mode and RDS), `vercel` (Vercel and Supabase) or `cloudflare` (Workers, Containers and a PostgreSQL of yours). `boots app NAME --deploy vercel --postgres 17` chooses both when the app is made and keeps them in `boots.toml`, so that `boots deploy` needs no `--backend`. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
 
 ## Checks
 

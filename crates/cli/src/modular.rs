@@ -55,10 +55,10 @@ pub struct Init {
 /// What the app runs on, kept in boots.toml.
 #[derive(Debug, Clone, Args)]
 struct Place {
-    /// Major version of PostgreSQL, 15 to 19 (18 if left out).
+    /// Major version of PostgreSQL, 15 to 19 (if left out 18, and 17 with vercel, as Supabase has).
     #[arg(long, value_name = "VERSION", value_parser = clap::value_parser!(u8).range(postgres_range()))]
     postgres: Option<u8>,
-    /// Where `boots deploy` puts the app: containers or serverless.
+    /// Where `boots deploy` puts the app: containers of your own, or a provider's stack.
     #[arg(long, value_enum, value_name = "BACKEND")]
     deploy: Option<DeployBackend>,
 }
@@ -245,8 +245,12 @@ enum DeployBackend {
     Kustomize,
     /// No container: a Linux binary as a user service.
     Systemd,
-    /// Serverless: Google Cloud Run, nothing to pay while nobody uses it.
-    CloudRun,
+    /// AWS: containers on ECS Express Mode, with RDS for PostgreSQL.
+    Aws,
+    /// Serverless: Vercel runs the web app, the API and a worker, over PostgreSQL at Supabase.
+    Vercel,
+    /// Cloudflare: Workers for the web app, a container for the server, over a PostgreSQL of yours.
+    Cloudflare,
 }
 
 impl From<DeployBackend> for Backend {
@@ -256,23 +260,27 @@ impl From<DeployBackend> for Backend {
             DeployBackend::Helm => Self::Helm,
             DeployBackend::Kustomize => Self::Kustomize,
             DeployBackend::Systemd => Self::Systemd,
-            DeployBackend::CloudRun => Self::CloudRun,
+            DeployBackend::Aws => Self::Aws,
+            DeployBackend::Vercel => Self::Vercel,
+            DeployBackend::Cloudflare => Self::Cloudflare,
         }
     }
 }
 
 const WHERE_TO: &str =
     "Say where to with --backend, or once and for all with `deploy = \"...\"` in boots.toml:
-  container    compose, helm, kustomize
-  serverless   cloud-run
-  neither      systemd";
+  containers of your own   compose, helm, kustomize
+  a provider's stack       aws         ECS Express Mode and RDS
+                           vercel      Vercel, serverless, and Supabase
+                           cloudflare  Workers and Containers, and a PostgreSQL of yours
+  no container             systemd";
 
 #[derive(Debug, Clone, Args)]
 pub struct Deploy {
     /// Where to; `deploy` in boots.toml if left out.
     #[arg(long, value_enum)]
     backend: Option<DeployBackend>,
-    /// Registry image for Helm, Kustomize or Cloud Run.
+    /// Registry image for Helm, Kustomize or AWS.
     #[arg(long)]
     image: Option<String>,
     /// Kubernetes namespace.
@@ -281,12 +289,9 @@ pub struct Deploy {
     /// Kubernetes context.
     #[arg(long)]
     context: Option<String>,
-    /// Google Cloud region for Cloud Run.
+    /// AWS region; that of your AWS profile if left out.
     #[arg(long)]
     region: Option<String>,
-    /// Google Cloud project for Cloud Run.
-    #[arg(long)]
-    project: Option<String>,
     /// Linux API binary for systemd. Relative paths use the workspace root.
     #[arg(long)]
     binary: Option<PathBuf>,
@@ -308,7 +313,6 @@ impl Deploy {
                 namespace: self.namespace,
                 context: self.context,
                 region: self.region,
-                project: self.project,
                 binary: self.binary,
                 dry_run: self.dry_run,
             },

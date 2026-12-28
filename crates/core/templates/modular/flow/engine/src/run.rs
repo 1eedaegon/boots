@@ -57,6 +57,9 @@ pub struct StepRun {
     /// When it is given up on, or tried again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_at: Option<i64>,
+    /// Whether the call is still to be made, by a process that works.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
 }
 
 fn is_zero(n: &u32) -> bool {

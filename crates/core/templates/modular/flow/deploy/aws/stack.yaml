@@ -1,0 +1,128 @@
+# The server and its database, in the default VPC of the account and region. ECS Express Mode runs
+# the image behind an HTTPS address of its own, and RDS keeps the data. The least it runs, whether
+# or not anyone uses it, is one small task, a load balancer and a small database.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: {{project_name}}, its server and database
+Parameters:
+  Image:
+    Type: String
+    Description: An x86 image, such as ACCOUNT.dkr.ecr.REGION.amazonaws.com/{{project_name}}-api:v1
+  Admin:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: The first admin, as email:password
+Conditions:
+  HasAdmin: !Not [!Equals [!Ref Admin, ""]]
+Resources:
+  TokenKey:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+  DatabasePassword:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+  AdminLogin:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasAdmin
+    Properties:
+      SecretString: !Ref Admin
+
+  ServerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: The server of {{project_name}}
+  DatabaseGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: The database of {{project_name}}, for its server alone
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !GetAtt ServerGroup.GroupId
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: "{{postgres}}"
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      # Days. An account on the free plan may be allowed fewer.
+      BackupRetentionPeriod: 7
+      PubliclyAccessible: false
+      DBName: app
+      MasterUsername: app
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DatabasePassword}:SecretString}}"
+      VPCSecurityGroups: [!GetAtt DatabaseGroup.GroupId]
+
+  # What starts the task: it pulls the image and hands over the secrets.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref TokenKey
+                  - !Ref DatabasePassword
+                  - !If [HasAdmin, !Ref AdminLogin, !Ref AWS::NoValue]
+  # What lets Express Mode make the load balancer, its certificate and the scaling.
+  InfrastructureRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSInfrastructureRoleforExpressGatewayServices
+
+  Server:
+    Type: AWS::ECS::ExpressGatewayService
+    Properties:
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      InfrastructureRoleArn: !GetAtt InfrastructureRole.Arn
+      HealthCheckPath: /health
+      Cpu: "256"
+      Memory: "512"
+      # Each task opens up to 10 connections, and twice as many tasks run while a new image comes in.
+      ScalingTarget: { MinTaskCount: 1, MaxTaskCount: 3 }
+      NetworkConfiguration:
+        SecurityGroups: [!GetAtt ServerGroup.GroupId]
+      PrimaryContainer:
+        Image: !Ref Image
+        ContainerPort: 8080
+        Environment:
+          - Name: DATABASE_URL
+            Value: !Sub postgres://app@${Database.Endpoint.Address}:${Database.Endpoint.Port}/app?sslmode=require
+        Secrets:
+          - { Name: PGPASSWORD, ValueFrom: !Ref DatabasePassword }
+          - { Name: APP_TOKEN_KEY, ValueFrom: !Ref TokenKey }
+          - !If [HasAdmin, { Name: APP_ADMIN, ValueFrom: !Ref AdminLogin }, !Ref AWS::NoValue]
+Outputs:
+  Address:
+    Value: !GetAtt Server.Endpoint

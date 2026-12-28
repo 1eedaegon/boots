@@ -177,11 +177,7 @@ impl Workspace {
                 POSTGRES_VERSIONS.end()
             );
         }
-        ensure!(
-            self.deploy.is_none() || self.api,
-            "Deploying requires the API component"
-        );
-        Ok(())
+        self.deploy.map_or(Ok(()), |backend| backend.check(self))
     }
 
     fn components(&self) -> Vec<Component> {

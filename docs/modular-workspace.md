@@ -47,10 +47,14 @@ commands without applying them.
 | `compose` | Containers on one machine | Its own container |
 | `helm`, `kustomize` | Containers on Kubernetes | Yours, in `DATABASE_URL` |
 | `systemd` | A Linux binary, no container | Yours |
-| `cloud-run` | Serverless, on Google Cloud | Yours, such as Cloud SQL |
+| `aws` | ECS Express Mode, with an HTTPS address | Amazon RDS, made with it |
+| `vercel` | The web app, a function and a daemon on Vercel | Supabase |
+| `cloudflare` | Workers for the web app, a container for the server | Yours, such as Supabase or Neon |
 
 `deploy = "compose"` in `boots.toml`, or `--deploy` when the workspace is made, is used when `--backend` is left out.
 
 `postgres = 18` in `boots.toml`, or `--postgres` when the app is made, is the major version of the Compose database: 15 to 19. The engine is tested with each. Compose is not started if `deploy/compose.yaml` runs another major version than `boots.toml` says, because PostgreSQL does not read the data of another one.
 
-Cloud Run replaces the service that `deploy/cloud-run/service.yaml` describes. It takes x86 images. With `minScale: "0"` nothing runs while nobody uses the app, and flows that go by time wait for the next request; `boots deploy` says so if the app has any. AWS Lambda is not offered: it freezes the server once it has answered, and flows work on after that.
+The last three are for a flow server, such as `boots app` makes, and the generated README says how to set each up once. Their files (`deploy/aws/stack.yaml`, `vercel.json`, `deploy/cloudflare/`) are written when the stack is chosen or first deployed to, and are the project's own from then on. RDS has PostgreSQL up to 18, and Supabase runs 17, which is what `--deploy vercel` picks for development as well.
+
+Flows work on after a request is answered. ECS and Cloudflare run the server all the time. A Vercel function stops between requests, so there the server runs as `answer`, which leaves that work to a daemon of the same image over the same database. AWS Lambda is not offered, because it freezes the server once it has answered.

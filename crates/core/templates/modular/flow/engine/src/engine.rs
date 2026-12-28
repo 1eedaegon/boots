@@ -134,6 +134,9 @@ pub struct Engine {
     pub(crate) ahead: AtomicI64,
     /// Whether calls are tried again at once; for tests.
     pub(crate) hurried: AtomicBool,
+    /// Whether this process makes calls and goes on with runs. If not, it leaves
+    /// them due at once for one over the same store that does.
+    pub(crate) works: AtomicBool,
     pub(crate) lives: Arc<Lives>,
     busy: AtomicUsize,
     idle: Notify,
@@ -166,6 +169,7 @@ impl Engine {
             store,
             ahead: AtomicI64::new(0),
             hurried: AtomicBool::new(false),
+            works: AtomicBool::new(true),
             lives: Arc::default(),
             busy: AtomicUsize::new(0),
             idle: Notify::new(),
@@ -175,6 +179,10 @@ impl Engine {
     pub fn now(&self) -> i64 {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX) + self.ahead.load(Ordering::SeqCst)
+    }
+
+    fn works(&self) -> bool {
+        self.works.load(Ordering::SeqCst)
     }
 
     pub(crate) fn tx(&self) -> Tx {
@@ -282,7 +290,7 @@ impl Engine {
                 };
                 let run_id = new_id(tx.now);
                 let kept = serde_json::to_value(&run).unwrap_or_default();
-                let due = Some(tx.now + TAKEN_MS);
+                let due = Some(tx.now + if self.works() { TAKEN_MS } else { 0 });
                 tx.put(Key::new(RUNS, &run_id), &run.by, Some(kept), due).await?;
                 started.push(run_id);
             }
@@ -297,8 +305,11 @@ impl Engine {
         self.take_up(after.started);
     }
 
-    /// Goes on with each of `runs` in the background.
+    /// Goes on with each of `runs` in the background, if this process works.
     pub(crate) fn take_up(self: &Arc<Self>, runs: Vec<String>) {
+        if !self.works() {
+            return;
+        }
         for run_id in runs {
             self.in_background(move |engine| async move {
                 let advanced = engine.advance(&run_id).await;
@@ -419,7 +430,7 @@ impl Engine {
                 return Ok(None);
             }
             StepState::Running if overdue => {
-                return Ok(self.again(run_id, run, step, "no answer came", now, after).err());
+                return Ok(self.overdue(run_id, run, step, now, after).err());
             }
             StepState::Failed => return Ok(Some(refuse(HIDDEN))),
             _ => return Ok(None),
@@ -508,7 +519,7 @@ impl Engine {
                 }
                 // It may have been done: nothing before it is undone until that is known.
                 StepState::Running | StepState::Undoing if overdue => {
-                    if self.again(run_id, run, step, "no answer came", now, after).is_ok() {
+                    if self.overdue(run_id, run, step, now, after).is_ok() {
                         return Ok(());
                     }
                     stuck(run_id, run, step, &mut *tx.lock().await);
@@ -554,16 +565,21 @@ impl Engine {
     ) {
         let was = run.steps.get(&step.name).cloned().unwrap_or_default();
         let undo = was.state == StepState::Undoing;
+        let left = !self.works();
         set(
             run,
             step,
             StepRun {
                 state: if undo { StepState::Undoing } else { StepState::Running },
                 attempt,
-                due_at: Some(now + wait_ms + HELD_MS),
+                due_at: Some(now + wait_ms + if left { 0 } else { HELD_MS }),
+                left,
                 ..was
             },
         );
+        if left {
+            return;
+        }
         after.calls.push(Launch {
             run_id: run_id.to_owned(),
             step: step.name.clone(),
@@ -571,6 +587,17 @@ impl Engine {
             undo,
             wait: Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0)),
         });
+    }
+
+    /// Goes on with a call whose time is up: it was left to be made, or cut short.
+    fn overdue(&self, run_id: &str, run: &mut Run, step: &Step, now: i64, after: &mut After) -> Result<(), Error> {
+        match run.steps.get(&step.name) {
+            Some(StepRun { left: true, attempt, .. }) => {
+                self.launch(run_id, run, step, *attempt, 0, now, after);
+                Ok(())
+            }
+            _ => self.again(run_id, run, step, "no answer came", now, after),
+        }
     }
 
     /// Has the call of `step` made again, or tells that it was tried enough.

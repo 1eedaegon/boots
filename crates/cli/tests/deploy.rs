@@ -118,12 +118,11 @@ fn another_major_version_is_not_started_on_the_data_of_the_last() {
 #[test]
 fn where_it_runs_is_kept_and_may_be_overruled() {
     let temp = TempProject::new();
-    let (project, config) = app(&temp, "placed", &["--deploy", "cloud-run"]);
-    assert!(config.contains("deploy = \"cloud-run\"\n"), "{config}");
-    let image = ["--image", "docker.io/org/placed-api:v1"];
-    let kept = run_boots_command(&[&["deploy", "--dry-run"], &image[..]].concat(), &project);
+    let (project, config) = app(&temp, "placed", &["--deploy", "vercel"]);
+    assert!(config.contains("deploy = \"vercel\"\n"), "{config}");
+    let kept = run_boots_command(&["deploy", "--dry-run"], &project);
     assert!(
-        kept.stdout.contains("gcloud run services replace"),
+        kept.stdout.contains("vercel deploy --prod"),
         "{}{}",
         kept.stdout,
         kept.stderr
@@ -134,9 +133,89 @@ fn where_it_runs_is_kept_and_may_be_overruled() {
     let (project, _) = app(&temp, "nowhere", &[]);
     let asked = run_boots_command(&["deploy", "--dry-run"], &project);
     assert!(!asked.success);
-    for choice in ["container", "compose", "serverless", "cloud-run"] {
+    for choice in ["container", "compose", "aws", "vercel", "cloudflare"] {
         assert!(asked.stderr.contains(choice), "{choice}: {}", asked.stderr);
     }
+}
+
+#[test]
+fn only_the_stack_that_was_chosen_leaves_files() {
+    let temp = TempProject::new();
+    let files = [
+        ("aws", &["deploy/aws/stack.yaml"][..]),
+        ("vercel", &["vercel.json", ".vercelignore"]),
+        (
+            "cloudflare",
+            &[
+                "deploy/cloudflare/wrangler.jsonc",
+                "deploy/cloudflare/worker.ts",
+                "apps/client/web/public/_headers",
+            ],
+        ),
+    ];
+    let (usual, _) = app(&temp, "usual", &[]);
+    for (chosen, own) in files {
+        let (project, _) = app(&temp, &format!("on-{chosen}"), &["--deploy", chosen]);
+        for (stack, files) in files {
+            for file in files {
+                assert_eq!(project.join(file).is_file(), stack == chosen, "{file}");
+                assert!(!usual.join(file).exists(), "{file}");
+            }
+        }
+        for file in own {
+            let text = fs::read_to_string(project.join(file)).unwrap();
+            // What is left in braces is for AWS to fill in.
+            let left = text.replace("{{resolve:secretsmanager:", "");
+            assert!(!left.contains("{{"), "{file}: {text}");
+        }
+    }
+}
+
+#[test]
+fn each_stack_gets_a_postgres_that_it_has() {
+    let temp = TempProject::new();
+    let (_, config) = app(&temp, "supa", &["--deploy", "vercel"]);
+    assert!(config.contains("postgres = 17\n"), "{config}");
+    let (project, config) = app(&temp, "rds", &["--deploy", "aws"]);
+    assert!(config.contains("postgres = 18\n"), "{config}");
+    let stack = fs::read_to_string(project.join("deploy/aws/stack.yaml")).unwrap();
+    assert!(stack.contains("EngineVersion: \"18\"\n"), "{stack}");
+
+    let newer = ["app", "newer", "--deploy", "aws", "--postgres", "19"];
+    let refused = run_boots_command(&newer, temp.path());
+    assert!(!refused.success && refused.stderr.contains("RDS"));
+    assert!(!project_path(&temp, "newer").exists());
+
+    let (project, _) = app(&temp, "own", &["--deploy", "vercel", "--postgres", "18"]);
+    let told = run_boots_command(&["deploy", "--dry-run"], &project);
+    assert!(told.success && told.stderr.contains("Supabase runs PostgreSQL 17"));
+}
+
+#[test]
+fn a_stack_is_for_an_app_it_can_run() {
+    let temp = TempProject::new();
+    for (args, told) in [
+        (&["--server", "api", "--deploy", "aws"][..], "flow"),
+        (&["--server", "flow", "--deploy", "vercel"], "--web"),
+        (&["--server", "flow", "--deploy", "cloudflare"], "--web"),
+    ] {
+        let refused = run_boots_command(&[&["init", "a"], args].concat(), temp.path());
+        assert!(!refused.success, "{args:?}");
+        assert!(refused.stderr.contains(told), "{}", refused.stderr);
+        assert!(!project_path(&temp, "a").exists());
+    }
+    // The desktop app brings the web app with it.
+    let desktop = [
+        "init",
+        "b",
+        "--server",
+        "flow",
+        "--desktop",
+        "--deploy",
+        "vercel",
+    ];
+    let made = run_boots_command(&desktop, temp.path());
+    assert!(made.success, "{}", made.stderr);
 }
 
 #[test]
@@ -145,16 +224,16 @@ fn options_of_another_backend_are_refused() {
     let (project, _) = app(&temp, "strict", &[]);
     let image = ["--image", "docker.io/org/strict-api:v1"];
     for (args, told) in [
-        (vec!["cloud-run"], "--image"),
+        (vec!["aws"], "--image"),
+        ([&["vercel"][..], &image].concat(), "--image"),
         (
-            [&["cloud-run", "--namespace", "x"][..], &image].concat(),
+            [&["aws", "--namespace", "x"][..], &image].concat(),
             "--namespace",
         ),
         (
-            [&["helm", "--region", "europe-west1"][..], &image].concat(),
+            [&["helm", "--region", "eu-west-1"][..], &image].concat(),
             "--region",
         ),
-        (vec!["compose", "--project", "x"], "--project"),
     ] {
         let args = [&["deploy", "--dry-run", "--backend"][..], &args].concat();
         let refused = run_boots_command(&args, &project);
@@ -163,101 +242,125 @@ fn options_of_another_backend_are_refused() {
     }
 }
 
+/// Runs `boots deploy` with `args` in `project` where each of `tools` only tells what it was asked.
 #[cfg(unix)]
-#[test]
-fn cloud_run_gets_the_image_and_no_secret_in_the_open() {
+fn deployed(temp: &TempProject, project: &Path, tools: &[&str], args: &[&str]) -> String {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    let temp = TempProject::new();
-    let (project, _) = app(&temp, "cloudy", &["--deploy", "cloud-run"]);
-    // Stands in for gcloud: keeps what it was told and the file it was given.
-    let tools = temp.path().join("tools");
-    fs::create_dir(&tools).unwrap();
-    let gcloud = tools.join("gcloud");
-    fs::write(
-        &gcloud,
-        "#!/bin/sh\necho \"$@\" > \"$KEPT/args\"\ncat \"$4\" > \"$KEPT/service.yaml\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
-    let deployed = Command::new(env!("CARGO_BIN_EXE_boots"))
-        .args(["deploy", "--image", "docker.io/org/cloudy-api:v1"])
-        .args(["--region", "europe-west1", "--project", "mine"])
-        .current_dir(&project)
+    let dir = temp.path().join("tools");
+    fs::create_dir_all(&dir).unwrap();
+    for tool in tools {
+        let file = dir.join(tool);
+        fs::write(&file, format!("#!/bin/sh\necho \"{tool} $@\"\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let done = Command::new(env!("CARGO_BIN_EXE_boots"))
+        .arg("deploy")
+        .args(args)
+        .current_dir(project)
         .env("PATH", path)
-        .env("KEPT", temp.path())
         .output()
         .unwrap();
-    let told = String::from_utf8_lossy(&deployed.stderr);
-    assert!(deployed.status.success(), "{told}");
-    // The sample app has nothing that goes by time.
-    assert!(!told.contains("minScale"), "{told}");
+    let told = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{told}");
+    String::from_utf8(done.stdout).unwrap()
+}
 
-    let kept = |name: &str| fs::read_to_string(temp.path().join(name)).unwrap();
-    let args = kept("args");
-    assert!(args.starts_with("run services replace "), "{args}");
-    assert!(
-        args.ends_with(" --region europe-west1 --project mine\n"),
-        "{args}"
+#[cfg(unix)]
+#[test]
+fn aws_gets_the_image_and_tells_the_address() {
+    let temp = TempProject::new();
+    let (project, _) = app(&temp, "cloudy", &["--deploy", "aws"]);
+    let image = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/cloudy-api:v1";
+    let args = ["--image", image, "--region", "eu-west-1"];
+    let asked = deployed(&temp, &project, &["aws"], &args);
+    let (deploy, tell) = asked.trim_end().split_once('\n').unwrap();
+    assert_eq!(
+        deploy,
+        format!(
+            "aws cloudformation deploy --template-file deploy/aws/stack.yaml --stack-name cloudy \
+             --capabilities CAPABILITY_IAM --parameter-overrides Image={image} --region eu-west-1"
+        )
     );
-    let service = kept("service.yaml");
-    assert!(
-        service.contains("image: docker.io/org/cloudy-api:v1\n"),
-        "{service}"
-    );
-    assert!(service.contains("cpu-throttling: \"false\""), "{service}");
-    for secret in ["DATABASE_URL", "APP_TOKEN_KEY"] {
-        let from = service.split(&format!("name: {secret}\n")).nth(1).unwrap();
-        assert!(from.trim_start().starts_with("valueFrom:"), "{secret}");
+    assert!(tell.starts_with("aws cloudformation describe-stacks --stack-name cloudy "));
+
+    let readme = fs::read_to_string(project.join("README.md")).unwrap();
+    assert!(readme.contains("--stack-name cloudy "), "{readme}");
+    assert!(!readme.contains("{{"), "{readme}");
+
+    // The task gets its secrets by reference, never in the open.
+    let stack = fs::read_to_string(project.join("deploy/aws/stack.yaml")).unwrap();
+    for secret in ["PGPASSWORD", "APP_TOKEN_KEY", "APP_ADMIN"] {
+        assert!(
+            stack.contains(&format!("{{ Name: {secret}, ValueFrom: !Ref ")),
+            "{secret}"
+        );
     }
-    // The file of the project keeps no image, so that the next one can be named.
-    let own = fs::read_to_string(project.join("deploy/cloud-run/service.yaml")).unwrap();
-    assert!(!own.contains("cloudy-api:v1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cloudflare_gets_the_web_app_built_first() {
+    let temp = TempProject::new();
+    let (project, _) = app(&temp, "edge", &["--deploy", "cloudflare"]);
+    let asked = deployed(&temp, &project, &["npm", "npx"], &[]);
+    let asked: Vec<&str> = asked.lines().collect();
+    assert!(asked[0].starts_with("npm install"), "{asked:?}");
+    assert_eq!(
+        asked[1..],
+        [
+            "npm run build -w edge-web",
+            "npx --yes wrangler deploy --config deploy/cloudflare/wrangler.jsonc",
+        ]
+    );
+}
+
+/// What the server tells browsers never to do has to be told as well where it does not serve the pages.
+#[test]
+fn pages_are_guarded_wherever_they_are_served() {
+    let temp = TempProject::new();
+    let (vercel, _) = app(&temp, "one", &["--deploy", "vercel"]);
+    let (cloudflare, _) = app(&temp, "other", &["--deploy", "cloudflare"]);
+    let server = fs::read_to_string(vercel.join("crates/flow/src/server/http.rs")).unwrap();
+    let (_, guard) = server.split_once("const SAID").unwrap();
+    let (guard, _) = guard.split_once("];\n").unwrap();
+    let said: Vec<&str> = guard.split('"').skip(1).step_by(2).collect();
+    assert_eq!(said.len(), 4, "{guard}");
+    for file in [
+        vercel.join("vercel.json"),
+        cloudflare.join("apps/client/web/public/_headers"),
+    ] {
+        let text = fs::read_to_string(&file).unwrap();
+        for value in &said {
+            assert!(text.contains(value), "{} lacks {value}", file.display());
+        }
+    }
 }
 
 #[test]
-fn flows_that_go_by_time_are_warned_of_where_nothing_runs_at_times() {
+fn secrets_and_builds_stay_off_vercel() {
     let temp = TempProject::new();
-    let (project, _) = app(&temp, "timely", &["--deploy", "cloud-run"]);
-    let yaml = project.join("crates/core/app.yaml");
-    let flows = fs::read_to_string(&yaml).unwrap();
-    fs::write(
-        &yaml,
-        format!("{flows}\n  tidy:\n    on: every 10m\n    steps:\n      go:\n"),
-    )
-    .unwrap();
-    let args = [
-        "deploy",
-        "--dry-run",
-        "--image",
-        "docker.io/org/timely-api:v1",
-    ];
-    let told = run_boots_command(&args, &project);
-    assert!(
-        told.success && told.stderr.contains("minScale"),
-        "{}",
-        told.stderr
-    );
+    let (project, _) = app(&temp, "quiet", &["--deploy", "vercel"]);
+    let text = fs::read_to_string(project.join(".vercelignore")).unwrap();
+    for left_out in [".env", ".env.*", "target/", "node_modules/"] {
+        assert!(
+            text.lines().any(|line| line == left_out),
+            "{left_out}: {text}"
+        );
+    }
+}
 
-    let service = project.join("deploy/cloud-run/service.yaml");
-    let one = fs::read_to_string(&service)
-        .unwrap()
-        .replace("minScale: \"0\"", "minScale: \"1\"");
-    fs::write(&service, one).unwrap();
-    let quiet = run_boots_command(&args, &project);
-    assert!(
-        quiet.success && !quiet.stderr.contains("minScale"),
-        "{}",
-        quiet.stderr
-    );
-
-    // A dry run does not promise what the real one refuses.
-    let named = fs::read_to_string(&service)
-        .unwrap()
-        .replace("boots-api-placeholder", "example/other:1");
-    fs::write(&service, named).unwrap();
-    let refused = run_boots_command(&args, &project);
-    assert!(!refused.success && refused.stderr.contains("image of its own"));
+#[test]
+fn on_vercel_what_answers_leaves_the_work_to_the_worker() {
+    let temp = TempProject::new();
+    let (project, _) = app(&temp, "split", &["--deploy", "vercel"]);
+    let text = fs::read_to_string(project.join("vercel.json")).unwrap();
+    let (services, daemons) = text.split_once("\"daemons\"").unwrap();
+    assert!(services.contains("\"command\": [\"answer\"]"), "{text}");
+    // Without a command it runs as the image says: it serves, and works.
+    assert!(!daemons.contains("command"), "{text}");
+    let image = fs::read_to_string(project.join("Dockerfile")).unwrap();
+    assert!(image.contains("ARG PACKAGE=split-api\n"), "{image}");
 }

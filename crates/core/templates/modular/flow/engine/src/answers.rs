@@ -206,7 +206,7 @@ mod tests {
     use crate::app::App;
     use crate::cx::Cx;
     use crate::engine::Start;
-    use crate::store::Memory;
+    use crate::store::{Memory, Store};
 
     const YAML: &str = "
 name: a
@@ -251,6 +251,30 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
             sweep(&engine).await;
         }
         assert_eq!(times.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_only_answers_leaves_the_call_to_who_works() {
+        let store = Arc::default();
+        let (front, asked) = engine(&store, async || Ok(Reply::done()));
+        front.works.store(false, Ordering::SeqCst);
+        go(&front).await;
+        front.quiet().await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "it may be stopped once it has answered");
+
+        // At once, and as the first attempt: nothing was cut short.
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&attempts);
+        let app = App::new(YAML).on("go.call", move |cx: Cx| {
+            kept.lock().unwrap().push(cx.attempt());
+            async { Ok(Reply::done()) }
+        });
+        let back = Engine::new(app, Arc::<Memory>::clone(&store)).unwrap();
+        for _ in 0..3 {
+            sweep(&back).await;
+        }
+        assert_eq!(*attempts.lock().unwrap(), [1]);
+        assert!(store.due(i64::MAX, 10).await.unwrap().is_empty(), "the run is over");
     }
 
     #[test]

@@ -1,4 +1,8 @@
-use super::{Workspace, execute::run};
+use super::{
+    Workspace,
+    execute::{npm_install, run},
+    plan::npm,
+};
 use crate::{TemplateEngine, Templates};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,6 +19,9 @@ pub const POSTGRES_VERSIONS: RangeInclusive<u8> = 15..=19;
 pub(super) const POSTGRES_DEFAULT: u8 = 18;
 /// The first version whose image keeps its data in a folder for each version.
 const POSTGRES_WITH_VERSIONED_DATA: u8 = 18;
+/// What Supabase runs, and the newest that RDS has.
+const POSTGRES_ON_SUPABASE: u8 = 17;
+const POSTGRES_NEWEST_ON_RDS: u8 = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -23,21 +30,57 @@ pub enum Backend {
     Compose,
     Kustomize,
     Systemd,
-    CloudRun,
+    Aws,
+    Vercel,
+    Cloudflare,
 }
 
 impl Backend {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Compose,
         Self::Helm,
         Self::Kustomize,
         Self::Systemd,
-        Self::CloudRun,
+        Self::Aws,
+        Self::Vercel,
+        Self::Cloudflare,
     ];
 
     /// Whether it runs an image from a registry.
     fn takes_image(self) -> bool {
-        matches!(self, Self::Helm | Self::Kustomize | Self::CloudRun)
+        matches!(self, Self::Helm | Self::Kustomize | Self::Aws)
+    }
+
+    /// Whether it is one provider's own, with files that only who chose it has.
+    fn is_stack(self) -> bool {
+        matches!(self, Self::Aws | Self::Vercel | Self::Cloudflare)
+    }
+
+    /// The version of PostgreSQL an app gets here unless another is chosen.
+    pub(super) fn usual_postgres(self) -> u8 {
+        match self {
+            Self::Vercel => POSTGRES_ON_SUPABASE,
+            _ => POSTGRES_DEFAULT,
+        }
+    }
+
+    /// Whether an app such as `config` can run here.
+    pub(super) fn check(self, config: &Workspace) -> Result<()> {
+        ensure!(config.api, "Deploying requires the API component");
+        ensure!(
+            config.flow || !self.is_stack(),
+            "aws, vercel and cloudflare are for a flow server, such as `boots app` makes"
+        );
+        ensure!(
+            config.web.is_some() || !matches!(self, Self::Vercel | Self::Cloudflare),
+            "vercel and cloudflare serve the web app next to the server: add --web vite"
+        );
+        ensure!(
+            self != Self::Aws
+                || config.postgres.unwrap_or(POSTGRES_DEFAULT) <= POSTGRES_NEWEST_ON_RDS,
+            "The newest PostgreSQL that Amazon RDS has is {POSTGRES_NEWEST_ON_RDS}"
+        );
+        Ok(())
     }
 }
 
@@ -47,17 +90,13 @@ pub struct Deployment {
     pub namespace: Option<String>,
     pub context: Option<String>,
     pub region: Option<String>,
-    pub project: Option<String>,
     pub binary: Option<PathBuf>,
     pub dry_run: bool,
 }
 
 const IMAGE_PLACEHOLDER: &str = "boots-api-placeholder";
-const GCLOUD: &str = if cfg!(windows) {
-    "gcloud.cmd"
-} else {
-    "gcloud"
-};
+/// The longest name of a Helm release, and what fits in the names made of it elsewhere.
+const LONGEST_RELEASE: usize = 53;
 
 impl Deployment {
     fn validate(&self) -> Result<()> {
@@ -66,7 +105,7 @@ impl Deployment {
             let image = self
                 .image
                 .as_deref()
-                .context("--image is required for Helm, Kustomize and Cloud Run")?;
+                .context("--image is required for Helm, Kustomize and AWS")?;
             ensure!(
                 !image.starts_with('-')
                     && !image.is_empty()
@@ -78,15 +117,15 @@ impl Deployment {
         }
         ensure!(
             self.backend.takes_image() || self.image.is_none(),
-            "--image applies to Helm, Kustomize and Cloud Run"
+            "--image applies to Helm, Kustomize and AWS; the others build it"
         );
         ensure!(
             kubernetes || (self.namespace.is_none() && self.context.is_none()),
             "--namespace and --context apply to Helm and Kustomize"
         );
         ensure!(
-            self.backend == Backend::CloudRun || (self.region.is_none() && self.project.is_none()),
-            "--region and --project apply to Cloud Run"
+            self.backend == Backend::Aws || self.region.is_none(),
+            "--region applies to AWS; vercel.json and wrangler.jsonc say where the others run"
         );
         ensure!(
             (self.backend == Backend::Systemd) == self.binary.is_some(),
@@ -97,10 +136,7 @@ impl Deployment {
 }
 
 pub fn deploy(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
-    ensure!(
-        config.api,
-        "Deploy requires a workspace with the API component"
-    );
+    request.backend.check(config)?;
     request.validate()?;
     if !request.dry_run {
         ensure!(
@@ -111,26 +147,25 @@ pub fn deploy(root: &Path, config: &Workspace, request: &Deployment) -> Result<(
     }
     match request.backend {
         Backend::Compose => compose(root, config, request),
-        Backend::CloudRun => cloud_run(root, config, request),
+        Backend::Aws => aws(root, config, request),
+        Backend::Vercel => vercel(root, config, request),
+        Backend::Cloudflare => cloudflare(root, config, request),
         Backend::Helm => helm(root, config, request),
         Backend::Kustomize => kustomize(root, request),
         Backend::Systemd => systemd(root, config, request),
     }
 }
 
-/// The longest name of a Helm release, and of a Cloud Run service.
-const LONGEST_RELEASE: usize = 53;
-const LONGEST_SERVICE: usize = 49;
-
-fn resource_name(project: &str, longest: usize) -> String {
-    if project.len() <= longest {
+/// `project` as the name of a release, a stack or a Worker.
+pub(super) fn resource_name(project: &str) -> String {
+    if project.len() <= LONGEST_RELEASE {
         return project.to_owned();
     }
     // Keep long workspace names distinct.
     let hash = project.bytes().fold(0x811c9dc5u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
     });
-    let kept = longest - "-00000000".len();
+    let kept = LONGEST_RELEASE - "-00000000".len();
     format!("{}-{hash:08x}", project[..kept].trim_end_matches('-'))
 }
 
@@ -144,7 +179,25 @@ fn files(backend: Backend) -> &'static [&'static str] {
         ],
         Backend::Kustomize => &["kustomize/kustomization.yaml", "kustomize/api.yaml"],
         Backend::Systemd => &["systemd/api.service"],
-        Backend::CloudRun => &["cloud-run/service.yaml"],
+        Backend::Aws => &["aws/stack.yaml"],
+        Backend::Vercel => &["vercel/vercel.json", "vercel/vercelignore"],
+        Backend::Cloudflare => &[
+            "cloudflare/wrangler.jsonc",
+            "cloudflare/worker.ts",
+            "cloudflare/headers",
+        ],
+    }
+}
+
+/// Where a template goes in the workspace.
+fn place(file: &str) -> PathBuf {
+    match file {
+        // Vercel looks for it at the root, and builds from there.
+        "vercel/vercel.json" => "vercel.json".into(),
+        "vercel/vercelignore" => ".vercelignore".into(),
+        // The web build copies it next to the pages, where Cloudflare looks for it.
+        "cloudflare/headers" => "apps/client/web/public/_headers".into(),
+        _ => Path::new("deploy").join(file),
     }
 }
 
@@ -159,20 +212,20 @@ pub(super) fn write_templates(
     let postgres = config.postgres.unwrap_or(POSTGRES_DEFAULT);
     engine.set("postgres", &postgres.to_string());
     engine.set("postgres_data", postgres_data(postgres));
+    engine.set("deployment_name", &resource_name(&config.name));
     for backend in Backend::ALL {
-        if selected.is_some_and(|selected| selected != backend) {
+        let wanted = match selected {
+            Some(selected) => selected == backend,
+            None => !backend.is_stack() || config.deploy == Some(backend),
+        };
+        if !wanted {
             continue;
         }
-        let longest = match backend {
-            Backend::CloudRun => LONGEST_SERVICE,
-            _ => LONGEST_RELEASE,
-        };
-        engine.set("deployment_name", &resource_name(&config.name, longest));
         for file in files(backend) {
             let source = if config.flow { "flow/deploy" } else { "deploy" };
             let template = Templates::get_template(&format!("modular/{source}/{file}"))
                 .with_context(|| format!("Missing deployment template {file}"))?;
-            let path = root.join("deploy").join(file);
+            let path = root.join(place(file));
             write_if_missing(&path, &engine.render(&template))?;
         }
     }
@@ -264,67 +317,81 @@ fn compose(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> 
     )
 }
 
-/// Replaces the service as `deploy/cloud-run/service.yaml` describes it, with the image given.
-fn cloud_run(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
-    const FILE: &str = "deploy/cloud-run/service.yaml";
-    let image = request.image.as_deref().context("Missing image")?;
-    let service = match fs::read_to_string(root.join(FILE)) {
-        Ok(text) => text,
-        // It would be written now, but not for a dry run.
-        Err(error) if error.kind() == ErrorKind::NotFound && request.dry_run => {
-            IMAGE_PLACEHOLDER.to_owned()
-        }
-        Err(error) => return Err(error).with_context(|| format!("Reading {FILE}")),
-    };
-    ensure!(
-        service.contains(IMAGE_PLACEHOLDER),
-        "{FILE} names an image of its own; write `image: {IMAGE_PLACEHOLDER}` there, which --image replaces"
+/// What npm runs without having it installed.
+fn npx() -> &'static str {
+    if cfg!(windows) { "npx.cmd" } else { "npx" }
+}
+
+/// Brings the stack to what `deploy/aws/stack.yaml` says, with the image given, and tells its address.
+fn aws(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
+    let image = format!(
+        "Image={}",
+        request.image.as_deref().context("Missing image")?
     );
-    if config.flow && sleeps(&service) && goes_by_time(root) {
+    let stack = resource_name(&config.name);
+    let region = request.region.as_deref();
+    let region: Vec<&str> = region.into_iter().flat_map(|at| ["--region", at]).collect();
+    let deploy = [
+        "cloudformation",
+        "deploy",
+        "--template-file",
+        "deploy/aws/stack.yaml",
+        "--stack-name",
+        &stack,
+        "--capabilities",
+        "CAPABILITY_IAM",
+        "--parameter-overrides",
+        &image,
+    ];
+    let tell = [
+        "cloudformation",
+        "describe-stacks",
+        "--stack-name",
+        &stack,
+        "--query",
+        "Stacks[0].Outputs[0].OutputValue",
+        "--output",
+        "text",
+    ];
+    invoke(root, request, "aws", &[&deploy[..], &region].concat())?;
+    invoke(root, request, "aws", &[&tell[..], &region].concat())
+}
+
+/// Sends the workspace to Vercel, which builds the web app and the image itself.
+fn vercel(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
+    let version = config.postgres.unwrap_or(POSTGRES_DEFAULT);
+    if version != POSTGRES_ON_SUPABASE {
         eprintln!(
-            "note: app.yaml has flows that go by time, and with minScale \"0\" nothing runs while nobody uses the app: \
-             they go on with the next request. Set minScale \"1\" in {FILE} if they must be on time"
+            "note: Supabase runs PostgreSQL {POSTGRES_ON_SUPABASE}, and `postgres = {version}` in boots.toml is only for Compose"
         );
     }
-    let mut args = vec!["run", "services", "replace"];
-    let mut place = Vec::new();
-    for (flag, value) in [
-        ("--region", &request.region),
-        ("--project", &request.project),
-    ] {
-        if let Some(value) = value {
-            place.extend([flag, value.as_str()]);
-        }
-    }
-    if request.dry_run {
-        args.push(FILE);
-        args.extend(place);
-        println!("Cloud Run image: {image}");
-        return invoke(root, request, GCLOUD, &args);
-    }
-    let stage = tempfile::tempdir()?;
-    let file = stage.path().join("service.yaml");
-    fs::write(&file, service.replace(IMAGE_PLACEHOLDER, image))?;
-    args.push(
-        file.to_str()
-            .context("Expected a UTF-8 path for Cloud Run")?,
-    );
-    args.extend(place);
-    invoke(root, request, GCLOUD, &args)
+    invoke(
+        root,
+        request,
+        npx(),
+        &["--yes", "vercel", "deploy", "--prod"],
+    )
 }
 
-/// Whether the service may have no instance at all.
-fn sleeps(service: &str) -> bool {
-    service
-        .lines()
-        .any(|line| line.trim() == "autoscaling.knative.dev/minScale: \"0\"")
-}
-
-/// Whether some flow starts or ends a step at a time of its own.
-fn goes_by_time(root: &Path) -> bool {
-    let yaml = fs::read_to_string(root.join("crates/core/app.yaml")).unwrap_or_default();
-    let says = |word: &str| yaml.contains(word);
-    says("on: every ") || ((says("wait:") || says("ask:")) && says("timeout:"))
+/// Builds the web app here and sends it with the Worker and the image, which wrangler builds with Docker.
+fn cloudflare(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
+    if !request.dry_run {
+        npm_install(root)?;
+    }
+    let web = format!("{}-web", config.name);
+    invoke(root, request, npm(), &["run", "build", "-w", &web])?;
+    invoke(
+        root,
+        request,
+        npx(),
+        &[
+            "--yes",
+            "wrangler",
+            "deploy",
+            "--config",
+            "deploy/cloudflare/wrangler.jsonc",
+        ],
+    )
 }
 
 fn cluster_args<'a>(request: &'a Deployment, context_flag: &'static str) -> Vec<&'a str> {
@@ -339,7 +406,7 @@ fn cluster_args<'a>(request: &'a Deployment, context_flag: &'static str) -> Vec<
 }
 
 fn helm(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
-    let release = resource_name(&config.name, LONGEST_RELEASE);
+    let release = resource_name(&config.name);
     let image = format!(
         "image={}",
         request.image.as_deref().context("Missing image")?
@@ -495,11 +562,9 @@ mod tests {
     #[test]
     fn long_names_fit_where_they_go_and_stay_distinct() {
         let (one, other) = ("a".repeat(63) + "b", "a".repeat(63) + "c");
-        for longest in [LONGEST_RELEASE, LONGEST_SERVICE] {
-            assert_eq!(resource_name("short", longest), "short");
-            assert_eq!(resource_name(&one, longest).len(), longest);
-            assert_ne!(resource_name(&one, longest), resource_name(&other, longest));
-        }
+        assert_eq!(resource_name("short"), "short");
+        assert_eq!(resource_name(&one).len(), LONGEST_RELEASE);
+        assert_ne!(resource_name(&one), resource_name(&other));
     }
 
     #[test]

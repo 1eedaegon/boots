@@ -1,8 +1,9 @@
 //! Keeps everything in PostgreSQL, in two tables.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
 use sqlx::{AssertSqlSafe, Connection, QueryBuilder, Row, raw_sql};
 
 use serde_json::Value;
@@ -16,6 +17,11 @@ const MAKING: i64 = 0x666c_6f77;
 /// Any other. Who writes events shares it, who reads them all has it alone: so
 /// none with a lower `seq` is still to come when one is read.
 const TELLING: i64 = MAKING + 1;
+/// How many connections a process opens at most, unless it is told.
+pub(super) const CONNECTIONS: u32 = 10;
+/// How long a connection has to answer before it is used. One may have died unnoticed while the
+/// process was stopped, as it is between requests in some places.
+const ALIVE: Duration = Duration::from_secs(1);
 
 const TABLES: &str = r#"
 create table if not exists flow_docs (
@@ -41,6 +47,15 @@ create table if not exists flow_events (
     data jsonb not null
 );
 create index if not exists flow_events_of on flow_events (kind, id, seq);
+-- Supabase lets whoever has the public key, as `anon`, at tables without row security. It does not
+-- hold their owner, who we are. Asked for once, as it waits for everyone at the table to be done.
+do $$ begin
+    if exists (select from pg_roles where rolname = 'anon')
+        and exists (select from pg_class where oid = 'flow_docs'::regclass and not relrowsecurity) then
+        alter table flow_docs enable row level security;
+        alter table flow_events enable row level security;
+    end if;
+end $$;
 "#;
 
 /// One statement, so one trip. What was read is locked for others to read, what
@@ -97,8 +112,8 @@ fn raced(error: &sqlx::Error) -> bool {
 }
 
 impl Postgres {
-    pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        Self::open(url.parse()?).await
+    pub async fn connect(url: &str, connections: u32) -> Result<Self, StoreError> {
+        Self::open(url.parse()?, connections).await
     }
 
     /// Connects to a new schema of the database at `url`.
@@ -107,11 +122,23 @@ impl Postgres {
         let schema = format!("test_{}", new_id(0));
         let mut connection = PgConnection::connect_with(&to).await?;
         raw_sql(AssertSqlSafe(format!("create schema {schema}"))).execute(&mut connection).await?;
-        Self::open(to.options([("search_path", schema)])).await
+        Self::open(to.options([("search_path", schema)]), CONNECTIONS).await
     }
 
-    async fn open(to: PgConnectOptions) -> Result<Self, StoreError> {
-        let pool = PgPool::connect_with(to).await?;
+    async fn open(to: PgConnectOptions, connections: u32) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(connections)
+            // The pool's own test waits for as long as a request may take. An error, unlike `false`,
+            // drops the connection without a goodbye, which would wait as well.
+            .test_before_acquire(false)
+            .before_acquire(|connection, _| {
+                Box::pin(async {
+                    let answered = tokio::time::timeout(ALIVE, connection.ping()).await;
+                    answered.map_err(|_| sqlx::Error::PoolTimedOut)?.map(|()| true)
+                })
+            })
+            .connect_with(to)
+            .await?;
         let mut making = pool.begin().await?;
         sqlx::query("select pg_advisory_xact_lock($1)").bind(MAKING).execute(&mut *making).await?;
         raw_sql(TABLES).execute(&mut *making).await?;
@@ -254,5 +281,70 @@ impl Store for Postgres {
             };
             Ok(rows.iter().map(event).collect::<Result<_, sqlx::Error>>()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Passes on what comes to it for the database, until it is told that those there now are dead.
+    async fn line_to(database: String, dead: tokio::sync::watch::Receiver<u32>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut here, _)) = listener.accept().await {
+                let (database, mut dead) = (database.clone(), dead.clone());
+                dead.mark_unchanged();
+                tokio::spawn(async move {
+                    let mut there = tokio::net::TcpStream::connect(database).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut here, &mut there) => {}
+                        // Nobody is told: what is sent is not answered.
+                        _ = dead.changed() => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_died_in_its_sleep_does_not_hold_up_a_request() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let to: PgConnectOptions = url.parse().unwrap();
+        let (kill, dead) = tokio::sync::watch::channel(0);
+        let port = line_to(format!("{}:{}", to.get_host(), to.get_port()), dead).await;
+        let store = Postgres::open(to.host("127.0.0.1").port(port), 1).await.unwrap();
+        // It is asked once more as it goes back to the pool.
+        while store.0.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        kill.send(1).unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), store.due(0, 1)).await;
+        assert!(read.expect("it is noticed soon").is_ok());
+    }
+
+    #[tokio::test]
+    async fn on_supabase_whoever_has_the_public_key_reads_nothing() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let mut admin = PgConnection::connect(&url).await.unwrap();
+        // Another test run may have made it.
+        let _ = raw_sql("create role anon").execute(&mut admin).await;
+        let store = Postgres::connect_apart(&url).await.unwrap();
+        let note = Doc { version: 1, body: Some(json!({"title": "mine"})), ..Doc::default() };
+        let batch = Batch { put: vec![(Key::new("note", "1"), note)], ..Batch::default() };
+        assert!(store.commit(batch).await.unwrap());
+
+        let count = "select count(*) from flow_docs";
+        let mut theirs = store.0.begin().await.unwrap();
+        let schema: String = sqlx::query_scalar("select current_schema()").fetch_one(&mut *theirs).await.unwrap();
+        let open =
+            format!("grant usage on schema {schema} to anon; grant all on flow_docs to anon; set local role anon");
+        raw_sql(AssertSqlSafe(open)).execute(&mut *theirs).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&mut *theirs).await.unwrap(), 0);
+        theirs.rollback().await.unwrap();
     }
 }

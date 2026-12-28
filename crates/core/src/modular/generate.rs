@@ -1,22 +1,25 @@
-use super::{CONFIG_FILE, Component, Web, Workspace, flow};
+use super::{Backend, CONFIG_FILE, Component, Web, Workspace, deploy::POSTGRES_DEFAULT, flow};
 use crate::{TemplateEngine, Templates};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn generate(base: &Path, config: &Workspace) -> Result<PathBuf> {
-    config.validate()?;
+    let usual_postgres = || {
+        config
+            .deploy
+            .map_or(POSTGRES_DEFAULT, Backend::usual_postgres)
+    };
     let config = Workspace {
         lib: config.lib || config.api && !config.flow,
         // The desktop and mobile apps of flows show the web app.
         web: config
             .web
             .or((config.flow && (config.desktop || config.mobile)).then_some(Web::Vite)),
-        postgres: config
-            .postgres
-            .or(config.flow.then_some(super::deploy::POSTGRES_DEFAULT)),
+        postgres: config.postgres.or_else(|| config.flow.then(usual_postgres)),
         ..config.clone()
     };
+    config.validate()?;
     let root = base.join(&config.name);
     fs::create_dir(&root).with_context(|| format!("Creating {}", root.display()))?;
     if let Err(error) = render_workspace(&root, &config) {

@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
@@ -40,6 +41,8 @@ type Outcome<T> = Result<T, String>;
 
 /// Runs the app as its arguments say: `check` tells the problems of `app.yaml`,
 /// `types [file]` and `openapi [file]` write what clients need, and nothing serves.
+/// `answer` serves and leaves the work to another process that runs `serve`, for
+/// a place that stops this one between requests.
 pub fn main(app: App) -> ExitCode {
     main_with(app, |_| Router::new())
 }
@@ -61,13 +64,14 @@ pub fn main_with(app: App, routes: impl FnOnce(Server) -> Router) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args.as_slice() {
-        [] | ["serve"] => serve(app, routes),
+        [] | ["serve"] => serve(app, routes, true),
+        ["answer"] => serve(app, routes, false),
         ["check"] => app.check().map(|spec| println!("app.yaml is sound: {} flows", spec.flows.len())).map_err(told),
         ["types", file @ ..] => app.check().map_err(told).and_then(|spec| write(file, schema::typescript(&spec))),
         ["openapi", file @ ..] => {
             app.check().map_err(told).and_then(|spec| write(file, format!("{:#}\n", schema::openapi(&spec))))
         }
-        _ => Err("usage: [serve | check | types [file] | openapi [file]]".to_owned()),
+        _ => Err("usage: [serve | answer | check | types [file] | openapi [file]]".to_owned()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -98,16 +102,22 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
-fn serve(app: App, routes: impl FnOnce(Server) -> Router) -> Outcome<()> {
+fn serve(app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Outcome<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let address = var("BIND_ADDRESS").unwrap_or_else(|| "127.0.0.1:8080".to_owned());
         let address: SocketAddr =
             address.parse().map_err(|_| format!("BIND_ADDRESS: `{address}` is not an address such as 0.0.0.0:8080"))?;
+        if !works && !var("DATABASE_URL").is_some_and(|url| url.starts_with("postgres")) {
+            return Err("`answer` leaves the work to a process that runs `serve` over the same PostgreSQL: \
+                        set DATABASE_URL to it"
+                .to_owned());
+        }
         let (store, file) = store().await?;
         let key = token_key(address, &store).await?;
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;
+        engine.works.store(works, Ordering::SeqCst);
         let auth = Arc::new(Auth::new(Arc::clone(&engine), key));
         if let Some(admin) = var("APP_ADMIN") {
             let (email, password) = admin.split_once(':').ok_or("APP_ADMIN is written `email:password`")?;
@@ -117,7 +127,9 @@ fn serve(app: App, routes: impl FnOnce(Server) -> Router) -> Outcome<()> {
         let router = http::router(Arc::clone(&engine), auth, hooks, own);
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address}: {error}"))?;
         eprintln!("listening on http://{address}");
-        tokio::spawn(look_after(Arc::clone(&engine), file.clone()));
+        if works {
+            tokio::spawn(look_after(Arc::clone(&engine), file.clone()));
+        }
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serving = tokio::spawn(async move {
             let ending = async {
@@ -192,7 +204,11 @@ async fn store() -> Outcome<(Arc<dyn Store>, Option<Kept>)> {
         let file = Kept::open(path)?;
         return Ok((Arc::clone(&file.memory) as Arc<dyn Store>, Some(file)));
     }
-    let store = Postgres::connect(&url).await.map_err(|error| format!("DATABASE_URL: {error}"))?;
+    let connections = match var("DATABASE_CONNECTIONS") {
+        Some(count) => count.parse().ok().filter(|count| *count > 0).ok_or("DATABASE_CONNECTIONS is not a number")?,
+        None => postgres::CONNECTIONS,
+    };
+    let store = Postgres::connect(&url, connections).await.map_err(|error| format!("DATABASE_URL: {error}"))?;
     Ok((Arc::new(store), None))
 }
 

@@ -2,6 +2,8 @@
 node_modules/
 dist/
 dist-native/
+.wrangler/
+.vercel/
 .next/
 .env
 .env.local
