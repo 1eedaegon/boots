@@ -206,7 +206,21 @@ fn build_delegates_to_the_selected_linux_backends() {
         let output = boots(args);
         assert!(output.success, "{}", output.stderr);
     }
+    let debug_image = boots(&[
+        "build",
+        "--component",
+        "api",
+        "--target",
+        "aarch64-unknown-linux-gnu",
+        "--output",
+        "image",
+        "--profile",
+        "debug",
+    ]);
+    assert!(debug_image.success, "{}", debug_image.stderr);
     let log = std::fs::read_to_string(commands).unwrap();
+    assert!(log.contains("--build-arg PROFILE=dev --tag linux-test-api:arm64-debug"));
+
     assert!(log.contains("cross build -p linux-test-api --target aarch64-unknown-linux-gnu"));
     assert!(log.contains("docker buildx build --pull --load --platform linux/arm64 --build-arg PACKAGE=linux-test-api"));
 }
@@ -258,4 +272,58 @@ fn api_alone_has_no_additional_protocol_dependencies() {
     assert!(!manifest.contains("async-graphql"));
     assert!(!api.join("build.rs").exists());
     assert!(!api.join("src/graphql.rs").exists());
+}
+
+#[test]
+fn builds_explain_the_selected_profile() {
+    let temp = TempProject::new();
+    assert!(run_boots_command(&["init", "profile-test", "--lib"], temp.path()).success);
+    let project = project_path(&temp, "profile-test");
+    for profile in ["dev", "debug", "release"] {
+        let result = run_boots_command(&["plan", "--profile", profile], &project);
+        assert!(result.success, "{}", result.stderr);
+        assert!(result.stdout.contains(&format!("profile: {profile}")));
+    }
+    let conflict = run_boots_command(&["build", "--profile", "debug", "--release"], &project);
+    assert!(!conflict.success);
+}
+
+#[test]
+fn api_deployment_templates_and_preview_cover_each_backend() {
+    let temp = TempProject::new();
+    assert!(run_boots_command(&["init", "deploy-test", "--server", "api"], temp.path()).success);
+    let project = project_path(&temp, "deploy-test");
+    for (backend, path, expected) in [
+        ("compose", "deploy/compose.yaml", "docker compose"),
+        ("helm", "deploy/helm/Chart.yaml", "helm upgrade"),
+        (
+            "kustomize",
+            "deploy/kustomize/kustomization.yaml",
+            "kubectl",
+        ),
+        ("systemd", "deploy/systemd/api.service", "systemctl --user"),
+    ] {
+        assert!(project.join(path).is_file(), "{path}");
+        let mut args = vec!["deploy", "--backend", backend, "--dry-run"];
+        match backend {
+            "helm" | "kustomize" => args.extend(["--image", "ghcr.io/example/api:v1"]),
+            "systemd" => args.extend(["--binary", "target/release/deploy-test-api"]),
+            _ => {}
+        }
+        let result = run_boots_command(&args, &project);
+        assert!(result.success, "{}", result.stderr);
+        assert!(result.stdout.contains(expected), "{}", result.stdout);
+    }
+    let invalid = run_boots_command(
+        &[
+            "deploy",
+            "--backend",
+            "helm",
+            "--image",
+            "app:v1,bad=override",
+            "--dry-run",
+        ],
+        &project,
+    );
+    assert!(!invalid.success);
 }

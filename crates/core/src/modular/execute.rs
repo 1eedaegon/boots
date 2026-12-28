@@ -1,6 +1,9 @@
 use super::{
     Component, Workspace,
-    plan::{Decision, Executor, Output, Request, Tools, image_platform, npm, plans},
+    plan::{
+        Decision, Executor, Output, Profile, Request, Tools, image_platform, npm, plans,
+        supports_image_profiles,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
@@ -68,7 +71,7 @@ fn execute(
     request: &Request,
 ) -> Result<()> {
     if request.output == Output::Image {
-        return image(root, name, target, component);
+        return image(root, name, target, component, request.profile());
     }
     if component.is_rust() {
         let command = if executor == Executor::Host {
@@ -78,7 +81,7 @@ fn execute(
         };
         let package = component.package(name);
         let mut args = vec!["build", "-p", &package, "--target", target];
-        if request.release {
+        if request.profile() == Profile::Release {
             args.push("--release");
         }
         return run(root, command, &args);
@@ -114,7 +117,7 @@ fn execute(
         args.extend(["build", "--target", target]);
     }
     args.push("--ci");
-    if !request.release {
+    if request.profile() != Profile::Release {
         args.push("--debug");
     }
     run(&dir, npm(), &args)
@@ -131,28 +134,39 @@ fn tauri_mobile_target(target: &str) -> Result<&'static str> {
     }
 }
 
-fn image(root: &Path, name: &str, target: &str, component: Component) -> Result<()> {
+fn image(
+    root: &Path,
+    name: &str,
+    target: &str,
+    component: Component,
+    profile: Profile,
+) -> Result<()> {
     let platform = image_platform(target).context("Unsupported OCI target")?;
     let package = format!("PACKAGE={}", component.package(name));
     let arch = platform.trim_start_matches("linux/");
-    let tag = format!("{}-{}:{arch}", name, component.name());
-    run(
-        root,
-        "docker",
-        &[
-            "buildx",
-            "build",
-            "--pull",
-            "--load",
-            "--platform",
-            platform,
-            "--build-arg",
-            &package,
-            "--tag",
-            &tag,
-            ".",
-        ],
-    )
+    let mut tag = format!("{}-{}:{arch}", name, component.name());
+    let profile_arg = if profile == Profile::Release {
+        "PROFILE=release"
+    } else {
+        tag.push('-');
+        tag.push_str(profile.name());
+        "PROFILE=dev"
+    };
+    let mut command = vec![
+        "buildx",
+        "build",
+        "--pull",
+        "--load",
+        "--platform",
+        platform,
+        "--build-arg",
+        &package,
+    ];
+    if supports_image_profiles(root) {
+        command.extend(["--build-arg", profile_arg]);
+    }
+    command.extend(["--tag", &tag, "."]);
+    run(root, "docker", &command)
 }
 
 pub fn test(root: &Path, config: &Workspace, native: bool) -> Result<()> {
@@ -184,7 +198,7 @@ fn install_client(dir: &Path) -> Result<()> {
     run(dir, npm(), &[command])
 }
 
-fn run(dir: &Path, command: &str, args: &[&str]) -> Result<()> {
+pub(super) fn run(dir: &Path, command: &str, args: &[&str]) -> Result<()> {
     let status = Command::new(command)
         .args(args)
         .current_dir(dir)

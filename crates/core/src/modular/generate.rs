@@ -32,6 +32,9 @@ fn render_workspace(root: &Path, config: &Workspace) -> Result<()> {
 
     configure_api(&mut engine, config)?;
     write_workspace(root, config, &engine)?;
+    if config.api {
+        super::deploy::write_templates(root, config, None)?;
+    }
     for component in components {
         render_component(root, config, component, &engine)?;
     }

@@ -36,6 +36,26 @@ cargo run -p my-app-api
 | `boots build --component api --output image` | Local OCI image |
 | `boots test --native` | Rust, frontend, and native Tauri checks |
 
+## Build profiles
+
+```sh
+boots build --component api --profile release
+boots build --component api --profile debug
+```
+
+`dev` and `debug` use Cargo's dev profile and Tauri debug builds. OCI images default to `release`. Web builds use the framework's build script.
+
+## Deploy
+
+```sh
+boots deploy --backend compose --dry-run
+boots deploy --backend helm --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
+boots deploy --backend kustomize --image ghcr.io/org/my-app-api:v1 --namespace apps --dry-run
+boots deploy --backend systemd --binary target/x86_64-unknown-linux-gnu/release/my-app-api --dry-run
+```
+
+Remove `--dry-run` to deploy. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
+
 ## Checks
 
 ```sh

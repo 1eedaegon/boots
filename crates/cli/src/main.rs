@@ -34,6 +34,8 @@ enum Commands {
     Plan(modular::Build),
     /// Build components in a modular workspace.
     Build(modular::Build),
+    /// Deploy the workspace API.
+    Deploy(modular::Deploy),
     /// Run the modular workspace's Rust and frontend tests.
     Test {
         /// Include native Rust tests for generated Tauri packages.
@@ -113,6 +115,7 @@ fn main() -> Result<()> {
         Commands::Status => return modular::status(),
         Commands::Plan(options) => return options.run(true),
         Commands::Build(options) => return options.run(false),
+        Commands::Deploy(options) => return options.run(),
         Commands::Test { native } => return modular::test(native),
         Commands::Service { name, options } => {
             parse_options(ProjectType::Service, &name, options.as_deref())?

@@ -20,3 +20,10 @@ The API binds to port 8080 by default. HTTP uses `/health` and `/publish`. The o
 | OCI image | Docker Buildx |
 | Web | npm |
 | Desktop and mobile | Tauri and the target SDK |
+
+## Deploy
+
+Deployment targets the API binary. Compose builds the workspace locally.
+Helm and Kustomize use a registry image. systemd installs a Linux binary and
+unit in the current user's directories. `--dry-run` prints the deployment
+commands without applying them.

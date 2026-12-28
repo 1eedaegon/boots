@@ -20,6 +20,23 @@ pub enum Output {
     Image,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Dev,
+    Debug,
+    Release,
+}
+
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Request {
     pub component: Option<String>,
@@ -27,6 +44,19 @@ pub struct Request {
     pub executor: Executor,
     pub output: Output,
     pub release: bool,
+    pub profile: Option<Profile>,
+}
+
+impl Request {
+    pub fn profile(&self) -> Profile {
+        if self.release {
+            return Profile::Release;
+        }
+        self.profile.unwrap_or(match self.output {
+            Output::Image => Profile::Release,
+            Output::Artifact => Profile::Dev,
+        })
+    }
 }
 
 pub(super) struct Plan {
@@ -227,10 +257,25 @@ fn image_decision(
     if image_platform(target).is_none() {
         return Decision::Blocked("OCI output supports Linux GNU amd64 and arm64");
     }
+    if request.profile() != Profile::Release && !supports_image_profiles(root) {
+        return Decision::Blocked("Dockerfile needs ARG PROFILE to build development images");
+    }
     if !root.join("Dockerfile").is_file() || !tools.buildx(root) {
         return Decision::Blocked("Docker daemon, Buildx and Dockerfile are required");
     }
     Decision::Ready(Executor::Container)
+}
+
+pub(super) fn supports_image_profiles(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("Dockerfile")).is_ok_and(|content| {
+        content.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("ARG PROFILE")
+                .is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('=') || rest.starts_with(' ')
+                })
+        })
+    })
 }
 
 fn ios_init_tools(root: &Path) -> bool {
@@ -394,7 +439,7 @@ pub(super) fn plans(
 pub fn show_plan(root: &Path, config: &Workspace, request: &Request) -> Result<()> {
     let tools = Tools::probe(root)?;
     for plan in plans(root, config, request, &tools)? {
-        println!("{}", plan.target);
+        println!("{} (profile: {})", plan.target, request.profile().name());
         for (index, (component, decision)) in plan.jobs.iter().enumerate() {
             let connector = if index + 1 == plan.jobs.len() {
                 "└──"

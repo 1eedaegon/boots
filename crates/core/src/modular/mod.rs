@@ -1,10 +1,12 @@
+mod deploy;
 mod execute;
 mod generate;
 mod plan;
 
+pub use deploy::{Backend, Deployment, deploy};
 pub use execute::{build, test};
 pub use generate::generate;
-pub use plan::{Executor, Output, Request, show_plan, status};
+pub use plan::{Executor, Output, Profile, Request, show_plan, status};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

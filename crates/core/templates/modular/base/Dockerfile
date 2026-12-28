@@ -2,9 +2,11 @@ FROM rust:slim-trixie AS builder
 WORKDIR /app
 COPY . .
 ARG PACKAGE
+ARG PROFILE=release
 RUN if [ -f Cargo.lock ]; then set -- --locked; fi \
-    && cargo build --release -p "$PACKAGE" "$@" \
-    && cp "target/release/$PACKAGE" /application
+    && cargo build --profile "$PROFILE" -p "$PACKAGE" "$@" \
+    && if [ "$PROFILE" = dev ]; then PROFILE=debug; fi \
+    && cp "target/$PROFILE/$PACKAGE" /application
 
 FROM debian:trixie-slim
 COPY --from=builder /application /usr/local/bin/application

@@ -1,7 +1,9 @@
 use anyhow::Result;
-use boots_core::modular::{self, Executor, Output, Request, Web, Workspace};
+use boots_core::modular::{
+    self, Backend, Deployment, Executor, Output, Profile, Request, Web, Workspace,
+};
 use clap::{Args, ValueEnum};
-use std::env;
+use std::{env, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ServerComponent {
@@ -84,6 +86,13 @@ enum BuildOutput {
     Image,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BuildProfile {
+    Dev,
+    Debug,
+    Release,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct Build {
     /// Build a particular component.
@@ -98,8 +107,11 @@ pub struct Build {
     /// Build a native/web artifact or image.
     #[arg(long, value_enum, default_value = "artifact")]
     output: BuildOutput,
-    /// Build release artifacts.
+    /// Build profile (defaults to dev for artifacts and release for images).
     #[arg(long)]
+    profile: Option<BuildProfile>,
+    /// Alias for --profile release.
+    #[arg(long, conflicts_with = "profile")]
     release: bool,
 }
 
@@ -118,6 +130,11 @@ impl Build {
                 BuildOutput::Image => Output::Image,
             },
             release: self.release,
+            profile: self.profile.map(|profile| match profile {
+                BuildProfile::Dev => Profile::Dev,
+                BuildProfile::Debug => Profile::Debug,
+                BuildProfile::Release => Profile::Release,
+            }),
         };
         let (root, config) = Workspace::load(&env::current_dir()?)?;
         if dry_run {
@@ -136,4 +153,58 @@ pub fn status() -> Result<()> {
 pub fn test(native: bool) -> Result<()> {
     let (root, config) = Workspace::load(&env::current_dir()?)?;
     modular::test(&root, &config, native)
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DeployBackend {
+    Helm,
+    #[value(alias = "dockercompose", alias = "docker-compose")]
+    Compose,
+    Kustomize,
+    Systemd,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct Deploy {
+    /// Deployment backend.
+    #[arg(long)]
+    backend: DeployBackend,
+    /// Registry image for Helm or Kustomize.
+    #[arg(long)]
+    image: Option<String>,
+    /// Kubernetes namespace.
+    #[arg(long)]
+    namespace: Option<String>,
+    /// Kubernetes context.
+    #[arg(long)]
+    context: Option<String>,
+    /// Linux API binary for systemd. Relative paths use the workspace root.
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Print the plan without running tools or changing files.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl Deploy {
+    pub fn run(self) -> Result<()> {
+        let (root, config) = Workspace::load(&env::current_dir()?)?;
+        modular::deploy(
+            &root,
+            &config,
+            &Deployment {
+                backend: match self.backend {
+                    DeployBackend::Helm => Backend::Helm,
+                    DeployBackend::Compose => Backend::Compose,
+                    DeployBackend::Kustomize => Backend::Kustomize,
+                    DeployBackend::Systemd => Backend::Systemd,
+                },
+                image: self.image,
+                namespace: self.namespace,
+                context: self.context,
+                binary: self.binary,
+                dry_run: self.dry_run,
+            },
+        )
+    }
 }
