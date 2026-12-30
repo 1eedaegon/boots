@@ -57,6 +57,11 @@ fn one_command_makes_a_backend_and_three_apps_that_share_a_ui() {
 
 #[test]
 fn a_new_app_passes_its_own_tests_and_its_client_types_are_up_to_date() {
+    // The engine tests skip PostgreSQL when TEST_DATABASE_URL is not set.
+    assert!(
+        std::env::var_os("CI").is_none() || std::env::var_os("TEST_DATABASE_URL").is_some(),
+        "TEST_DATABASE_URL must be set in CI"
+    );
     let temp = TempProject::new();
     let app = run_boots_command(
         &["init", "typed-app", "--server", "flow", "--web", "vite"],
