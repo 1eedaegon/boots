@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::routes::{Given, Routes, place};
-use crate::access::Caller;
+use crate::access::{Caller, Member};
 use crate::cx::Reply;
 use crate::engine::{Fallible, Fault, Start, TASKS, load};
 use crate::fields::fitted;
@@ -275,23 +275,28 @@ async fn watch(
 }
 
 /// What waits for the caller, or for someone of their role other than who
-/// started it. If an organization is named: what waits in it, for someone of
-/// their grade.
+/// started it. If `x-org` names an organization: also what waits in it, for someone
+/// of their grade. If the path does: only that.
 async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
     let caller = api.auth.caller_in(&headers, given.0.get("org").map(String::as_str)).await?;
     let store = &api.engine.store;
-    let owners = match &caller.member {
-        None if caller.is_admin() => {
-            let found = store.list(page.listed(TASKS, None)).await?;
-            return Ok(page.of(found.iter().map(|(id, doc)| whole(id, doc)).collect()));
-        }
-        None => vec![caller.role.clone(), caller.account.clone()],
-        Some(member) => {
-            let grades = &api.engine.spec.grades;
-            let grades = if caller.is_admin() { grades } else { std::slice::from_ref(&member.grade) };
-            grades.iter().chain([&caller.account]).map(|who| task_owner(&member.org, who)).collect()
-        }
-    };
+    if caller.is_admin() && caller.member.is_none() {
+        let found = store.list(page.listed(TASKS, None)).await?;
+        return Ok(page.of(found.iter().map(|(id, doc)| whole(id, doc)).collect()));
+    }
+    let (spec, all) = (&api.engine.spec, caller.is_admin());
+    let mut own = Vec::new();
+    let mut owners = Vec::new();
+    if !given.0.contains_key("org") {
+        owners.extend(if all { spec.roles.clone() } else { vec![caller.role.clone()] });
+        own.push(caller.account.clone());
+    }
+    if let Some(Member { org, grade }) = &caller.member {
+        let grades = if all { &spec.grades } else { std::slice::from_ref(grade) };
+        owners.extend(grades.iter().map(|grade| task_owner(org, grade)));
+        own.push(task_owner(org, &caller.account));
+    }
+    owners.extend(own.iter().cloned());
     let mut found = Vec::new();
     for owner in &owners {
         found.extend(store.list(page.listed(TASKS, Some(owner))).await?);
@@ -301,10 +306,9 @@ async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page)
     let full = i64::try_from(found.len()).is_ok_and(|length| length == page.limit());
     let next = found.last().filter(|_| full).map(|(id, _)| id.clone());
     // What they started themselves waits for another of their role.
-    let own = owners.last();
     let others = |doc: &Doc| {
         caller.is_admin()
-            || Some(&doc.owner) == own
+            || own.contains(&doc.owner)
             || doc.body.as_ref().is_some_and(|task| task["by"] != json!(caller.account))
     };
     let items: Vec<Value> = found.iter().filter(|(_, doc)| others(doc)).map(|(id, doc)| whole(id, doc)).collect();

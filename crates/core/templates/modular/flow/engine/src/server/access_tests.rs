@@ -35,6 +35,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 7]> {
         ("POST", "/hooks/{name}") => all(404),
         ("POST", "/orgs" | "/note") => all(201),
         ("POST", "/stray") => all(422),
+        ("POST", "/help") => all(202),
         ("GET", "/note/{p1}" | "/note/{p1}/history") | ("PATCH", "/note/{p1}") => one_of_another(200),
         ("DELETE", "/note/{p1}") => one_of_another(204),
 
@@ -56,6 +57,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 7]> {
         ("POST", "/project/{p1}/archive") => writers(200),
         ("POST", "/project/{p1}/look" | "/reach") => members(200),
         ("POST", "/delete" | "/slow") => writers(202),
+        ("POST", "/think") => writers(200),
         ("GET", "/runs/{p1}" | "/runs/{p1}/watch") => asked(200),
         ("POST", "/runs/{p1}/{p2}") => asked(202),
         _ => return None,

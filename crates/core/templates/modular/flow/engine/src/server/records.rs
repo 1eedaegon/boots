@@ -81,6 +81,7 @@ impl Api {
         let author = &Author { by: caller.account.clone(), run: None, org: caller.org().map(str::to_owned) };
         let change = &change;
         let work = |mut tx: Tx| async move {
+            caller.still_member(&mut tx).await?;
             let body = change(&tx.get(key).await?)?;
             tx.put_record(key.clone(), owner, body, author).await?;
             let made = whole(&key.id, &tx.get(key).await?);

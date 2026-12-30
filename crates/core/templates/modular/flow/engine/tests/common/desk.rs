@@ -28,6 +28,11 @@ pub fn desk() -> App {
             cx.put("log", &format!("met-{}", cx.by()), json!({"note": "hello"})).await?;
             Ok(Reply::done())
         })
+        .on("think.long", |cx: Cx| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            cx.put("project", cx.id(), json!({"name": "late"})).await?;
+            Ok(Reply::done())
+        })
         .on("slow.wait", |cx: Cx| async move {
             for n in 0..600 {
                 cx.emit(n);
@@ -51,6 +56,7 @@ async fn reach(cx: Cx) -> Result {
         "put" => cx.put("project", id, json!({"name": "taken"})).await.is_ok(),
         "delete" => cx.delete("project", id).await.is_ok(),
         "tell" => cx.tell("project.created", id, json!({})).await.is_ok(),
+        "org" => cx.tell("org.joined", id, json!({})).await.is_ok(),
         "find" => cx.find::<Value>("project", json!({"name": "x"}), 100).await?.iter().any(|one| one["id"] == id),
         "list" => cx.list::<Value>("project", None, 100).await?.iter().any(|one| one["id"] == id),
         "owned" => cx.list::<Value>("project", Some("another"), 100).await.is_ok(),

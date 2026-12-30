@@ -204,6 +204,7 @@ impl Engine {
             {
                 return self.started_already(&mut tx, &kept, &start).await;
             }
+            caller.still_member(&mut tx).await?;
             let about = start.params.get("id").cloned().unwrap_or_else(|| run_id.clone());
             if let Some(About { record, any }) = &flow.about {
                 let doc = tx.get(&Key::new(record, &about)).await?;
@@ -495,9 +496,12 @@ impl Engine {
             Kind::Call => self.launch(run_id, run, step, 1, 0, now, after),
             Kind::Ask(role) => {
                 let asked = asked(run, role).to_owned();
-                let task = json!({
+                let mut task = json!({
                     "run": run_id, "step": step.name, "flow": run.flow, "about": run.about, "by": run.by, "then": step.then,
                 });
+                if let Some(org) = run.org() {
+                    task["org"] = json!(org);
+                }
                 tx.lock().await.put(task_key(run_id, step), &asked, Some(task), None).await?;
                 set(run, step, StepRun { state: StepState::Waiting, due_at: until, ..StepRun::default() });
             }

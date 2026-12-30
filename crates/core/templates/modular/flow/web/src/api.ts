@@ -60,6 +60,8 @@ export interface Task {
   flow: keyof Flows
   about: string
   then: string[]
+  /** The organization it is in, if its flow is of one. */
+  org?: string
 }
 
 export interface Page<T> {

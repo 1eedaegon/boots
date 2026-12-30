@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cx::ACCOUNTS;
+use crate::engine::{Fallible, Fault};
 use crate::spec::{ADMIN, Record, Spec};
 use crate::store::{Key, StoreError};
 use crate::tx::Tx;
@@ -98,6 +100,34 @@ impl Caller {
         let member = org.zip(grade).map(|(org, grade)| Member { org: org.to_owned(), grade });
         Ok(Self { member, ..self.clone() })
     }
+
+    /// Turns the request away if they were put out of the organization, or got
+    /// another grade, since it came. `tx` then fails if that happens before it commits.
+    pub(crate) async fn still_member(&self, tx: &mut Tx) -> Fallible<()> {
+        if self.member.is_none() {
+            return Ok(());
+        }
+        match self.within(tx, self.org()).await?.member {
+            None => Err(Fault::new(404, "there is no such organization")),
+            now if now != self.member => Err(Fault::new(409, "your grade changed meanwhile; try again")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether `account` manages `org` by now, and since when: the version of its
+/// membership, or 0 for an admin. What it made in the name of the organization
+/// holds as long as this stays the same.
+pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Result<Option<i64>, StoreError> {
+    let found = tx.get(&Key::new(ACCOUNTS, account)).await?.body.unwrap_or_default();
+    if found["blocked"] == true || found.is_null() {
+        return Ok(None);
+    }
+    if found["role"] == ADMIN {
+        return Ok(Some(0));
+    }
+    let member = tx.get(&membership(org, account)).await?;
+    Ok(member.body.filter(|body| body["grade"] == top).map(|_| member.version))
 }
 
 /// The grade `account` has in `org`, if it is a member.

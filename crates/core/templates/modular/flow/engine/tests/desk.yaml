@@ -45,7 +45,7 @@ flows:
     on: POST /reach
     of: org
     as: [owner, member, viewer]
-    input: { project: text!, how: get|mine|put|delete|tell|find|list|owned }
+    input: { project: text!, how: get|mine|put|delete|tell|find|list|owned|org }
     steps:
       try: { shows: [found] }
   record:
@@ -63,6 +63,17 @@ flows:
     of: org
     steps:
       write:
+  help:
+    on: POST /help
+    as: customer
+    steps:
+      wait: { ask: clerk }
+  think:
+    on: POST /think
+    of: org
+    as: [owner, member]
+    steps:
+      long:
   slow:
     on: POST /slow
     of: org
