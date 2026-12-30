@@ -25,7 +25,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use super::auth::{ACCOUNTS, Account, Auth, Change, Credentials};
 use super::schema;
-use crate::app::{Reads, Signal, Signed};
+use crate::app::{Incoming, Reads, Signal, Signed, WebhookEvent};
 use crate::cx::Reply;
 use crate::engine::{Caller, Engine, Fallible, Fault, RACES, Start, TASKS, load, lost, new_id};
 use crate::fields::fitted;
@@ -678,10 +678,24 @@ async fn signal(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answere
 async fn hook(State(api): Shared, headers: HeaderMap, Path(name): Path<String>, bytes: Bytes) -> Answered {
     let (signed, reads) = api.hooks.get(&name).ok_or_else(|| Fault::new(404, "there is nothing here"))?;
     signed.check(&headers, &bytes, api.engine.now())?;
-    if let Some(signal) = reads(body(&bytes)?) {
-        tell(&api.engine, signal).await?;
+    match reads(body(&bytes)?) {
+        Some(Incoming::Signal(signal)) => tell(&api.engine, signal).await?,
+        Some(Incoming::Event(event)) => receive(&api.engine, &name, &event).await?,
+        None => {}
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub(super) async fn receive(engine: &Arc<Engine>, hook: &str, event: &WebhookEvent) -> Fallible<()> {
+    let on = Trigger::Event(event.name.clone());
+    if !engine.spec.flows.values().any(|flow| flow.on == on) {
+        eprintln!("webhook {hook}: no flow is on `{}`", event.name);
+        return Err(Fault::new(404, format!("no flow is on `{}`", event.name)));
+    }
+    if event.about.is_empty() {
+        return Err(Fault::new(400, "the event has no id"));
+    }
+    engine.received(hook, event).await
 }
 
 pub(super) async fn tell(engine: &Arc<Engine>, signal: Signal) -> Fallible<()> {

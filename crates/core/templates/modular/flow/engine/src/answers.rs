@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::app::WebhookEvent;
 use crate::cx::{Error, Reply};
 use crate::engine::{After, Caller, Engine, Fallible, Fault, HELD_MS, Launch, RACES, current, load, lost};
 use crate::run::{RUNS, Run, StepRun, StepState};
@@ -16,7 +17,10 @@ use crate::steps::{
     Place, answered_wait, asked, fail, finish, late, set, stuck, task_key, told_reply, visible, waits_at,
 };
 use crate::store::Key;
+use crate::tx::Author;
 
+/// Webhook deliveries that were processed, by hook and delivery id.
+const HOOKS: &str = "_hook";
 /// How often a call shows that it is under way: a few times before it is given up on.
 const HOLD_AGAIN: Duration = Duration::from_millis(HELD_MS.unsigned_abs() / 4);
 
@@ -126,7 +130,13 @@ impl Engine {
         for race in 0..RACES {
             let mut tx = self.tx();
             let met = tx.get(&place.key).await?.body.unwrap_or_default();
-            if met.get("told").is_some() {
+            if let Some(before) = met.get("told") {
+                if before["outcome"] != told["outcome"] {
+                    eprintln!(
+                        "signal {signal} about {reference}: ignored `{}`, it already came as `{}`",
+                        told["outcome"], before["outcome"]
+                    );
+                }
                 return Ok(());
             }
             let waits = &met["waits"];
@@ -149,6 +159,33 @@ impl Engine {
                 None => tx.commit().await?,
             };
             if committed {
+                return Ok(());
+            }
+            lost(race).await;
+        }
+        Err(Fault::raced())
+    }
+
+    /// Records an event from the webhook `hook` and starts the flows that are `on` it.
+    /// The id of the delivery, the event and the runs are committed together.
+    pub(crate) async fn received(self: &Arc<Self>, hook: &str, event: &WebhookEvent) -> Fallible<()> {
+        for race in 0..RACES {
+            let mut tx = self.tx();
+            if let Some(once) = &event.once {
+                let key = Key::new(HOOKS, &format!("{hook}:{once}"));
+                if tx.get(&key).await?.body.is_some() {
+                    return Ok(());
+                }
+                tx.put(key, "", Some(json!({"event": event.name, "about": event.about})), None).await?;
+            }
+            let about = Key::new(HOOKS, &event.about);
+            if !about.fits() {
+                return Err(Fault::new(400, "the id of the event is too long, or has a zero byte in it"));
+            }
+            tx.tell(event.name.clone(), &about, event.data.clone(), &Author::default());
+            let started = self.start_told(&mut tx, 0).await?;
+            if tx.commit().await? {
+                self.take_up(started);
                 return Ok(());
             }
             lost(race).await;

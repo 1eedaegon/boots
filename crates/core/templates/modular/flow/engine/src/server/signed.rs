@@ -100,7 +100,12 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::app::{App, WebhookEvent};
+    use crate::cx::{Cx, Reply};
+    use crate::server::Tester;
 
     const NOW_MS: i64 = 1_700_000_000_000;
     const BODY: &[u8] = br#"{"ok":true}"#;
@@ -172,6 +177,39 @@ mod tests {
             }
             assert!(signed.check_with(&secret, &HeaderMap::new(), BODY, NOW_MS).is_err());
         }
+    }
+
+    const YAML: &str = "
+name: a
+records: { plan: { fields: { status: text! }, read: all } }
+flows: { sync: { on: plan.changed, steps: { write: } } }
+";
+
+    #[tokio::test]
+    async fn only_a_signed_webhook_starts_a_flow() {
+        // Any variable that is always set does as the secret.
+        let secret = std::env::var("PATH").unwrap().split_whitespace().next().unwrap().to_owned();
+        let app = App::new(YAML)
+            .on("sync.write", async |cx: Cx| {
+                cx.put("plan", cx.id(), cx.input::<Value>()?).await?;
+                Ok::<_, crate::cx::Error>(Reply::done())
+            })
+            .hook("stripe", Signed::Stripe("PATH"), |event: Value| {
+                Some(WebhookEvent::new("plan.changed", event["id"].as_str()?).with(json!({"status": event["status"]})))
+            });
+        let tester = Tester::new(app);
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let body = r#"{"id":"p1","status":"canceled"}"#;
+        let signed = |secret: &str| {
+            let signature = mac(secret.as_bytes(), &[format!("{time}.{body}").as_bytes()]).finalize().into_bytes();
+            format!("t={time},v1={}", hex(&signature))
+        };
+        let admin = tester.admin().await;
+        for (signature, status, found) in [(signed("wrong"), 401, 404), (signed(&secret), 204, 200)] {
+            assert_eq!(tester.post_hook("stripe", ("stripe-signature", &signature), body).await, status);
+            assert_eq!(admin.get("/plan/p1").await.status, found);
+        }
+        assert_eq!(admin.get("/plan/p1").await.body["status"], "canceled");
     }
 
     #[test]

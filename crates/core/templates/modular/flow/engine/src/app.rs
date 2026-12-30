@@ -13,7 +13,7 @@ use crate::spec::Spec;
 
 pub(crate) type Handler = Arc<dyn Fn(Cx) -> BoxFuture<'static, Result> + Send + Sync>;
 
-pub(crate) type Reads = Arc<dyn Fn(Value) -> Option<Signal> + Send + Sync>;
+pub(crate) type Reads = Arc<dyn Fn(Value) -> Option<Incoming> + Send + Sync>;
 
 /// How a service signs what it sends, and the environment variable that holds
 /// the secret it signs with.
@@ -50,6 +50,51 @@ impl Signal {
     }
 }
 
+/// An event reported by a webhook. It starts every flow that is `on` its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookEvent {
+    pub(crate) name: String,
+    pub(crate) about: String,
+    pub(crate) once: Option<String>,
+    pub(crate) data: Value,
+}
+
+impl WebhookEvent {
+    /// `about` is what the flow gets as `cx.id()`, such as the subscription id.
+    pub fn new(name: &str, about: &str) -> Self {
+        Self { name: name.to_owned(), about: about.to_owned(), once: None, data: Value::Null }
+    }
+
+    /// The provider's id of the webhook. A second delivery with the same id is ignored.
+    pub fn once(self, id: &str) -> Self {
+        Self { once: Some(id.to_owned()), ..self }
+    }
+
+    /// The input of the flow, read with `cx.input()`.
+    pub fn with(self, data: impl Serialize) -> Self {
+        Self { data: serde_json::to_value(data).unwrap_or_default(), ..self }
+    }
+}
+
+/// What a webhook means. Convert either type with `.into()` if a hook returns both.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    Signal(Signal),
+    Event(WebhookEvent),
+}
+
+impl From<Signal> for Incoming {
+    fn from(signal: Signal) -> Self {
+        Self::Signal(signal)
+    }
+}
+
+impl From<WebhookEvent> for Incoming {
+    fn from(event: WebhookEvent) -> Self {
+        Self::Event(event)
+    }
+}
+
 /// An app being put together: `App::new(include_str!("../app.yaml")).on("order.check", check)`.
 pub struct App {
     yaml: String,
@@ -74,12 +119,14 @@ impl App {
     }
 
     /// Takes what a service sends to `POST /api/hooks/<name>`, once its signature
-    /// is found right. `reads` says what it means, or `None` if nothing.
-    pub fn hook<F>(mut self, name: &str, signed: Signed, reads: F) -> Self
+    /// is found right. `reads` returns a [`Signal`] to end a `wait`, a [`WebhookEvent`]
+    /// to start flows, or `None` to ignore it.
+    pub fn hook<F, T>(mut self, name: &str, signed: Signed, reads: F) -> Self
     where
-        F: Fn(Value) -> Option<Signal> + Send + Sync + 'static,
+        F: Fn(Value) -> Option<T> + Send + Sync + 'static,
+        T: Into<Incoming>,
     {
-        self.hooks.insert(name.to_owned(), (signed, Arc::new(reads)));
+        self.hooks.insert(name.to_owned(), (signed, Arc::new(move |body| reads(body).map(Into::into))));
         self
     }
 

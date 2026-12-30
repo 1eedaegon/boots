@@ -107,6 +107,22 @@ Webhooks end a `wait`; the signature is checked with the secret in that environm
 })
 ```
 
+A `Signal` ends one `wait`, once per reference. For what changes again and again, such as a subscription, return a
+`WebhookEvent`: it starts every flow that is `on` its name, with `cx.id()` the id given and `cx.input()` the data.
+
+```rust
+.hook("stripe", Signed::Stripe("STRIPE_WEBHOOK_SECRET"), |event: Value| {
+    let sub = &event["data"]["object"];
+    event["type"].as_str()?.starts_with("customer.subscription.").then_some(())?;
+    Some(WebhookEvent::new("subscription.changed", sub["id"].as_str()?)     // flow: on: subscription.changed
+        .once(event["id"].as_str()?)                                        // repeated deliveries are ignored
+        .with(json!({"status": sub["status"], "created": event["created"]})))
+})
+```
+
+Webhooks can arrive out of order. Keep `created` in the record and skip older events, or fetch the current state in a `call`
+step. A hook that returns both types converts each with `.into()`. In tests: `tester.webhook("stripe", event)`.
+
 Also `Signed::Paddle` and `Signed::Standard` (Standard Webhooks). An admin may send
 `POST /api/signals {"name": "payment.done", "ref": "...", "outcome": "ok"}` by hand.
 

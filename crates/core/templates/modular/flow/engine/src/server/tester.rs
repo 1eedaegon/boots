@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::auth::Auth;
 use super::http;
 use super::postgres::Postgres;
-use crate::app::{App, Signal};
+use crate::app::{App, Signal, WebhookEvent};
 use crate::engine::Engine;
 use crate::spec::{ADMIN, duration_ms};
 use crate::store::{Memory, Store};
@@ -92,6 +92,23 @@ impl Tester {
         let told = http::tell(&self.engine, signal).await;
         told.unwrap_or_else(|fault| panic!("{}", fault.message));
         self.engine.quiet().await;
+    }
+
+    /// Delivers an event as the webhook `hook` would: `WebhookEvent::new("subscription.changed", id)`.
+    pub async fn webhook(&self, hook: &str, event: WebhookEvent) {
+        let received = http::receive(&self.engine, hook, &event).await;
+        received.unwrap_or_else(|fault| panic!("{}", fault.message));
+        self.engine.quiet().await;
+    }
+
+    /// Sends `body` to `POST /api/hooks/<hook>` and returns the status.
+    #[cfg(test)]
+    pub(super) async fn post_hook(&self, hook: &str, header: (&str, &str), body: &str) -> u16 {
+        let request = Request::post(format!("/api/hooks/{hook}")).header(header.0, header.1);
+        let request = request.body(Body::from(body.to_owned())).unwrap();
+        let Ok(response) = self.router.clone().oneshot(request).await;
+        self.engine.quiet().await;
+        response.status().as_u16()
     }
 
     /// Lets time go by, such as `"3d"`: what ran out by then does.
