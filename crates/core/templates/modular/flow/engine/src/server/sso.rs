@@ -8,7 +8,8 @@
 //! So a link that someone else began or ended signs nobody in, and it works the same for
 //! a desktop or mobile app, whose browser is not its own. Nothing is stored on the way.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -24,6 +25,7 @@ use super::oidc::{Asked, Identity, Oidc, Provider, sound_url};
 use super::routes::Routes;
 use crate::app::App;
 use crate::engine::{Fallible, Fault, new_id};
+use crate::spec::ADMIN;
 use crate::sso::Sso;
 use crate::store::Key;
 use crate::tx::Tx;
@@ -35,6 +37,9 @@ const ASKED_MS: i64 = 10 * 60_000;
 /// How long the app has to trade the token that the browser came back with.
 const TRADED_MS: i64 = 2 * 60_000;
 
+/// How many sign-ins are remembered that were answered.
+const MOST_USED: usize = 10_000;
+
 /// Why nobody was signed in, as the app is told.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Refused {
@@ -45,6 +50,8 @@ pub(super) enum Refused {
     /// They have no account, and only an admin opens one.
     Closed,
     Blocked,
+    /// It is an admin's account, which no provider opens by its email alone.
+    Admin,
     Failed,
 }
 
@@ -55,6 +62,7 @@ impl Refused {
             Self::Unverified => "unverified",
             Self::Closed => "closed",
             Self::Blocked => "blocked",
+            Self::Admin => "admin",
             Self::Failed => "failed",
         }
     }
@@ -66,17 +74,19 @@ pub(super) struct SignIns {
     offered: Vec<(Sso, Provider)>,
     /// The address of the web app, which `/api` is under as well.
     url: String,
-    /// What the addresses that open the desktop and mobile apps begin with.
-    scheme: Option<String>,
+    /// What opens the desktop and mobile apps: see `App::app_link`.
+    link: Option<String>,
+    /// The sign-ins whose answer was taken to the provider, and until when they hold.
+    used: Mutex<HashMap<String, i64>>,
 }
 
 impl SignIns {
-    /// Offers those that `client` has an id and a secret for.
+    /// Offers those that `client` has an id and a secret for, if there are any.
     pub fn new(
         app: &App,
         url: &str,
         client: impl Fn(&Sso) -> Result<Option<(String, String)>, String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Option<Self>, String> {
         let mut offered = Vec::new();
         for sso in &app.sso {
             let sound = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -88,7 +98,11 @@ impl SignIns {
                 offered.push((sso.clone(), Provider { issuer: sso.issuer.clone(), id, secret }));
             }
         }
-        Ok(Self { oidc: Oidc::new()?, offered, url: url.to_owned(), scheme: app.scheme.clone() })
+        if offered.is_empty() {
+            return Ok(None);
+        }
+        let (url, link) = (url.to_owned(), app.link.clone());
+        Ok(Some(Self { oidc: Oidc::new()?, offered, url, link, used: Mutex::default() }))
     }
 
     fn provider(&self, name: &str) -> Fallible<&Provider> {
@@ -102,9 +116,24 @@ impl SignIns {
         format!("{}/api/sso/{name}/callback", self.url)
     }
 
+    /// Whether the answer to the sign-in `id` is the first. Each goes to the provider with
+    /// the secret of this app, so one sign-in is not to make it ask many times.
+    fn is_first(&self, id: &str, until: i64, now: i64) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.len() >= MOST_USED {
+            used.retain(|_, until| *until > now);
+        }
+        if used.len() >= MOST_USED {
+            used.clear();
+        }
+        used.insert(id.to_owned(), until).is_none()
+    }
+
     /// Where the app goes on: the web app, or the one that is installed.
     fn onward(&self, to_app: bool, said: &str) -> String {
-        match self.scheme.as_ref().filter(|_| to_app) {
+        match self.link.as_ref().filter(|_| to_app) {
+            // After `#`, so that it is not sent to the server of the address if no app opens.
+            Some(link) if link.contains("://") => format!("{link}#{said}"),
             Some(scheme) => format!("{scheme}://sso?{said}"),
             None => format!("{}/#{said}", self.url),
         }
@@ -117,6 +146,7 @@ struct Began<'a> {
     provider: &'a str,
     to_app: bool,
     until: i64,
+    id: &'a str,
     secret: &'a str,
 }
 
@@ -124,8 +154,8 @@ impl<'a> Began<'a> {
     fn read(said: &'a str) -> Option<Self> {
         let mut parts = said.split('.');
         let (provider, to, until) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
-        let (_id, secret) = (parts.next()?, parts.next()?);
-        Some(Self { provider, to_app: to == "app", until, secret })
+        let (id, secret) = (parts.next()?, parts.next()?);
+        Some(Self { provider, to_app: to == "app", until, id, secret })
     }
 }
 
@@ -133,8 +163,8 @@ impl Auth {
     /// The page to sign in at, and the secret to trade the answer with.
     async fn begin(&self, sign_ins: &SignIns, name: &str, to_app: bool) -> Fallible<Value> {
         let provider = sign_ins.provider(name)?;
-        if to_app && sign_ins.scheme.is_none() {
-            return Err(Fault::new(400, "this app has no `app_scheme`, so nothing leads back to it"));
+        if to_app && sign_ins.link.is_none() {
+            return Err(Fault::new(400, "this app has no `app_link`, so nothing leads back to it"));
         }
         let secret = super::random().map_err(|error| Fault::new(500, error))?;
         let now = self.engine.now();
@@ -181,9 +211,13 @@ impl Auth {
             return Err(Refused::Cancelled);
         }
         let other = answer.iss.as_ref().is_some_and(|iss| *iss != provider.issuer);
-        let Some(code) = answer.code.as_ref().filter(|_| !other && began.until > self.engine.now()) else {
+        let now = self.engine.now();
+        let Some(code) = answer.code.as_ref().filter(|_| !other && began.until > now) else {
             return Err(Refused::Failed);
         };
+        if !sign_ins.is_first(began.id, began.until, now) {
+            return Err(Refused::Failed);
+        }
         let (nonce, verifier) = self.kept_back(said);
         let asked = Asked { back: &sign_ins.back(began.provider), nonce: &nonce, verifier: &verifier };
         let identity = sign_ins.oidc.identity(provider, code, &asked).await.map_err(|error| {
@@ -235,6 +269,9 @@ impl Auth {
         let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
         if was.blocked {
             return Ok(Err(Refused::Blocked));
+        }
+        if was.role == ADMIN {
+            return Ok(Err(Refused::Admin));
         }
         if was.confirmed {
             return Ok(Ok((id.to_owned(), was)));

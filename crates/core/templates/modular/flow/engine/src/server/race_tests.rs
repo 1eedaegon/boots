@@ -57,6 +57,7 @@ async fn answered_across_a_reset(yaml: &str, path: &str, body: Value) -> u16 {
     let signed_up = anyone.post("/signup", json!({"email": ANN, "password": EVES})).await;
     let mut eve = anyone.with(&signed_up);
     if yaml.contains("orgs") {
+        eve.post("/me/confirm", json!({"token": tester.link(ANN, "confirm").unwrap()})).await;
         let org = eve.post("/orgs", json!({"name": "Acme"})).await;
         eve = eve.within(org.body["id"].as_str().unwrap());
     }

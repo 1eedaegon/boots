@@ -133,6 +133,19 @@ pub(super) fn sound_name(name: &str) -> Fallible<String> {
 }
 
 impl Api {
+    /// Turns away whoever did not show that the address of the account is theirs, if this
+    /// app has a way to. Whom it belongs to may get the account later, and would then be in
+    /// organizations with people that someone else chose.
+    async fn shown_theirs(&self, tx: &mut Tx, caller: &Caller) -> Fallible<()> {
+        if caller.is_admin() || !(self.auth.links || self.sign_ins.is_some()) {
+            return Ok(());
+        }
+        if Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?.confirmed {
+            return Ok(());
+        }
+        Err(Fault::new(403, "confirm your email address first"))
+    }
+
     /// The grade whoever makes an organization has, which manages it.
     pub fn top(&self) -> &str {
         &self.engine.spec.grades[0]
@@ -238,6 +251,7 @@ async fn create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answere
     let (api, caller, id, name) = (&*api, &caller, &id, &name);
     let work = |mut tx: Tx| async move {
         caller.still_signed_in(&mut tx).await?;
+        api.shown_theirs(&mut tx, caller).await?;
         put_org(&mut tx, id, &Org { name: name.clone(), ..Org::default() }).await?;
         api.set_grade(&mut tx, id, &caller.account, Some(api.top())).await?;
         tell(&mut tx, "created", id, json!({"name": name}), caller);
@@ -416,6 +430,7 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     let (api, caller, key) = (&*api, &caller, &key);
     let work = |mut tx: Tx| async move {
         caller.still_signed_in(&mut tx).await?;
+        api.shown_theirs(&mut tx, caller).await?;
         // The same for one that never was, is used up, ran out or was made by who may not any more.
         let gone = || Fault::new(404, "this invitation does not hold; ask for a new one");
         let kept = tx.get(key).await?;

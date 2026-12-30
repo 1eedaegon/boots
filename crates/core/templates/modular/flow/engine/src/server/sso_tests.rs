@@ -1,6 +1,7 @@
 //! Signing in with a provider, against one that runs here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +58,11 @@ struct Provides {
     grants: Mutex<HashMap<String, Grant>>,
     /// Whether it takes the secret in the form rather than in a header.
     in_form: bool,
+    /// How often it was asked for a token, and what it says of itself.
+    tokens: AtomicUsize,
+    looks: AtomicUsize,
+    /// Whether it answers nothing but errors.
+    down: AtomicBool,
 }
 
 type Fake = Arc<Provides>;
@@ -64,7 +70,15 @@ type Fake = Arc<Provides>;
 async fn provider(in_form: bool) -> Fake {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let fake = Arc::new(Provides { issuer, pair: Mutex::new(Pair::new("one")), grants: Mutex::default(), in_form });
+    let fake = Arc::new(Provides {
+        issuer,
+        pair: Mutex::new(Pair::new("one")),
+        grants: Mutex::default(),
+        in_form,
+        tokens: AtomicUsize::new(0),
+        looks: AtomicUsize::new(0),
+        down: AtomicBool::new(false),
+    });
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/keys", get(async |State(fake): State<Fake>| Json(json!({"keys": [fake.pair.lock().unwrap().public]}))))
@@ -74,17 +88,22 @@ async fn provider(in_form: bool) -> Fake {
     fake
 }
 
-async fn discovery(State(fake): State<Fake>) -> Json<Value> {
+async fn discovery(State(fake): State<Fake>) -> Result<Json<Value>, StatusCode> {
+    fake.looks.fetch_add(1, Ordering::SeqCst);
+    if fake.down.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let at = |path: &str| format!("{}/{path}", fake.issuer);
     let ways = if fake.in_form { vec!["client_secret_basic", "client_secret_post"] } else { vec![] };
-    Json(json!({
+    Ok(Json(json!({
         "issuer": fake.issuer, "authorization_endpoint": at("authorize"), "token_endpoint": at("token"),
         "jwks_uri": at("keys"), "token_endpoint_auth_methods_supported": ways,
-    }))
+    })))
 }
 
 /// Gives the token for a code, once, to who asked for it and shows it.
 async fn token(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
+    fake.tokens.fetch_add(1, Ordering::SeqCst);
     let given: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
     let refused = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": why})));
     let known = if fake.in_form {
@@ -133,7 +152,7 @@ fn asked_at(page: &str) -> HashMap<String, String> {
 }
 
 fn app(yaml: &str, fake: &Provides) -> App {
-    App::new(&format!("name: p\nroles: [user]\n{yaml}")).sso(Sso::new("fake", "Fake", &fake.issuer)).app_scheme("desk")
+    App::new(&format!("name: p\nroles: [user]\n{yaml}")).sso(Sso::new("fake", "Fake", &fake.issuer)).app_link("desk")
 }
 
 async fn open(yaml: &str) -> (Tester, Fake, Client) {
@@ -226,6 +245,34 @@ async fn whoever_signed_up_with_the_address_before_is_put_out() {
 }
 
 #[tokio::test]
+async fn an_address_is_confirmed_before_the_account_is_in_an_organization() {
+    let (tester, fake, anyone) = open("orgs: [owner, member]\n").await;
+    let owner = tester.org().await;
+    let code = || async {
+        let invites = format!("/orgs/{}/invites", owner.org());
+        json!({"code": owner.post(&invites, json!({"grade": "member"})).await.body["code"]})
+    };
+    // Whoever signs up with the address of another cannot have them in an organization.
+    let eve = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
+    assert_eq!(eve.post("/orgs", json!({"name": "trap"})).await.status, 403);
+    assert_eq!(eve.post("/join", code().await).await.status, 403);
+    let ann = anyone.with(&through(&anyone, &fake, json!({})).await.unwrap());
+    assert_eq!(ann.get("/orgs").await.body["items"], json!([]));
+    assert_eq!(ann.post("/orgs", json!({"name": "own"})).await.status, 201);
+    assert_eq!(ann.post("/join", code().await).await.status, 201);
+}
+
+#[tokio::test]
+async fn no_provider_opens_the_account_of_an_admin_by_its_email() {
+    let (tester, fake, anyone) = open("").await;
+    let account = json!({"email": ANN, "password": PASSWORD, "role": "admin"});
+    assert_eq!(tester.admin().await.post("/accounts", account).await.status, 201);
+    assert_eq!(through(&anyone, &fake, json!({})).await.unwrap_err(), "admin");
+    // It keeps its password.
+    assert_eq!(anyone.post("/login", json!({"email": ANN, "password": PASSWORD})).await.status, 200);
+}
+
+#[tokio::test]
 async fn an_address_that_the_provider_does_not_vouch_for_counts_for_nothing() {
     let (_tester, fake, anyone) = open("").await;
     for claims in [
@@ -306,6 +353,10 @@ async fn an_answer_counts_only_for_what_was_asked_here() {
     assert_eq!(error(onward(&anyone, &format!("error=access_denied&state={state}")).await), "cancelled");
     assert_eq!(error(onward(&anyone, &format!("{answer}&iss=https://example.com")).await), "failed");
     assert_eq!(error(onward(&anyone, &format!("code=made-up&state={state}")).await), "failed");
+    // One sign-in has the provider asked once.
+    assert_eq!(error(onward(&anyone, &answer).await), "failed", "it was answered before");
+    assert_eq!(fake.tokens.load(Ordering::SeqCst), 1);
+    let answer = fake.lets_in(&begun(&anyone).await.0, &json!({}));
     tester.later("11m").await;
     assert_eq!(error(onward(&anyone, &answer).await), "failed", "it took too long");
 }
@@ -363,6 +414,13 @@ async fn an_installed_app_is_opened_by_its_scheme() {
     let signed_in = anyone.post("/sso", json!({"token": token, "secret": begun.body["secret"]})).await;
     assert_eq!(signed_in.status, 200);
 
+    // Or by an address that its domain gives to it.
+    let linked = app("", &fake).app_link("https://app.test/open");
+    let anyone = Tester::new(linked).customer().await;
+    let begun = anyone.post("/sso/fake", json!({"app": true})).await;
+    let back = onward(&anyone, &fake.lets_in(begun.body["url"].as_str().unwrap(), &json!({}))).await.unwrap();
+    assert!(back.starts_with("https://app.test/open#sso="), "{back}");
+
     let without = App::new("name: p\nroles: [user]\n").sso(Sso::new("fake", "Fake", &fake.issuer));
     let anyone = Tester::new(without).customer().await;
     assert_eq!(anyone.post("/sso/fake", json!({"app": true})).await.status, 400);
@@ -382,6 +440,32 @@ async fn new_keys_of_a_provider_are_asked_for() {
     oidc.again = Duration::ZERO;
     let who = oidc.identity(&by, &code(fake.lets_in(&page, &json!({}))), &asked).await.unwrap();
     assert_eq!((who.subject.as_str(), who.email.as_deref()), ("1", Some(ANN)));
+}
+
+#[tokio::test]
+async fn a_provider_is_asked_once_for_many_and_not_at_once_again_if_it_fails() {
+    let fake = provider(false).await;
+    let mut oidc = Oidc::new().unwrap();
+    let by = Provider { issuer: fake.issuer.clone(), id: "test".to_owned(), secret: "a secret".to_owned() };
+    let asked = Asked { back: "https://app.test/back", nonce: "n", verifier: "v" };
+    let looks = || fake.looks.load(Ordering::SeqCst);
+    fake.down.store(true, Ordering::SeqCst);
+    let (one, other) = tokio::join!(oidc.page(&by, "s", &asked), oidc.page(&by, "s", &asked));
+    assert!(one.is_err() && other.is_err());
+    assert_eq!(looks(), 1);
+
+    fake.down.store(false, Ordering::SeqCst);
+    oidc = Oidc::new().unwrap();
+    let (one, other) = tokio::join!(oidc.page(&by, "s", &asked), oidc.page(&by, "s", &asked));
+    assert_eq!((one.is_ok(), other.is_ok(), looks()), (true, true, 2));
+    // What it said before serves on while it fails.
+    fake.down.store(true, Ordering::SeqCst);
+    oidc.again = Duration::ZERO;
+    *fake.pair.lock().unwrap() = Pair::new("two");
+    let page = oidc.page(&by, "s", &asked).await.unwrap();
+    let code = fake.lets_in(&page, &json!({})).split(['=', '&']).nth(1).unwrap().to_owned();
+    assert!(oidc.identity(&by, &code, &asked).await.unwrap_err().contains("a key it does not name"));
+    assert_eq!(looks(), 3);
 }
 
 #[test]

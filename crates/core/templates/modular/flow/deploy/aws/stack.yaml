@@ -28,7 +28,7 @@ Parameters:
   GoogleClientId:
     Type: String
     Default: ""
-    Description: To sign in with Google, the id of the app there
+    Description: To sign in with Google, the id of the app there; it takes the secret as well
   GoogleClientSecret:
     Type: String
     Default: ""
@@ -36,7 +36,7 @@ Parameters:
 Conditions:
   HasAdmin: !Not [!Equals [!Ref Admin, ""]]
   HasMail: !Not [!Equals [!Ref SmtpUrl, ""]]
-  HasGoogle: !Not [!Equals [!Ref GoogleClientSecret, ""]]
+  HasGoogle: !And [!Not [!Equals [!Ref GoogleClientId, ""]], !Not [!Equals [!Ref GoogleClientSecret, ""]]]
 Resources:
   TokenKey:
     Type: AWS::SecretsManager::Secret

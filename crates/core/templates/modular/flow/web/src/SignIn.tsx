@@ -17,6 +17,7 @@ const REFUSED: Record<string, string> = {
   unverified: 'The provider does not say that your email address is yours. Confirm it there, or sign in another way.',
   closed: 'There is no account with this email address. Ask an admin for one.',
   blocked: 'This account is blocked.',
+  admin: 'This is the account of an admin. Sign in with its password.',
 }
 
 export default function SignIn() {

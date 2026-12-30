@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, useAccount, useLink, useOrg, useOrgs, useQuery, type OrgDetail } from './api'
+import { ApiError, api, useAccount, useLink, useOrg, useOrgs, useQuery, type OrgDetail } from './api'
 
 /** Chooses the organization that the app works in, makes new ones and joins others. */
 export default function Orgs() {
   const org = useOrg()
   const { data, error } = useOrgs()
+  const confirmed = useAccount()?.confirmed
   const [failed, setFailed] = useState('')
+  const [unconfirmed, setUnconfirmed] = useState(false)
   const [invitation, joined] = useLink('invite')
   const items = data?.items
   // What was listed before the one chosen was made or joined.
@@ -28,7 +30,16 @@ export default function Orgs() {
       form.reset()
     } catch (cause) {
       setFailed((cause as Error).message)
+      setUnconfirmed(!confirmed && cause instanceof ApiError && cause.status === 403)
     }
+  }
+
+  async function confirm() {
+    setUnconfirmed(false)
+    await api.sendConfirm().then(
+      () => setFailed('A link is on its way. Follow it, and try again here.'),
+      (cause: Error) => setFailed(cause.message),
+    )
   }
 
   async function join(code: string) {
@@ -68,7 +79,16 @@ export default function Orgs() {
           <button>Join</button>
         </form>
       </details>
-      {(failed || error) && <p role="alert">{failed || error}</p>}
+      {(failed || error) && (
+        <p role="alert">
+          {failed || error}{' '}
+          {unconfirmed && (
+            <button className="link" onClick={() => void confirm()}>
+              Mail me a link
+            </button>
+          )}
+        </p>
+      )}
       {org && known && <Members key={org} org={org} />}
     </section>
   )

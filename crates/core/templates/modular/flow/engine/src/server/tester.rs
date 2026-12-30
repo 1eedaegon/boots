@@ -86,12 +86,12 @@ impl Tester {
         let letters = Letters { signer: signer.clone(), url: TEST_URL.to_owned(), words: app.words() };
         let app = letters::with(app, letters);
         let sign_ins = SignIns::new(&app, TEST_URL, |_| Ok(Some(("test".to_owned(), "a secret".to_owned()))));
-        let sign_ins = Arc::new(sign_ins.unwrap_or_else(|problem| panic!("{problem}")));
+        let sign_ins = sign_ins.unwrap_or_else(|problem| panic!("{problem}")).map(Arc::new);
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).unwrap_or_else(|problems| panic!("{}", super::told(problems)));
         engine.hurried.store(true, Ordering::SeqCst);
         let auth = Arc::new(Auth::new(Arc::clone(&engine), signer, true));
-        let router = http::router(Arc::clone(&engine), Arc::clone(&auth), Some(sign_ins), hooks, Router::new());
+        let router = http::router(Arc::clone(&engine), Arc::clone(&auth), sign_ins, hooks, Router::new());
         Self { engine, auth, router, mails }
     }
 

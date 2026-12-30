@@ -12,7 +12,7 @@ use reqwest::{RequestBuilder, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as Turn, Semaphore};
 use url::form_urlencoded::{Serializer, byte_serialize};
 
 const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
@@ -20,8 +20,13 @@ const LARGEST_ANSWER: usize = 512 * 1024;
 /// How long what a provider says of itself is kept.
 const KEPT: Duration = Duration::from_secs(3600);
 const ASKED_AGAIN: Duration = Duration::from_secs(60);
-/// How many requests go to providers at once.
+/// How long it still serves if the provider does not answer.
+const KEPT_AT_MOST: Duration = Duration::from_secs(24 * 3600);
+/// How long a provider that did not answer is not asked again what it says of itself.
+const LEFT_ALONE: Duration = Duration::from_secs(10);
+/// How many requests go to providers at once, and how long others wait for their turn.
 const MOST_AT_ONCE: usize = 32;
+const WAITS: Duration = Duration::from_secs(5);
 const LONGEST_SUBJECT: usize = 255;
 
 /// Why it did not work, for the log.
@@ -68,6 +73,13 @@ struct Known {
     since: Instant,
 }
 
+/// What is known of a provider, and when and why it could not be asked last.
+#[derive(Default)]
+struct Kept {
+    known: Option<Arc<Known>>,
+    failed: Option<(Instant, String)>,
+}
+
 #[derive(Deserialize)]
 struct Tokens {
     id_token: String,
@@ -89,7 +101,7 @@ struct Claims {
 
 pub(super) struct Oidc {
     http: reqwest::Client,
-    known: Mutex<HashMap<String, Arc<Known>>>,
+    known: Mutex<HashMap<String, Arc<Turn<Kept>>>>,
     asking: Semaphore,
     /// How soon its keys are asked for again if a token names one that is not known.
     pub again: Duration,
@@ -169,24 +181,40 @@ impl Oidc {
 
     /// What the provider says of itself, no older than `most`.
     async fn known(&self, issuer: &str, most: Duration) -> Outcome<Arc<Known>> {
-        let kept = self.known.lock().unwrap_or_else(PoisonError::into_inner).get(issuer).cloned();
-        if let Some(known) = kept.filter(|known| known.since.elapsed() < most) {
-            return Ok(known);
+        let kept = {
+            let mut all = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(all.entry(issuer.to_owned()).or_default())
+        };
+        // One asks, and the others wait for what it learns.
+        let mut kept = kept.lock().await;
+        if let Some(known) = kept.known.as_ref().filter(|known| known.since.elapsed() < most) {
+            return Ok(Arc::clone(known));
         }
+        let failed = kept.failed.as_ref().filter(|(at, _)| at.elapsed() < LEFT_ALONE).map(|(_, why)| why.clone());
+        let asked = match failed {
+            Some(why) => Err(why),
+            None => self.asked(issuer).await.inspect_err(|why| kept.failed = Some((Instant::now(), why.clone()))),
+        };
+        if let Ok(known) = &asked {
+            *kept = Kept { known: Some(Arc::clone(known)), failed: None };
+        }
+        let old = kept.known.as_ref().filter(|known| known.since.elapsed() < KEPT_AT_MOST);
+        asked.or_else(|why| old.cloned().ok_or(why))
+    }
+
+    async fn asked(&self, issuer: &str) -> Outcome<Arc<Known>> {
         let place = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let discovery: Discovery = self.answer(self.http.get(sound_url(&place)?)).await?;
         if discovery.issuer != issuer {
             return Err(format!("{issuer} says that it is {}", discovery.issuer));
         }
         let keys = self.answer(self.http.get(sound_url(&discovery.jwks_uri)?)).await?;
-        let known = Arc::new(Known { discovery, keys, since: Instant::now() });
-        let mut all = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        all.insert(issuer.to_owned(), Arc::clone(&known));
-        Ok(known)
+        Ok(Arc::new(Known { discovery, keys, since: Instant::now() }))
     }
 
     async fn answer<T: DeserializeOwned>(&self, request: RequestBuilder) -> Outcome<T> {
-        let _place = self.asking.try_acquire().map_err(|_| "too many are signing in")?;
+        let turn = tokio::time::timeout(WAITS, self.asking.acquire()).await;
+        let _turn = turn.map_err(|_| "too many are signing in")?;
         // Without the address, which the error would hold.
         let told = |error: reqwest::Error| format!("the provider does not answer: {}", error.without_url());
         let mut response = request.header("accept", "application/json").send().await.map_err(told)?;

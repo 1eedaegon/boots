@@ -214,15 +214,15 @@ With mail set up (`SMTP_URL`, `MAIL_FROM`, `APP_URL`), the app sends links on it
 - *New password*: `<SignIn />` has it; `api.forgotPassword(email)`, `api.resetPassword(token, password)`. The answer is the same
   whether or not the email has an account. A link holds for an hour, works once and signs out everywhere.
 - *Confirm the address*: sent at sign-up and by `api.sendConfirm()`. It works for whoever is signed in to that account, for a
-  day. `account.confirmed` tells; nothing is closed to others unless you do it. An address of an account that is not
-  confirmed may belong to someone else, so do not give access by it.
-- *Invitation*: `api.orgs.invite(org, grade, email)`, or `email` in `POST /api/orgs/{org}/invites`. Who invites by mail has to
-  confirm their own address first.
+  day. `account.confirmed` tells. Making or joining an organization takes it, if the app sends mail or offers a provider to
+  sign in with; nothing else does unless you ask for it. An address of an account that is not confirmed may belong to
+  someone else, so do not give access by it.
+- *Invitation*: `api.orgs.invite(org, grade, email)`, or `email` in `POST /api/orgs/{org}/invites`.
 - An address gets at most 3 of a kind in an hour, of invitations 3 per organization and 20 in a day; an account mails at most
   50 invitations in a day.
 - A new password by mail also confirms the address. If it was not confirmed before, whoever signed up may be someone else, so
-  the API keys and invitations of the account end as well. That goes for accounts from before the app sent mail, too. The
-  organizations they are in stay: tell the person to look at who else is a member.
+  the API keys and invitations of the account end as well. That goes for accounts from before the app sent mail, too. If it is
+  in organizations from that time, it stays there: tell the person to look at who else is a member.
 - Words of your own: `App::new(..).letters(|to, letter, link| match letter { Letter::Reset => Mail::new(to, "...", format!("{link}")), .. })`.
 - Tests: `tester.link("ann@example.com", "reset")` is the token of the newest link, also of `"confirm"` and `"invite"`.
 
@@ -235,9 +235,17 @@ URI to enter there is `<APP_URL>/api/sso/<name>/callback`. `<SignIn />` shows a 
 - The account is the one that signed in this way before, else the one with that email, else a new one (none if `signup: closed`).
 - The provider has to say that the email is verified. Microsoft Entra does not say so by default, and is refused then.
 - If the account with that email was not confirmed, its password, sessions and API keys end: someone else may have signed up with it.
+- A provider can sign in as whoever it says an email belongs to, so offer only those you trust with all accounts. An admin's
+  account is the exception: it is not found by its email.
 - Blocking someone at the provider does not end their session here, which holds for 30 days. Block the account too.
-- The desktop and mobile apps sign in through the browser, which leads back by `app_scheme`; `tauri.conf.json` has the same scheme.
+- Put a limit on requests per address in front of the server: anyone can begin a sign-in, and each has the provider asked.
+- The desktop and mobile apps sign in through the browser, which leads back by `app_link`: a scheme, which `tauri.conf.json` has too.
   macOS opens the app that way only when it is installed in `/Applications`, not under `boots dev --desktop`.
+- Another app on the device can register the same scheme and, if someone signs in from there, get their session. For mobile
+  apps, use an address before you release: `.app_link("https://example.com/open")`, with
+  `"mobile": [{ "host": "example.com", "pathPrefix": ["/open"], "appLink": true }]` in `tauri.conf.json` and the files at that domain
+  that name the app (<https://v2.tauri.app/plugin/deep-linking/>). Desktop systems have nothing like it.
+- An app made by an older `boots` needs the plugins `deep-link` and `single-instance` in `src-tauri` for it; a new app shows how.
 - Tests: `tester.sso("ann@example.com")` is whoever signs in with a provider that vouches for this email.
 
 ## API keys

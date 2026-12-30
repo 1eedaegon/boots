@@ -151,7 +151,8 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
         }
         let signer = Signer::new(&key);
         let url = app_url()?;
-        let sign_ins = url.as_deref().map(|url| SignIns::new(&app, url, client_of)).transpose()?.map(Arc::new);
+        let sign_ins =
+            url.as_deref().map(|url| SignIns::new(&app, url, client_of)).transpose()?.flatten().map(Arc::new);
         let (app, links) = with_letters(app, &signer, url);
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;

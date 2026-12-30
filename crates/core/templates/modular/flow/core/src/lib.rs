@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub fn app() -> App {
     App::new(include_str!("../app.yaml"))
         .sso(Sso::google())
-        .app_scheme("{{app_identifier}}")
+        .app_link("{{app_identifier}}")
         .on("summarize.ask", summarize_ask)
         .on("summarize.save", summarize_save)
 }

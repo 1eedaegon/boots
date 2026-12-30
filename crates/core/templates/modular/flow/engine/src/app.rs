@@ -108,7 +108,7 @@ pub struct App {
     pub(crate) hooks: HashMap<String, (Signed, Reads)>,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
     pub(crate) sso: Vec<Sso>,
-    pub(crate) scheme: Option<String>,
+    pub(crate) link: Option<String>,
     words: Option<Words>,
     /// Flows of the engine's own, which are not in app.yaml.
     built_in: Vec<(String, Flow, String, Handler)>,
@@ -122,7 +122,7 @@ impl App {
             hooks: HashMap::new(),
             mailer: None,
             sso: Vec::new(),
-            scheme: None,
+            link: None,
             words: None,
             built_in: Vec::new(),
         }
@@ -162,10 +162,12 @@ impl App {
         self
     }
 
-    /// What the addresses begin with that open the desktop and mobile apps, such as
-    /// `myapp` for `myapp://`. Signing in with a provider leads back to them by it.
-    pub fn app_scheme(self, scheme: &str) -> Self {
-        Self { scheme: Some(scheme.to_owned()), ..self }
+    /// What opens the desktop and mobile apps when signing in with a provider leads back
+    /// to them: a scheme, such as `com.example.app`, or an address, such as
+    /// `https://example.com/open`. Any app on a device can register a scheme; the address
+    /// opens only the app that its domain names.
+    pub fn app_link(self, link: &str) -> Self {
+        Self { link: Some(link.to_owned()), ..self }
     }
 
     /// Words the mail that the app sends of its own accord: `words` is given the

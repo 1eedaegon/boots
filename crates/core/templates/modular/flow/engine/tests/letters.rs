@@ -190,15 +190,15 @@ async fn an_invitation_is_mailed() {
 }
 
 #[tokio::test]
-async fn who_did_not_confirm_their_address_mails_no_invitation() {
+async fn who_did_not_confirm_their_address_is_in_no_organization() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
-    let org = ann.post("/orgs", json!({"name": "Acme"})).await;
+    let new = json!({"name": "Acme"});
+    assert_eq!(ann.post("/orgs", &new).await.status, 403);
+    ann.post("/me/confirm", json!({"token": tester.link(ANN, "confirm").unwrap()})).await;
+    let org = ann.post("/orgs", &new).await;
     let path = format!("/orgs/{}/invites", org.body["id"].as_str().unwrap());
     let by_mail = json!({"grade": "member", "email": "bob@example.com"});
-    assert_eq!(ann.post(&path, &by_mail).await.status, 403);
-    assert_eq!(ann.post(&path, json!({"grade": "member"})).await.status, 201);
-    ann.post("/me/confirm", json!({"token": tester.link(ANN, "confirm").unwrap()})).await;
     assert_eq!(ann.post(&path, &by_mail).await.status, 201);
 }
 

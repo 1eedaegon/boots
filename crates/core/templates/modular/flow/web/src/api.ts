@@ -148,21 +148,22 @@ async function finishSso() {
   const [token, secret] = [links.get('sso'), localStorage.getItem(SSO_SECRET)]
   if (!token) return
   links.delete('sso')
-  localStorage.removeItem(SSO_SECRET)
   try {
-    // Someone else's link signs nobody in.
-    if (secret) signedIn(await call('POST', '/sso', { token, secret }))
+    // Someone else's link signs nobody in, and does not end a sign-in that goes on.
+    if (!secret) return
+    signedIn(await call('POST', '/sso', { token, secret }))
+    localStorage.removeItem(SSO_SECRET)
   } catch {
     links.set('sso-error', 'failed')
     tell()
   }
 }
 
-/** Takes the addresses that open an installed app, such as `myapp://sso?sso=...`. */
+/** Takes the addresses that open an installed app: `com.example.app://sso?sso=...` or `https://example.com/open#sso=...`. */
 async function takeAppLinks() {
   const take = (addresses: string[] | null) => {
     for (const address of addresses ?? []) {
-      const given = new URLSearchParams(address.split('?')[1])
+      const given = new URLSearchParams(address.split(/[?#]/).pop())
       for (const name of ['sso', 'sso-error'] as const) if (given.get(name)) links.set(name, given.get(name)!)
     }
     tell()
