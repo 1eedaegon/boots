@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -65,7 +66,8 @@ async fn answered_across_a_reset(yaml: &str, path: &str, body: Value) -> u16 {
     // The first read finds that Eve is signed in; Ann comes before the second.
     store.nth.store(2, Ordering::SeqCst);
     let ann = async {
-        store.held.notified().await;
+        // If what is asked does not look again, it is over by now and nothing is held.
+        let _ = tokio::time::timeout(Duration::from_secs(2), store.held.notified()).await;
         let reset = anyone.asked("POST", "/password/reset", &link, None).await.status();
         store.go.notify_one();
         reset
