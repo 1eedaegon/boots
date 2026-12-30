@@ -1,0 +1,34 @@
+name: meter
+roles: [user]
+orgs: [owner, member]
+records:
+  customer:                                  # its id is that of the organization
+    fields: { stripe: text! }
+  reported:                                  # what was billed of an hour; its id is organization, metric and hour
+    fields: { amount: int! }
+  cursor:                                    # how far the hours were looked at
+    fields: { changed: int! }
+flows:
+  ask:
+    on: POST /ask
+    of: org
+    as: [owner, member]
+    input: { tokens: int(1..)! }
+    steps:
+      allow:
+      answer: { after: allow, call: true }
+  setup:
+    on: POST /setup
+    of: org
+    as: owner
+    steps: { save: }
+  report:
+    on: every 10m
+    steps: { find: }
+  more:                                      # goes on at once if there was more than it takes at a time
+    on: usage.more
+    steps: { find: }
+  bill:
+    on: usage.due
+    steps:
+      send: { call: true, retry: 50000 }     # a minute apart, for as long as Stripe takes it

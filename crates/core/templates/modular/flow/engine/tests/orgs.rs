@@ -4,7 +4,7 @@
 #[path = "common/desk.rs"]
 mod desk;
 
-use desk::{YAML, desk, project, tester};
+use desk::{YAML, desk, project, tester, tester_held};
 use flow::{App, Client, WebhookEvent, json};
 
 /// The code of a new invitation to the organization of `who`.
@@ -84,14 +84,11 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
 
 #[tokio::test]
 async fn what_someone_put_out_was_doing_is_not_kept() {
-    let tester = tester().await;
+    let (tester, held) = tester_held().await;
     let ann = tester.org().await;
     let bob = tester.member(&ann, "member").await;
     let path = format!("/orgs/{}/members/{}", ann.org(), bob.id);
-    let (late, out) = tokio::join!(bob.post("/think", json!({})), async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        ann.delete(&path).await
-    });
+    let (late, out) = tokio::join!(bob.post("/think", json!({})), held.meanwhile(ann.delete(&path)));
     assert_eq!((late.status, out.status), (404, 204), "{late:?}");
     assert_eq!(ann.get("/project").await.body["items"], json!([]));
 }

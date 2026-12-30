@@ -8,6 +8,12 @@ license.workspace = true
 [features]
 # HTTP, sign-in, PostgreSQL and the tester. Handlers need none of it.
 server = ["dep:argon2", "dep:aws-lc-rs", "dep:axum", "dep:base64", "dep:hmac", "dep:jsonwebtoken", "dep:lettre", "dep:reqwest", "dep:sha2", "dep:sqlx", "dep:tower", "dep:tower-http", "dep:url", "tokio/net", "tokio/signal"]
+# For `examples/usage.rs`, which measures how fast usage is recorded.
+load = ["server"]
+
+[[example]]
+name = "usage"
+required-features = ["load"]
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

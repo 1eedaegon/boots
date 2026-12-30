@@ -11,6 +11,8 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::usage::{HOUR_MS, Usage, UsageHour};
+
 /// How long an id may be, in bytes, so that a store can have an index of them.
 const LONGEST_ID: usize = 1_000;
 
@@ -132,6 +134,15 @@ pub trait Store: Send + Sync {
     /// The runs to be looked at by `now`, the longest due first.
     fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>>;
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>>;
+
+    /// Keeps `usages`, each with its time, and says of each whether its key is new to its owner.
+    fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>>;
+    /// Adds up to `limit` of the records to the hours they are of, at `now`, and says how many it was.
+    fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64>;
+    /// All that `owner` used of `metric` from the hour `since` on, added up or not.
+    fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64>;
+    /// The hours that changed after `changed`, in that order.
+    fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>>;
 }
 
 /// Keeps everything in this process, for tests and a first look.
@@ -142,23 +153,91 @@ pub struct Memory(Mutex<Kept>);
 struct Kept {
     docs: BTreeMap<Key, Doc>,
     events: Vec<Event>,
+    metered: Metered,
     /// Whether it changed since it was last told whole.
     changed: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Metered {
+    /// By owner and key.
+    records: Vec<Record>,
+    hours: Vec<Hour>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    owner: String,
+    key: String,
+    metric: String,
+    amount: i64,
+    at: i64,
+    /// When it was added to its hour, if it was.
+    added_at: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Hour {
+    owner: String,
+    metric: String,
+    hour: i64,
+    amount: i64,
+    changed: i64,
+}
+
+impl Metered {
+    fn record(&mut self, usage: Usage) -> bool {
+        let Usage { owner, metric, amount, key, at } = usage;
+        let new = !self.records.iter().any(|one| one.owner == owner && one.key == key);
+        if new {
+            self.records.push(Record { owner, key, metric, amount, at: at.unwrap_or_default(), added_at: None });
+        }
+        new
+    }
+
+    fn add_up(&mut self, now: i64, limit: usize) -> i64 {
+        let mut count = 0;
+        for record in self.records.iter_mut().filter(|record| record.added_at.is_none()).take(limit) {
+            let hour = record.at - record.at % HOUR_MS;
+            let changed = self.hours.iter().map(|hour| hour.changed).max().unwrap_or(0) + 1;
+            let same = |one: &&mut Hour| one.owner == record.owner && one.metric == record.metric && one.hour == hour;
+            match self.hours.iter_mut().find(same) {
+                Some(kept) => (kept.amount, kept.changed) = (kept.amount.saturating_add(record.amount), changed),
+                None => {
+                    let (owner, metric) = (record.owner.clone(), record.metric.clone());
+                    self.hours.push(Hour { owner, metric, hour, amount: record.amount, changed });
+                }
+            }
+            (record.added_at, count) = (Some(now), count + 1);
+        }
+        count
+    }
+}
+
+/// All of it as text: documents, events and, since there is any, what was used.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Whole {
+    Metered(Vec<(Key, Doc)>, Vec<Event>, Metered),
+    Before(Vec<(Key, Doc)>, Vec<Event>),
 }
 
 impl Memory {
     /// What another told whole.
     pub fn of(text: &str) -> Result<Self, StoreError> {
-        let (docs, events): (Vec<(Key, Doc)>, Vec<Event>) =
-            serde_json::from_str(text).map_err(|error| StoreError::Failed(error.to_string()))?;
-        Ok(Self(Mutex::new(Kept { docs: docs.into_iter().collect(), events, changed: false })))
+        let whole = serde_json::from_str(text).map_err(|error| StoreError::Failed(error.to_string()))?;
+        let (docs, events, metered) = match whole {
+            Whole::Metered(docs, events, metered) => (docs, events, metered),
+            Whole::Before(docs, events) => (docs, events, Metered::default()),
+        };
+        Ok(Self(Mutex::new(Kept { docs: docs.into_iter().collect(), events, metered, changed: false })))
     }
 
     /// Tells all it keeps, if that changed since it was last told.
     pub fn told(&self) -> Result<Option<String>, StoreError> {
         self.with(|kept| {
             let changed = std::mem::take(&mut kept.changed);
-            changed.then(|| serde_json::to_string(&(kept.docs.iter().collect::<Vec<_>>(), &kept.events)))
+            changed.then(|| serde_json::to_string(&(kept.docs.iter().collect::<Vec<_>>(), &kept.events, &kept.metered)))
         })?
         .transpose()
         .map_err(|error| StoreError::Failed(error.to_string()))
@@ -242,6 +321,48 @@ impl Store for Memory {
                 .take(usize::try_from(told.limit).unwrap_or(0))
                 .cloned()
                 .collect()
+        });
+        Box::pin(async { found })
+    }
+
+    fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
+        let done = self.with(|kept| {
+            kept.changed = true;
+            usages.into_iter().map(|usage| kept.metered.record(usage)).collect()
+        });
+        Box::pin(async { done })
+    }
+
+    fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64> {
+        let done = self.with(|kept| {
+            let count = kept.metered.add_up(now, usize::try_from(limit).unwrap_or(0));
+            kept.changed |= count > 0;
+            count
+        });
+        Box::pin(async { done })
+    }
+
+    fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64> {
+        let since = since - since % HOUR_MS;
+        let used = self.with(|kept| {
+            let Metered { records, hours } = &kept.metered;
+            let hours = hours.iter().filter(|one| one.owner == owner && one.metric == metric && one.hour >= since);
+            let new = records.iter().filter(|one| one.added_at.is_none() && one.owner == owner && one.metric == metric);
+            let new = new.filter(|one| one.at >= since).map(|one| one.amount);
+            hours.map(|one| one.amount).chain(new).fold(0_i64, i64::saturating_add)
+        });
+        Box::pin(async { used })
+    }
+
+    fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>> {
+        let found = self.with(|kept| {
+            let mut found: Vec<Hour> =
+                kept.metered.hours.iter().filter(|hour| hour.changed > changed).cloned().collect();
+            found.sort_by_key(|hour| hour.changed);
+            found.truncate(usize::try_from(limit).unwrap_or(0));
+            let told =
+                |Hour { owner, metric, hour, amount, changed }| UsageHour { owner, metric, hour, amount, changed };
+            found.into_iter().map(told).collect()
         });
         Box::pin(async { found })
     }

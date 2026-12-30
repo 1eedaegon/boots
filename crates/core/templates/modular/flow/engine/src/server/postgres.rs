@@ -1,4 +1,4 @@
-//! Keeps everything in PostgreSQL, in two tables.
+//! Keeps everything in PostgreSQL: documents, events, and what was used.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::engine::new_id;
 use crate::store::{Batch, Doc, Event, Key, Listed, Store, StoreError, Stored, Told};
+use crate::usage::{HOUR_MS, Usage, UsageHour};
 
 /// Any number that says "these tables", so that two processes that start
 /// together make them once.
@@ -17,6 +18,9 @@ const MAKING: i64 = 0x666c_6f77;
 /// Any other. Who writes events shares it, who reads them all has it alone: so
 /// none with a lower `seq` is still to come when one is read.
 const TELLING: i64 = MAKING + 1;
+/// Any other, with what `ALONE` adds. Who adds up what was used has it, so the hours change in
+/// the order of `changed`.
+const ADDING: i64 = MAKING + 2;
 /// How many connections a process opens at most, unless it is told.
 pub(super) const CONNECTIONS: u32 = 10;
 /// How long a connection has to answer before it is used. One may have died unnoticed while the
@@ -47,13 +51,35 @@ create table if not exists flow_events (
     data jsonb not null
 );
 create index if not exists flow_events_of on flow_events (kind, id, seq);
+create table if not exists flow_usage (
+    owner text collate "C" not null,
+    key text collate "C" not null,
+    metric text collate "C" not null,
+    amount bigint not null,
+    at bigint not null,
+    added_at bigint,
+    primary key (owner, key)
+);
+create index if not exists flow_usage_new on flow_usage (owner, metric, at) where added_at is null;
+create sequence if not exists flow_usage_changes;
+create table if not exists flow_usage_hours (
+    owner text collate "C" not null,
+    metric text collate "C" not null,
+    hour bigint not null,
+    amount numeric not null,
+    changed bigint not null,
+    primary key (owner, metric, hour)
+);
+create index if not exists flow_usage_changed on flow_usage_hours (changed);
 -- Supabase lets whoever has the public key, as `anon`, at tables without row security. It does not
 -- hold their owner, who we are. Asked for once, as it waits for everyone at the table to be done.
 do $$ begin
     if exists (select from pg_roles where rolname = 'anon')
-        and exists (select from pg_class where oid = 'flow_docs'::regclass and not relrowsecurity) then
+        and exists (select from pg_class where oid = 'flow_usage_hours'::regclass and not relrowsecurity) then
         alter table flow_docs enable row level security;
         alter table flow_events enable row level security;
+        alter table flow_usage enable row level security;
+        alter table flow_usage_hours enable row level security;
     end if;
 end $$;
 "#;
@@ -95,6 +121,41 @@ with shared as materialized (
 )
 select held.ok and 1 / (case when (select count(*) from put) = cardinality($7::text[]) then 1 else 0 end) = 1
 from held";
+
+/// In the order of their keys, so that two servers that write the same ones do not wait for each other.
+const RECORD: &str = r"
+insert into flow_usage (owner, key, metric, amount, at)
+select * from unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::bigint[]) as u(owner, key, metric, amount, at)
+order by u.owner, u.key
+on conflict (owner, key) do nothing
+returning owner, key";
+
+/// For these tables only: another app may be in another schema of the same database.
+const ALONE: &str = "select pg_try_advisory_xact_lock($1 + 'flow_usage'::regclass::oid::bigint)";
+
+const ADD_UP: &str = r"
+with taken as materialized (
+    select owner, key from flow_usage where added_at is null limit $1 for update
+), added as (
+    update flow_usage u set added_at = $3 from taken t where u.owner = t.owner and u.key = t.key
+    returning u.owner, u.metric, u.at, u.amount
+), sums as (
+    select owner, metric, at - at % $2 as hour, sum(amount) as amount from added group by 1, 2, 3
+), put as (
+    insert into flow_usage_hours (owner, metric, hour, amount, changed)
+    select owner, metric, hour, amount, nextval('flow_usage_changes') from sums
+    on conflict (owner, metric, hour) do update set
+        amount = flow_usage_hours.amount + excluded.amount, changed = excluded.changed
+)
+select count(*) from added";
+
+/// One statement, so that a record is seen either as such or in its hour.
+const USED: &str = r"
+select least(coalesce(sum(amount), 0), 9223372036854775807)::bigint from (
+    select amount from flow_usage_hours where owner = $1 and metric = $2 and hour >= $3
+    union all
+    select amount from flow_usage where owner = $1 and metric = $2 and at >= $3 and added_at is null
+) as used";
 
 pub(super) struct Postgres(PgPool);
 
@@ -282,6 +343,60 @@ impl Store for Postgres {
             Ok(rows.iter().map(event).collect::<Result<_, sqlx::Error>>()?)
         })
     }
+
+    fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
+        Box::pin(async move {
+            let text = |of: fn(&Usage) -> &String| usages.iter().map(|one| of(one).clone()).collect::<Vec<_>>();
+            let rows = sqlx::query(RECORD)
+                .bind(text(|one| &one.owner))
+                .bind(text(|one| &one.key))
+                .bind(text(|one| &one.metric))
+                .bind(usages.iter().map(|one| one.amount).collect::<Vec<_>>())
+                .bind(usages.iter().map(|one| one.at.unwrap_or_default()).collect::<Vec<_>>())
+                .fetch_all(&self.0)
+                .await?;
+            let new = rows.iter().map(|row| Ok((row.try_get("owner")?, row.try_get("key")?)));
+            let mut new: HashSet<(String, String)> = new.collect::<Result<_, sqlx::Error>>()?;
+            // Of two with one key that came together, one is new.
+            Ok(usages.into_iter().map(|one| new.remove(&(one.owner, one.key))).collect())
+        })
+    }
+
+    fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64> {
+        Box::pin(async move {
+            let mut adding = self.0.begin().await?;
+            let alone = sqlx::query_scalar::<_, bool>(ALONE).bind(ADDING);
+            if !alone.fetch_one(&mut *adding).await? {
+                return Ok(0);
+            }
+            let count = sqlx::query_scalar(ADD_UP).bind(limit).bind(HOUR_MS).bind(now).fetch_one(&mut *adding).await?;
+            adding.commit().await?;
+            Ok(count)
+        })
+    }
+
+    fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64> {
+        let used = sqlx::query_scalar(USED).bind(owner).bind(metric).bind(since - since % HOUR_MS);
+        Box::pin(async move { Ok(used.fetch_one(&self.0).await?) })
+    }
+
+    fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>> {
+        Box::pin(async move {
+            let sql = "select owner, metric, hour, least(amount, 9223372036854775807)::bigint as amount, changed
+                       from flow_usage_hours where changed > $1 order by changed limit $2";
+            let rows = sqlx::query(sql).bind(changed).bind(limit).fetch_all(&self.0).await?;
+            let hour = |row: &PgRow| {
+                Ok(UsageHour {
+                    owner: row.try_get("owner")?,
+                    metric: row.try_get("metric")?,
+                    hour: row.try_get("hour")?,
+                    amount: row.try_get("amount")?,
+                    changed: row.try_get("changed")?,
+                })
+            };
+            Ok(rows.iter().map(hour).collect::<Result<_, sqlx::Error>>()?)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -346,5 +461,28 @@ mod tests {
         raw_sql(AssertSqlSafe(open)).execute(&mut *theirs).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&mut *theirs).await.unwrap(), 0);
         theirs.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn servers_that_add_up_at_once_count_each_record_once() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let store = Postgres::connect_apart(&url).await.unwrap();
+        for part in 0..4 {
+            let some =
+                (0..500).map(|nth| Usage::new("acme", "tokens", 1, &format!("{part}-{nth}")).at(nth * HOUR_MS / 100));
+            store.record(some.collect()).await.unwrap();
+        }
+        let adding = async || {
+            for _ in 0..40 {
+                store.add_up(5, 100).await.unwrap();
+            }
+        };
+        tokio::join!(adding(), adding(), adding());
+        let hours = store.hours(0, 100).await.unwrap();
+        assert_eq!((hours.len(), hours.iter().map(|hour| hour.amount).sum::<i64>()), (5, 2_000));
+        assert!(hours.windows(2).all(|two| two[0].changed < two[1].changed));
+        assert_eq!(store.used("acme", "tokens", 3 * HOUR_MS).await.unwrap(), 800);
+        // None is left to be added.
+        assert_eq!(store.add_up(5, 100).await.unwrap(), 0);
     }
 }

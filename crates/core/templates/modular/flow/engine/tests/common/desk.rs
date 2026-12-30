@@ -1,10 +1,36 @@
 //! An app of organizations whose handlers try to reach what is not theirs.
 
+use std::sync::Arc;
+
 use flow::{App, Client, Cx, Reply, Result, Tester, Value, json, refuse};
+use tokio::sync::Notify;
 
 pub const YAML: &str = include_str!("../desk.yaml");
 
+/// Holds the step `think.long` until a test did something meanwhile.
+#[derive(Default)]
+pub struct Held {
+    began: Notify,
+    goes: Notify,
+}
+
+#[allow(dead_code, reason = "only some tests hold it")]
+impl Held {
+    /// Does `work` while the step is under way, and then lets it go on.
+    pub async fn meanwhile<T>(&self, work: impl Future<Output = T>) -> T {
+        self.began.notified().await;
+        let done = work.await;
+        self.goes.notify_one();
+        done
+    }
+}
+
+#[allow(dead_code, reason = "not all tests start from it")]
 pub fn desk() -> App {
+    desk_held(None)
+}
+
+fn desk_held(held: Option<Arc<Held>>) -> App {
     App::new(YAML)
         .on("archive.mark", |cx: Cx| async move {
             let mut project: Value = cx.mine("project", cx.id()).await?;
@@ -28,10 +54,16 @@ pub fn desk() -> App {
             cx.put("log", &format!("met-{}", cx.by()), json!({"note": "hello"})).await?;
             Ok(Reply::done())
         })
-        .on("think.long", |cx: Cx| async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            cx.put("project", cx.id(), json!({"name": "late"})).await?;
-            Ok(Reply::done())
+        .on("think.long", move |cx: Cx| {
+            let held = held.clone();
+            async move {
+                if let Some(held) = held {
+                    held.began.notify_one();
+                    held.goes.notified().await;
+                }
+                cx.put("project", cx.id(), json!({"name": "late"})).await?;
+                Ok(Reply::done())
+            }
         })
         .on("slow.wait", |cx: Cx| async move {
             for n in 0..600 {
@@ -67,9 +99,20 @@ async fn reach(cx: Cx) -> Result {
 
 #[allow(dead_code, reason = "the tests inside the engine make their own")]
 pub async fn tester() -> Tester {
+    over(desk()).await
+}
+
+#[allow(dead_code, reason = "only some tests hold a step")]
+pub async fn tester_held() -> (Tester, Arc<Held>) {
+    let held = Arc::new(Held::default());
+    (over(desk_held(Some(Arc::clone(&held)))).await, held)
+}
+
+#[allow(dead_code, reason = "the tests inside the engine make their own")]
+async fn over(app: App) -> Tester {
     match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) => Tester::over(desk(), &url).await,
-        Err(_) => Tester::new(desk()),
+        Ok(url) => Tester::over(app, &url).await,
+        Err(_) => Tester::new(app),
     }
 }
 

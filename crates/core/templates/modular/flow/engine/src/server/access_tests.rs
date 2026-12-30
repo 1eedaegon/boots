@@ -16,6 +16,7 @@ use super::tester::{Client, Tester};
 use crate::access::membership;
 use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Store, Stored, Told};
 use crate::tx::Tx;
+use crate::usage::{Usage, UsageHour};
 
 #[path = "../../tests/common/desk.rs"]
 mod desk;
@@ -353,6 +354,18 @@ impl Store for PutsOut {
     }
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
         self.store.events(told)
+    }
+    fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
+        self.store.record(usages)
+    }
+    fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64> {
+        self.store.add_up(now, limit)
+    }
+    fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64> {
+        self.store.used(owner, metric, since)
+    }
+    fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>> {
+        self.store.hours(changed, limit)
     }
 }
 

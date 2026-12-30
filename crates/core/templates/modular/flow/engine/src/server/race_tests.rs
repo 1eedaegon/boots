@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use super::tester::{Client, Tester};
 use crate::app::App;
 use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Store, Stored, Told};
+use crate::usage::{Usage, UsageHour};
 
 const ANN: &str = "ann@example.com";
 const EVES: &str = "a password of Eve";
@@ -46,6 +47,18 @@ impl Store for Held {
     }
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
         self.memory.events(told)
+    }
+    fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
+        self.memory.record(usages)
+    }
+    fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64> {
+        self.memory.add_up(now, limit)
+    }
+    fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64> {
+        self.memory.used(owner, metric, since)
+    }
+    fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>> {
+        self.memory.hours(changed, limit)
     }
 }
 

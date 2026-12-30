@@ -14,6 +14,7 @@ use crate::run::Run;
 use crate::spec::{ADMIN, ORG, Spec};
 use crate::store::{Doc, Key, Listed, Store, StoreError, fits};
 use crate::tx::{Author, Tx, whole};
+use crate::usage::{Recorder, Usage, UsageHour, left};
 
 /// Where accounts are kept.
 pub(crate) const ACCOUNTS: &str = "_account";
@@ -94,6 +95,9 @@ pub struct Cx {
     pub(crate) writes: bool,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
     pub(crate) lives: Arc<Lives>,
+    pub(crate) recorder: Recorder,
+    /// The metrics this try recorded.
+    pub(crate) recorded: Arc<Mutex<Vec<String>>>,
 }
 
 impl Cx {
@@ -319,6 +323,56 @@ impl Cx {
         }
         let mailer = self.mailer.as_ref().ok_or_else(|| broken("no mail is sent: SMTP_URL is not set"))?;
         mailer.send(Mail { key: self.key(), ..mail }).await
+    }
+
+    /// Records `amount` of `metric`, such as the tokens that a model answered with, for the
+    /// organization of the run or for whoever started it. From a `call` step, whose retries
+    /// count once. For each metric once in a step: add up what a step uses first.
+    pub async fn record(&self, metric: &str, amount: i64) -> Result<()> {
+        if self.writes {
+            // If the step is not kept, this would be.
+            return Err(broken("what is used is recorded from a `call` step: give the step `call: true`"));
+        }
+        if self.metered().is_empty() {
+            return Err(broken("nobody started this run: record it with `Server::record`, which names the owner"));
+        }
+        let mut recorded = self.recorded.lock().await;
+        if recorded.iter().any(|one| one == metric) {
+            // It would have the key of the first, and not be counted.
+            return Err(broken(format!("a step records `{metric}` once: add up what it uses first")));
+        }
+        let now = self.now().await;
+        let usage = Usage::new(self.metered(), metric, amount, &format!("{}:{metric}", self.key()));
+        self.recorder.record(usage, now).await.map_err(|fault| broken(fault.message))?;
+        recorded.push(metric.to_owned());
+        Ok(())
+    }
+
+    /// What the organization of the run, or whoever started it, used of `metric` since the
+    /// hour of `since`.
+    pub async fn used(&self, metric: &str, since: i64) -> Result<i64> {
+        Ok(self.store.used(self.metered(), metric, since).await?)
+    }
+
+    /// What is left of `limit` since then; ends the run if nothing is. What is recorded at the
+    /// same moment is not seen, so many at once may go a little over it.
+    pub async fn within(&self, limit: i64, metric: &str, since: i64) -> Result<i64> {
+        left(metric, self.used(metric, since).await?, limit).map_err(refuse)
+    }
+
+    /// The hours of all organizations in which something was used and that changed after
+    /// `changed`, up to `limit` in that order, to bill them elsewhere. An hour changes
+    /// again if a record comes late.
+    pub async fn usage_since(&self, changed: i64, limit: i64) -> Result<Vec<UsageHour>> {
+        if self.run.org().is_some() {
+            return Err(broken("a flow `of: org` does not see what others used"));
+        }
+        Ok(self.store.hours(changed, limit).await?)
+    }
+
+    /// Whose usage the run counts for.
+    fn metered(&self) -> &str {
+        self.run.org().unwrap_or(&self.run.by)
     }
 
     /// Sends `data` at once to whoever watches the run, such as each piece of an

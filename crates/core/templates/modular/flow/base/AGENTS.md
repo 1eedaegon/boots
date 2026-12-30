@@ -285,6 +285,31 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
   grade, who made it does not count as someone else; an `ask: starter` is theirs to answer.
 - Tests: `ann.with_key(made.body["key"].as_str().unwrap())`.
 
+## Usage
+
+What is counted often, such as the tokens of a model, is recorded beside the flows: a total in one record would make all requests of
+an organization wait for each other. Records that come at the same time are written together.
+
+```rust
+cx.record("tokens", 1200).await?;                          // in a `call` step, once for each metric; a retry counts once
+let left = cx.within(100_000, "tokens", since).await?;     // ends the run if nothing is left
+server.record(Usage::new(&org, "tokens", 1200, &request_id)).await?;   // in a route of your own
+server.within(100_000, &org, "tokens", since).await?;                  // or 402
+```
+
+- It counts for the organization of the run, or for whoever started it; in a flow that runs `every` so often, use `server.record`. `since` is in milliseconds, such as when the period began, and
+  counts from the start of its hour.
+- The same key of the same owner counts once. With PostgreSQL it is kept after `Ok`, also if the server is killed then. After an error it may be kept
+  or not: record it again with the same key.
+- `used` is exact for what was recorded before. `within` is not a reservation: requests at the same moment do not see each other, and
+  a request may use more than was left. For a limit that must not be passed, keep the balance in a record and change it in a flow.
+- What comes late, with `.at(ms)`, counts for its hour. The sweep adds records up by the hour, at most 100,000 at a time.
+- To bill it: `cx.usage_since(cursor, limit)` gives the hours that changed. `crates/flow/tests/common/billing.rs` and `usage.yaml` send
+  each difference to a Stripe meter once. It tries for 35 days, the oldest
+  usage that Stripe takes. A `bill` run that failed is usage that was not billed. Stripe knows a repeated `identifier` for 24 hours only.
+- To measure it on your database: `DATABASE_URL=... cargo run --release -p flow --example usage --features load`.
+- Tests: `tester.record(Usage::new(org, "tokens", 5, "key"))`, `tester.used(org, "tokens", 0)`.
+
 ## Not included
 
 Deleting an organization, file upload, push messages, full-text search. For axum routes of your own,

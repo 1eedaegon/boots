@@ -28,6 +28,7 @@ mod sso;
 mod steps;
 mod store;
 mod tx;
+mod usage;
 
 pub use access::{Caller, Member};
 pub use app::{App, Incoming, Signal, Signed, WebhookEvent};
@@ -38,6 +39,7 @@ pub use mail::{Mail, Mailer};
 pub use serde_json::{Value, json};
 pub use sso::Sso;
 pub use store::{Memory, Store};
+pub use usage::{Usage, UsageHour};
 
 #[cfg(feature = "server")]
 pub use server::{Answer, Client, Server, Tester, main, main_with};
