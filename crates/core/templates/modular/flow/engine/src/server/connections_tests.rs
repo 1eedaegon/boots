@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::sso_tests::{ANN, Fake, PASSWORD, provider};
 use super::tester::{Answer, Client, Tester};
 use crate::app::App;
+use crate::cx::{Cx, Reply};
 
 const YAML: &str = "name: p
 roles: [user]
@@ -24,7 +25,11 @@ struct World {
 
 impl World {
     async fn new(yaml: &str) -> Self {
-        let tester = Tester::new(App::new(yaml));
+        Self::of(App::new(yaml)).await
+    }
+
+    async fn of(app: App) -> Self {
+        let tester = Tester::new(app);
         let (fake, owner) = (provider(false).await, tester.org().await);
         Self { tester, fake, owner }
     }
@@ -163,7 +168,8 @@ async fn no_account_of_before_becomes_that_of_an_identity() {
     assert_eq!(world.let_in(&world.owner.signed_out(), json!({"sub": "m"})).await.id, via.id);
     // Nor is there a password to guess, or a session of theirs to end.
     for guess in ["", PASSWORD] {
-        assert_eq!(via.post("/password", json!({"old": guess, "new": "another password"})).await.status, 403);
+        let refused = via.post("/password", json!({"old": guess, "new": "another password"})).await;
+        assert!(refused.status == 403 && refused.error().contains("for itself alone"), "{refused:?}");
     }
     for _ in 0..60 {
         let again = world.let_in(&member, json!({"sub": "m"})).await;
@@ -221,6 +227,26 @@ async fn once_enforced_a_password_does_not_get_into_the_organization() {
     let admin = world.tester.admin().await;
     assert_eq!(admin.delete(&world.at()).await.status, 204);
     assert_eq!(member.get("/note").await.status, 200);
+}
+
+#[tokio::test]
+async fn a_handler_is_not_given_the_email_that_the_provider_names() {
+    let yaml = format!("{YAML}flows:\n  who: {{on: POST /who, of: org, as: [member, owner], steps: {{see: }}}}\n");
+    let app = App::new(&yaml).on("who.see", |cx: Cx| async move {
+        let email = cx.email(cx.by()).await?.unwrap_or_else(|| "none".to_owned());
+        cx.put("note", cx.by(), json!({"title": email})).await?;
+        Ok(Reply::done())
+    });
+    let world = World::of(app).await;
+    world.connect(&world.owner, json!({})).await;
+    let bob = world.let_in(&world.owner.signed_out(), json!({"sub": "bob", "email": "bob@example.com"})).await;
+    let mut seen = Vec::new();
+    for who in [&bob, &world.owner] {
+        assert_eq!(who.post("/who", json!({})).await.state(), "done");
+        seen.push(who.get(&format!("/note/{}", who.id)).await.body["title"].clone());
+    }
+    assert_eq!(seen[0], "none");
+    assert!(seen[1].as_str().unwrap().ends_with("@test.example"), "{seen:?}");
 }
 
 #[tokio::test]
