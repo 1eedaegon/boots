@@ -76,6 +76,8 @@ async fn a_key_stops_with_who_made_it() {
     ann.patch(&path(&bob.id), json!({"grade": "member"})).await;
     assert_eq!(ci.get("/project").await.status, 401, "who made it may not make one any more");
     ann.patch(&path(&bob.id), json!({"grade": "owner"})).await;
+    assert_eq!(ci.get("/project").await.status, 401, "it does not hold again");
+    let (_, ci) = key(&bob, "member").await;
     assert_eq!(ci.get("/project").await.status, 200);
     let admin = tester.admin().await;
     admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": true})).await;
@@ -83,6 +85,20 @@ async fn a_key_stops_with_who_made_it() {
     admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": false})).await;
     ann.delete(&path(&bob.id)).await;
     assert_eq!(ci.get("/project").await.status, 401);
+}
+
+#[tokio::test]
+async fn what_a_revoked_key_was_doing_is_not_kept() {
+    let tester = tester().await;
+    let ann = tester.org().await;
+    let (made, ci) = key(&ann, "member").await;
+    let path = format!("/orgs/{}/api-keys/{}", ann.org(), made.body["id"].as_str().unwrap());
+    let (late, gone) = tokio::join!(ci.post("/think", json!({})), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ann.delete(&path).await
+    });
+    assert_eq!((late.status, gone.status), (401, 204), "{late:?}");
+    assert_eq!(ann.get("/project").await.body["items"], json!([]));
 }
 
 #[tokio::test]

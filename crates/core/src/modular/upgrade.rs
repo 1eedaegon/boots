@@ -18,6 +18,10 @@ const WITH_ENGINE: [(&str, &str); 1] = [("modular/flow/base/AGENTS.md", "AGENTS.
 const WITH_WEB: [(&str, &str); 4] = [
     ("modular/flow/web/src/api.ts", "apps/client/web/src/api.ts"),
     (
+        "modular/flow/web/src/Keys.tsx",
+        "apps/client/web/src/Keys.tsx",
+    ),
+    (
         "modular/flow/web/src/Orgs.tsx",
         "apps/client/web/src/Orgs.tsx",
     ),
@@ -112,8 +116,23 @@ fn managed(config: &Workspace) -> Result<Files> {
 
 /// Records the generated files so that a later upgrade can detect edits.
 pub(super) fn write_sums(root: &Path, config: &Workspace) -> Result<()> {
-    fs::write(root.join(SUMS), Sums::of(&managed(config)?))
-        .with_context(|| format!("Writing {SUMS}"))
+    record(root, &managed(config)?)
+}
+
+fn record(root: &Path, files: &Files) -> Result<()> {
+    fs::write(root.join(SUMS), Sums::of(files)).with_context(|| format!("Writing {SUMS}"))
+}
+
+/// Web files that the app has under a name that boots uses only since a later version.
+fn unrelated(current: &Files, recorded: &Files, new: &Files) -> Vec<String> {
+    let differs =
+        |path: &str, text: &str| current.get(path).is_some_and(|own| hash(own) != hash(text));
+    new.iter()
+        .filter(|(path, text)| {
+            path.starts_with("apps/") && !recorded.contains_key(*path) && differs(path, text)
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 fn read(root: &Path, path: &str) -> Result<Option<String>> {
@@ -174,7 +193,7 @@ fn version(text: &str) -> Vec<u64> {
 /// Upgrades the engine and then checks and tests the workspace.
 pub fn upgrade(root: &Path, config: &Workspace, options: Upgrade) -> Result<()> {
     dev::ensure_flow(config, "upgrade")?;
-    let new = managed(config)?;
+    let mut new = managed(config)?;
     let recorded = recorded(root, config)?;
     let mut current = Files::new();
     for path in new.keys().chain(recorded.files.keys()) {
@@ -187,6 +206,10 @@ pub fn upgrade(root: &Path, config: &Workspace, options: Upgrade) -> Result<()> 
         "This workspace uses the engine of boots {}, which is newer than {VERSION}. Update boots first: cargo install --locked boots",
         recorded.version
     );
+    for path in unrelated(&current, &recorded.files, &new) {
+        println!("not from boots, kept: {path}");
+        new.remove(&path);
+    }
     let plan = plan(&current, &recorded.files, &new);
     show(&plan);
     if !plan.conflicts.is_empty() && !options.force {
@@ -199,12 +222,12 @@ pub fn upgrade(root: &Path, config: &Workspace, options: Upgrade) -> Result<()> 
         return Ok(());
     }
     if plan.write.is_empty() && plan.delete.is_empty() && plan.conflicts.is_empty() {
-        write_sums(root, config)?;
+        record(root, &new)?;
         println!("The engine is up to date (boots {VERSION})");
         return Ok(());
     }
     apply(root, &plan, &current, &new)?;
-    write_sums(root, config)?;
+    record(root, &new)?;
     println!("Engine upgraded: boots {} -> {VERSION}", recorded.version);
     if options.no_test {
         println!("Tests were not run. Before you deploy, run: boots check && cargo test -p flow");
@@ -318,6 +341,17 @@ mod tests {
         assert_eq!(plan.keep, ["edited"]);
         assert_eq!(plan.conflicts, ["both"]);
         assert_eq!(plan.delete, ["gone"]);
+    }
+
+    #[test]
+    fn a_web_file_the_app_had_before_is_not_replaced() {
+        let web = "apps/client/web/src/Orgs.tsx";
+        let (own, boots) = (files(&[(web, "own")]), files(&[(web, "boots")]));
+        let none = Files::new();
+        assert_eq!(unrelated(&own, &none, &boots), [web]);
+        assert!(unrelated(&own, &hashes(&boots), &boots).is_empty());
+        assert!(unrelated(&boots, &none, &boots).is_empty());
+        assert!(unrelated(&none, &none, &boots).is_empty());
     }
 
     #[test]

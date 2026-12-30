@@ -96,7 +96,7 @@ flows:
   but not make new ones: `cx.tell("project.due", id, data)` starts a flow `of: org` in the organization of that record.
 - A run is seen by who started it and by those it asks, as long as they are members.
 - Members join with a code that holds once and for 7 days: `POST /api/orgs/{org}/invites {"grade": "member"}`, then
-  `POST /api/join {"code": "..."}`. The last member of the first grade cannot leave or be given another.
+  `POST /api/join {"code": "..."}`. A code stops when whoever made it may not invite any more. The last member of the first grade cannot leave or be given another.
 - `admin` gets at every organization; only an admin may leave out `x-org`, to list or read records of all.
 - Adding `of: org` to a record there already is does not move what is kept: that still belongs to accounts.
 - UI: put `<Orgs />` (from `./Orgs`) in `App.tsx` to choose, make, join and manage. `useOrg()` is the id of the one chosen,
@@ -214,7 +214,8 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 - A key gets at records, flows and the runs it started. It is refused with 403 at accounts, passwords, members, keys, tasks,
   and at answering an `ask`. None can be an admin's.
 - It stops at once when it is revoked or runs out, and when whoever made it leaves the organization, may not manage it any more,
-  is blocked or gets another role: they may still have a copy. Have another member make a new one before that.
+  is blocked or gets another role: they may still have a copy. It does not work again
+  if they come back. Have another member make a new one before that.
 - In the events, `by` is `key:<id>`. In a flow, `cx.by()` is who made it and `cx.api_key()` its id. Who made it does not approve
   what it started.
 - Tests: `ann.with_key(made.body["key"].as_str().unwrap())`.

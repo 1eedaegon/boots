@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::live::Lives;
 use crate::run::Run;
-use crate::spec::{ADMIN, Spec};
+use crate::spec::{ADMIN, ORG, Spec};
 use crate::store::{Doc, Key, Listed, Store, StoreError, fits};
 use crate::tx::{Author, Tx, whole};
 
@@ -291,8 +291,16 @@ impl Cx {
             return Err(refuse("an event is about an id that is too long"));
         }
         let mut tx = self.tx.lock().await;
-        if self.spec.of_org(kind) && self.seen(&mut tx, &about).await?.is_none() {
-            return Err(refuse(format!("there is no such {kind}")));
+        if let Some(org) = self.run.org() {
+            // It would start flows in another organization, or be in the history of a record yet to come.
+            let own = match kind {
+                ORG => id == org,
+                _ if self.spec.of_org(kind) => self.seen(&mut tx, &about).await?.is_some_and(|doc| doc.version > 0),
+                _ => true,
+            };
+            if !own {
+                return Err(refuse(format!("there is no such {kind}")));
+            }
         }
         tx.tell(name.to_owned(), &about, data, &self.author());
         Ok(())

@@ -11,72 +11,30 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::auth::{ACCOUNTS, Account, Auth, DAY_MS, IN_ORG, bearer};
+use super::auth::{Auth, DAY_MS, IN_ORG, bearer};
 use super::http::{Answered, Api, Page, Shared, body, missing};
-use super::orgs::{hash, manages, secret, sound_name};
+use super::orgs::{hash, secret, sound_name};
 use super::routes::{Given, Routes, place};
-use crate::access::{Caller, Member};
+use crate::access::{Caller, KEY_ENDED};
+use crate::api_key::{API_KEYS, ApiKey};
 use crate::engine::{Fallible, Fault};
 use crate::store::Key;
 use crate::tx::{Author, Tx};
 
-/// Keys by their hash, owned by the organization or else the account.
-const KEYS: &str = "_api_key";
 /// What each begins with, so that tools that look for leaked secrets know one.
 pub(super) const PREFIX: &str = "boots_key_";
 const MOST_DAYS: i64 = 3_650;
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ApiKey {
-    name: String,
-    /// The account that made it.
-    by: String,
-    /// The organization, if it is for one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    org: Option<String>,
-    /// The grade there, or the role of the account.
-    grade: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    until: Option<i64>,
-    /// The day it was last used, in ms. Not the moment, which would be a write for each request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    used: Option<i64>,
-}
 
 pub(super) fn routes(routes: Routes, orgs: bool) -> Routes {
     let all = if orgs { "/orgs/{org}/api-keys" } else { "/api-keys" };
     routes.add("GET", all, keys).add("POST", all, make).add("DELETE", &format!("{all}/{{p1}}"), revoke)
 }
 
-impl ApiKey {
-    fn seen(&self, id: &str) -> Value {
-        json!({"id": id, "name": self.name, "grade": self.grade, "by": self.by, "until": self.until, "used": self.used})
-    }
-
-    /// Who asks with it, if it still holds.
-    async fn caller(&self, tx: &mut Tx, id: &str, top: Option<&str>) -> Fallible<Option<Caller>> {
-        if self.until.is_some_and(|until| until <= tx.now) {
-            return Ok(None);
-        }
-        let key = Some(id.to_owned());
-        let Some(org) = &self.org else {
-            let maker = Account::read(&tx.get(&Key::new(ACCOUNTS, &self.by)).await?).ok();
-            // One who got another role since makes a new one.
-            let same = maker.is_some_and(|maker| maker.role == self.grade && !maker.blocked);
-            let caller = Caller { account: self.by.clone(), role: self.grade.clone(), member: None, key };
-            return Ok(same.then_some(caller));
-        };
-        let holds = match top {
-            Some(top) => manages(tx, top, org, &self.by).await?,
-            None => false,
-        };
-        let member = Some(Member { org: org.clone(), grade: self.grade.clone() });
-        // It has no role, so it gets at nothing that is of an account.
-        Ok(holds.then(|| Caller { account: self.by.clone(), role: String::new(), member, key }))
-    }
+fn seen(key: &ApiKey, id: &str) -> Value {
+    json!({"id": id, "name": key.name, "grade": key.grade, "by": key.by, "until": key.until, "used": key.used})
 }
 
 impl Auth {
@@ -106,13 +64,13 @@ impl Auth {
     }
 
     pub async fn key_caller(&self, given: &str) -> Fallible<Caller> {
-        let gone = || Fault::new(401, "this API key does not hold; make a new one");
+        let gone = || Fault::new(401, KEY_ENDED);
         let (mut tx, id) = (self.engine.tx(), hash(given));
-        let at = Key::new(KEYS, &id);
+        let at = Key::new(API_KEYS, &id);
         let doc = tx.get(&at).await?;
-        let kept: ApiKey = doc.body.and_then(|body| serde_json::from_value(body).ok()).ok_or_else(gone)?;
-        let top = self.engine.spec.grades.first().map(String::as_str);
-        let caller = kept.caller(&mut tx, &id, top).await?.ok_or_else(gone)?;
+        let kept = ApiKey::of(doc.body).ok_or_else(gone)?;
+
+        let caller = kept.caller(&mut tx, &id, &self.engine.spec).await?.ok_or_else(gone)?;
         let today = tx.now - tx.now % DAY_MS;
         if kept.used != Some(today) {
             let used = ApiKey { used: Some(today), ..kept };
@@ -128,22 +86,20 @@ fn text(key: &ApiKey) -> Fallible<Value> {
     serde_json::to_value(key).map_err(|error| Fault::new(500, error.to_string()))
 }
 
-/// Whose keys a request is about: those of the organization in the path or of the caller.
-async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<String> {
+/// Whose keys a request is about: those of the organization in the path or of the
+/// caller. For an organization also since when they manage it.
+async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<(String, i64)> {
     match org {
-        Some(org) => api.manager_of(tx, caller, org).await.map(|()| org.to_owned()),
-        None => Ok(caller.account.clone()),
+        Some(org) => api.manager_of(tx, caller, org).await.map(|since| (org.to_owned(), since)),
+        None => Ok((caller.account.clone(), 0)),
     }
 }
 
 async fn keys(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
     let caller = api.auth.caller(&headers).await?;
-    let owner = owner(&api, &mut api.engine.tx(), &caller, given.org()).await?;
-    let found = api.engine.store.list(page.listed(KEYS, Some(&owner))).await?;
-    let seen = found.iter().filter_map(|(id, doc)| {
-        let key: ApiKey = serde_json::from_value(doc.body.clone()?).ok()?;
-        Some(key.seen(id))
-    });
+    let (owner, _) = owner(&api, &mut api.engine.tx(), &caller, given.org()).await?;
+    let found = api.engine.store.list(page.listed(API_KEYS, Some(&owner))).await?;
+    let seen = found.iter().filter_map(|(id, doc)| Some(seen(&ApiKey::of(doc.body.clone())?, id)));
     Ok(page.of(seen.collect()))
 }
 
@@ -163,7 +119,7 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
     let id = hash(&key);
     let (api, caller, bytes, id) = (&*api, &caller, &bytes, &id);
     let work = |mut tx: Tx| async move {
-        let owner = owner(api, &mut tx, caller, org).await?;
+        let (owner, since) = owner(api, &mut tx, caller, org).await?;
         let New { name, grade, days } = body(bytes)?;
         let grade = match (org, grade) {
             (Some(_), Some(grade)) => api.known_grade(&grade).map(|()| grade)?,
@@ -179,15 +135,16 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
             name: sound_name(&name)?,
             by: caller.account.clone(),
             org: org.map(str::to_owned),
+            since,
             grade,
             until: days.map(|days| tx.now + days * DAY_MS),
             used: None,
         };
-        tx.put(Key::new(KEYS, id), &owner, Some(text(&made)?), None).await?;
+        tx.put(Key::new(API_KEYS, id), &owner, Some(text(&made)?), None).await?;
         tell(&mut tx, "made", id, &made, caller);
         Ok((tx, made))
     };
-    let mut seen = api.engine.committed(work).await?.seen(id);
+    let mut seen = seen(&api.engine.committed(work).await?, id);
     seen["key"] = json!(key);
     Ok((StatusCode::CREATED, Json(seen)).into_response())
 }
@@ -203,11 +160,10 @@ async fn revoke(State(api): Shared, headers: HeaderMap, given: Given) -> Answere
     let (org, id) = (given.org(), place(&given, "p1"));
     let (api, caller) = (&*api, &caller);
     let work = |mut tx: Tx| async move {
-        let owner = owner(api, &mut tx, caller, org).await?;
-        let at = Key::new(KEYS, id);
+        let (owner, _) = owner(api, &mut tx, caller, org).await?;
+        let at = Key::new(API_KEYS, id);
         let doc = tx.get(&at).await?;
-        let kept: Option<ApiKey> =
-            doc.body.filter(|_| doc.owner == owner).and_then(|body| serde_json::from_value(body).ok());
+        let kept = ApiKey::of(doc.body.filter(|_| doc.owner == owner));
         let kept = kept.ok_or_else(|| missing("key"))?;
         tx.put(at, &owner, None, None).await?;
         tell(&mut tx, "revoked", id, &kept, caller);

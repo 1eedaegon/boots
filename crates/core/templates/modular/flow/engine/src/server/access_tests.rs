@@ -1,7 +1,7 @@
 //! Who gets at what, for every route there is and everyone who may ask. A route
 //! that is not in the table fails the test.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,7 +10,9 @@ use tokio::task::JoinSet;
 use super::http;
 use super::schema;
 use super::tester::{Client, Tester};
-use crate::store::Memory;
+use crate::access::membership;
+use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Store, Stored, Told};
+use crate::tx::Tx;
 
 #[path = "../../tests/common/desk.rs"]
 mod desk;
@@ -41,6 +43,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
         ("POST", "/hooks/{name}") => anyone(404),
         ("POST", "/orgs" | "/note") => all(201),
         ("POST", "/stray") => all(422),
+        ("POST", "/help") => all(202),
         ("GET", "/note/{p1}" | "/note/{p1}/history") | ("PATCH", "/note/{p1}") => one_of_another(200),
         ("DELETE", "/note/{p1}") => one_of_another(204),
 
@@ -62,6 +65,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
         ("POST", "/project/{p1}/archive") => writers(200),
         ("POST", "/project/{p1}/look" | "/reach") => members(200),
         ("POST", "/delete" | "/slow") => writers(202),
+        ("POST", "/think") => writers(200),
         ("GET", "/runs/{p1}" | "/runs/{p1}/watch") => asked(200, 404),
         ("POST", "/runs/{p1}/{p2}") => asked(202, 403),
         _ => return None,
@@ -254,6 +258,52 @@ async fn nobody_gets_at_anything_without_signing_in_or_saying_where() {
             assert_eq!(got, 400, "{method} {route}");
         }
     }
+}
+
+/// Puts someone out of an organization right before a project is first written.
+struct PutsOut {
+    store: Arc<Memory>,
+    membership: Mutex<Option<Key>>,
+}
+
+impl Store for PutsOut {
+    fn get<'a>(&'a self, keys: &'a [Key]) -> Stored<'a, Vec<Doc>> {
+        self.store.get(keys)
+    }
+    fn commit(&self, batch: Batch) -> Stored<'_, bool> {
+        let of_project = batch.put.iter().any(|(key, _)| key.kind == "project");
+        let out = of_project.then(|| self.membership.lock().unwrap().take()).flatten();
+        Box::pin(async move {
+            if let Some(key) = out {
+                let mut tx = Tx::new(Arc::<Memory>::clone(&self.store), 0);
+                let owner = tx.get(&key).await?.owner;
+                tx.put(key, &owner, None, None).await?;
+                assert!(tx.commit().await?);
+            }
+            self.store.commit(batch).await
+        })
+    }
+    fn list<'a>(&'a self, of: Listed<'a>) -> Stored<'a, Vec<(String, Doc)>> {
+        self.store.list(of)
+    }
+    fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>> {
+        self.store.due(now, limit)
+    }
+    fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
+        self.store.events(told)
+    }
+}
+
+#[tokio::test]
+async fn a_record_is_not_written_by_someone_put_out_meanwhile() {
+    let store = Arc::new(PutsOut { store: Arc::default(), membership: Mutex::default() });
+    let tester = Tester::with(desk::desk(), Arc::<PutsOut>::clone(&store));
+    let owner = tester.org().await;
+    let member = tester.member(&owner, "member").await;
+    *store.membership.lock().unwrap() = Some(membership(owner.org(), &member.id));
+    assert_eq!(member.post("/project", json!({"name": "late"})).await.status, 404);
+    assert!(store.membership.lock().unwrap().is_none());
+    assert_eq!(owner.get("/project").await.body["items"], json!([]));
 }
 
 #[tokio::test]

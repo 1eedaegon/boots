@@ -16,12 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::auth::{ACCOUNTS, Account, DAY_MS};
+use super::auth::{ACCOUNTS, DAY_MS};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::routes::{Given, Routes, place};
-use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, grade_of, membership};
+use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, grade_of, manages, membership};
 use crate::engine::{Fallible, Fault, new_id};
-use crate::spec::{ADMIN, ORG, no_such};
+use crate::spec::{ORG, no_such};
 use crate::store::{Doc, Key};
 use crate::tx::{Author, Tx};
 
@@ -46,8 +46,10 @@ struct Org {
 #[derive(Serialize, Deserialize)]
 struct Invite {
     grade: String,
-    /// Who made it. It holds as long as they may invite.
+    /// Who made it, and since when they managed the organization. It holds until
+    /// they do not, and not again if they do later.
     by: String,
+    since: i64,
     until: i64,
 }
 
@@ -108,12 +110,11 @@ impl Api {
     }
 
     /// Turns away who does not manage the organization.
-    pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<()> {
-        let member = self.member_of(tx, caller, org).await?;
-        if caller.is_admin() || member.grade == self.top() {
-            return Ok(());
-        }
-        Err(Fault::new(403, format!("this is for: {}", self.top())))
+    /// Says since when others do, as `manages`.
+    pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<i64> {
+        self.member_of(tx, caller, org).await?;
+        let since = manages(tx, self.top(), org, &caller.account).await?;
+        since.ok_or_else(|| Fault::new(403, format!("this is for: {}", self.top())))
     }
 
     pub fn known_grade(&self, grade: &str) -> Fallible<()> {
@@ -259,7 +260,10 @@ async fn change_member(State(api): Shared, headers: HeaderMap, given: Given, byt
         api.manager_of(&mut tx, caller, org).await?;
         let Graded { grade } = body(bytes)?;
         api.known_grade(&grade)?;
-        grade_of(&mut tx, org, id).await?.ok_or_else(|| missing("member"))?;
+        let was = grade_of(&mut tx, org, id).await?.ok_or_else(|| missing("member"))?;
+        if was == grade {
+            return Ok((tx, grade));
+        }
         api.set_grade(&mut tx, org, id, Some(&grade)).await?;
         tell(&mut tx, "changed", org, json!({"account": id, "grade": grade}), caller);
         Ok((tx, grade))
@@ -307,10 +311,10 @@ async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Byt
     let id = hash(&code);
     let (api, caller, bytes, id) = (&*api, &caller, &bytes, &id);
     let work = |mut tx: Tx| async move {
-        api.manager_of(&mut tx, caller, org).await?;
+        let since = api.manager_of(&mut tx, caller, org).await?;
         let Graded { grade } = body(bytes)?;
         api.known_grade(&grade)?;
-        let invite = Invite { grade, by: caller.account.clone(), until: tx.now + INVITE_DAYS * DAY_MS };
+        let invite = Invite { grade, by: caller.account.clone(), since, until: tx.now + INVITE_DAYS * DAY_MS };
         let kept = serde_json::to_value(&invite).map_err(|error| Fault::new(500, error.to_string()))?;
         tx.put(Key::new(INVITES, id), org, Some(kept.clone()), None).await?;
         tell(&mut tx, "invited", org, json!({"grade": invite.grade}), caller);
@@ -356,7 +360,8 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
         let kept = tx.get(key).await?;
         let invite = kept.body.and_then(|body| serde_json::from_value::<Invite>(body).ok()).ok_or_else(gone)?;
         let id = kept.owner;
-        if invite.until <= tx.now || !manages(&mut tx, api.top(), &id, &invite.by).await? {
+        let since = manages(&mut tx, api.top(), &id, &invite.by).await?;
+        if invite.until <= tx.now || since != Some(invite.since) {
             return Err(gone());
         }
         if grade_of(&mut tx, &id, &caller.account).await?.is_some() {
@@ -370,16 +375,6 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     };
     let joined = api.engine.committed(work).await?;
     Ok((StatusCode::CREATED, Json(joined)).into_response())
-}
-
-/// Whether `account` manages `org` by now, as whoever made an invitation or a key
-/// has to for it to hold: a member of the grade `top`, or an admin.
-pub(super) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Fallible<bool> {
-    let Ok(found) = Account::read(&tx.get(&Key::new(ACCOUNTS, account)).await?) else {
-        return Ok(false);
-    };
-    let may = found.role == ADMIN || grade_of(tx, org, account).await?.as_deref() == Some(top);
-    Ok(may && !found.blocked)
 }
 
 /// 32 random bytes as text, after `prefix`, by which one found somewhere is known

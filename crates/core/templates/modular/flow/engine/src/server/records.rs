@@ -86,6 +86,7 @@ impl Api {
         };
         let change = &change;
         let work = |mut tx: Tx| async move {
+            caller.still_may(&mut tx, &self.engine.spec).await?;
             let body = change(&tx.get(key).await?)?;
             tx.put_record(key.clone(), owner, body, author).await?;
             let made = whole(&key.id, &tx.get(key).await?);

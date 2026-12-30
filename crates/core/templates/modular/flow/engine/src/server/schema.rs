@@ -156,11 +156,14 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     let needs =
         |name: &str, schema: &Value| json!({"type": "object", "required": [name], "properties": {name: schema}});
     let count = json!({"type": "object", "additionalProperties": {"type": "integer"}});
-    // An admin has the grade `admin` in each.
+    // Names of records have no `_` here, so none is the same. An admin has the grade `admin` in each.
     schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "members": count, "grades": {"type": "array", "items": text}})));
-    schemas.insert("Member".to_owned(), of(json!({"id": text, "email": {"type": ["string", "null"]}, "grade": grade})));
     schemas.insert(
-        "Invite".to_owned(),
+        "Org_Member".to_owned(),
+        of(json!({"id": text, "email": {"type": ["string", "null"]}, "grade": grade})),
+    );
+    schemas.insert(
+        "Org_Invite".to_owned(),
         of(json!({"id": text, "grade": grade, "until": {"type": "integer"}, "code": text})),
     );
     let page = |name: &str| {
@@ -174,11 +177,11 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         ("post", "/orgs", "Make an organization", Some(&name), "201", named("Org")),
         ("get", org, "Read an organization", None, "200", named("Org")),
         ("patch", org, "Rename an organization", Some(&name), "200", named("Org")),
-        ("get", members, "List its members", None, "200", page("Member")),
-        ("patch", member, "Change the grade of a member", Some(&graded), "200", named("Member")),
+        ("get", members, "List its members", None, "200", page("Org_Member")),
+        ("patch", member, "Change the grade of a member", Some(&graded), "200", named("Org_Member")),
         ("delete", member, "Take a member out, or leave", None, "204", Value::Null),
-        ("get", invites, "List its invitations", None, "200", page("Invite")),
-        ("post", invites, "Make an invitation, whose `code` is told once", Some(&graded), "201", named("Invite")),
+        ("get", invites, "List its invitations", None, "200", page("Org_Invite")),
+        ("post", invites, "Make an invitation, whose `code` is told once", Some(&graded), "201", named("Org_Invite")),
         ("delete", invite, "Take an invitation back", None, "204", Value::Null),
         ("post", "/join", "Join with the code of an invitation", Some(&code), "201", named("Org")),
     ];

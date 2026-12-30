@@ -67,6 +67,23 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
     assert_eq!(ann.delete(&format!("/orgs/{}/members/{}", ann.org(), bob.id)).await.status, 204);
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
+    // Nor does it hold again once they are back.
+    assert_eq!(bob.post("/join", json!({"code": invited(&ann, "owner").await})).await.status, 201);
+    assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
+}
+
+#[tokio::test]
+async fn what_someone_put_out_was_doing_is_not_kept() {
+    let tester = tester().await;
+    let ann = tester.org().await;
+    let bob = tester.member(&ann, "member").await;
+    let path = format!("/orgs/{}/members/{}", ann.org(), bob.id);
+    let (late, out) = tokio::join!(bob.post("/think", json!({})), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ann.delete(&path).await
+    });
+    assert_eq!((late.status, out.status), (404, 204), "{late:?}");
+    assert_eq!(ann.get("/project").await.body["items"], json!([]));
 }
 
 #[tokio::test]
@@ -130,6 +147,12 @@ async fn one_person_sees_each_organization_apart() {
     assert_eq!(nowhere.post(&format!("/project/{own}/archive"), json!({})).await.status, 400);
     assert_eq!(ann.within("nothing").get("/project").await.status, 404);
 
+    // A run is not found by the path of another organization, though they are in both.
+    let run = ann.post(&format!("/project/{own}/look"), json!({})).await;
+    let run = run.body["id"].as_str().unwrap();
+    assert_eq!(ann.get(&format!("/orgs/{}/runs/{run}", here.org())).await.status, 200);
+    assert_eq!(ann.get(&format!("/orgs/{}/runs/{run}", there.org())).await.status, 404);
+
     // The same idempotency key is another request in another organization.
     let (one, two) = (
         ann.send("POST", &format!("/project/{own}/look"), json!({}), Some("k")).await,
@@ -187,6 +210,28 @@ async fn a_step_asks_within_the_organization() {
 }
 
 #[tokio::test]
+async fn tasks_of_the_app_are_listed_along_with_those_of_the_organization() {
+    let tester = tester().await;
+    let ann = tester.org().await;
+    let clerk = tester.someone("clerk").await;
+    clerk.post("/join", json!({"code": invited(&ann, "owner").await})).await;
+    let clerk = clerk.within(ann.org());
+    tester.customer().await.post("/help", json!({})).await;
+    ann.post("/delete", json!({})).await;
+    let flows = |answer: flow::Answer| {
+        let items = answer.body["items"].as_array().unwrap();
+        // Those made in the same millisecond are in no order.
+        let mut flows: Vec<_> = items.iter().map(|task| task["flow"].as_str().unwrap().to_owned()).collect();
+        flows.sort();
+        flows
+    };
+    assert_eq!(flows(clerk.get("/tasks").await), ["delete", "help"]);
+    assert_eq!(flows(clerk.within("").get("/tasks").await), ["help"]);
+    assert_eq!(flows(clerk.get(&format!("/orgs/{}/tasks", ann.org())).await), ["delete"]);
+    assert!(flows(ann.get("/tasks").await).is_empty(), "another owner has to approve it");
+}
+
+#[tokio::test]
 async fn a_handler_reaches_only_its_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
@@ -198,6 +243,12 @@ async fn a_handler_reaches_only_its_organization() {
             assert_eq!((run.status, seen), (200, &json!(found)), "{how}: {run:?}");
         }
     }
+    // Events start flows where they are of, and are in the history of what they are about.
+    for (id, how, found) in [(other.org(), "org", false), (ann.org(), "org", true), ("not-yet", "tell", false)] {
+        let run = ann.post("/reach", json!({"project": id, "how": how})).await;
+        assert_eq!(run.body["steps"]["try"]["out"]["found"], json!(found), "{how} {id}");
+    }
+    assert!(other.get("/log").await.body["items"].as_array().unwrap().iter().all(|log| log["note"] != "hello"));
     let owned = ann.post("/reach", json!({"project": own, "how": "owned"})).await;
     assert_eq!(owned.body["steps"]["try"]["out"]["found"], false, "it is not found by an account");
     assert_eq!(other.get(&format!("/project/{theirs}")).await.body["name"], "x", "nothing was written");
