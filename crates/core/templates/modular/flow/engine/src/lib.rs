@@ -20,7 +20,7 @@ mod steps;
 mod store;
 mod tx;
 
-pub use app::{App, Signal, Signed};
+pub use app::{App, Incoming, Signal, Signed, WebhookEvent};
 pub use cx::{Cx, Error, Reply, Result, broken, refuse};
 pub use engine::{Caller, Engine, Fault};
 pub use serde_json::{Value, json};
