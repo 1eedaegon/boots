@@ -6,7 +6,7 @@ mod desk;
 #[allow(dead_code, reason = "only the app is used here")]
 mod shop;
 
-use desk::{project, tester};
+use desk::{project, tester, tester_held};
 use flow::{Answer, Client, Tester, json};
 
 /// A new key of the organization of `who`, and requests with it.
@@ -116,14 +116,11 @@ async fn there_are_only_so_many_keys() {
 
 #[tokio::test]
 async fn what_a_revoked_key_was_doing_is_not_kept() {
-    let tester = tester().await;
+    let (tester, held) = tester_held().await;
     let ann = tester.org().await;
     let (made, ci) = key(&ann, "member").await;
     let path = format!("/orgs/{}/api-keys/{}", ann.org(), made.body["id"].as_str().unwrap());
-    let (late, gone) = tokio::join!(ci.post("/think", json!({})), async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        ann.delete(&path).await
-    });
+    let (late, gone) = tokio::join!(ci.post("/think", json!({})), held.meanwhile(ann.delete(&path)));
     assert_eq!((late.status, gone.status), (401, 204), "{late:?}");
     assert_eq!(ann.get("/project").await.body["items"], json!([]));
 }

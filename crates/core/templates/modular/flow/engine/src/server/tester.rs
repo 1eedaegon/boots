@@ -25,6 +25,7 @@ use crate::engine::Engine;
 use crate::mail::{Mail, Mailer};
 use crate::spec::{ADMIN, duration_ms};
 use crate::store::{Memory, Store};
+use crate::usage::Usage;
 
 /// What links in mail begin with.
 const TEST_URL: &str = "https://app.test";
@@ -148,6 +149,17 @@ impl Tester {
         let joined = someone.post("/join", json!({"code": invited.body["code"]})).await;
         assert_eq!(joined.status, 201, "{invited:?} {joined:?}");
         someone
+    }
+
+    /// Records what was used, as `Server::record` does, and says whether its key is new.
+    pub async fn record(&self, usage: Usage) -> bool {
+        let done = self.engine.recorder.record(usage, self.engine.now()).await;
+        done.unwrap_or_else(|fault| panic!("{}", fault.message))
+    }
+
+    /// What `owner` used of `metric` since the hour of `since`.
+    pub async fn used(&self, owner: &str, metric: &str, since: i64) -> i64 {
+        self.engine.store.used(owner, metric, since).await.unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Tells what a step waits for: `Signal::new("payment.confirmed", reference).to("ok")`.

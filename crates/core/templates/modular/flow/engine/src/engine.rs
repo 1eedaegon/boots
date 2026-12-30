@@ -31,6 +31,7 @@ use crate::steps::{
 };
 use crate::store::{Key, Store, StoreError, fits};
 use crate::tx::{Author, Told, Tx};
+use crate::usage::Recorder;
 
 /// Where signals and those who wait for them meet.
 pub(crate) const SIGNALS: &str = "_signal";
@@ -49,6 +50,9 @@ const FIRST_BACKOFF_MS: i64 = 500;
 const LONGEST_BACKOFF_MS: i64 = 60_000;
 /// How often work that lost a race is done over.
 pub(crate) const RACES: u32 = 200;
+/// How many records of what was used are added up together, and how often in one sweep.
+const ADDED_TOGETHER: i64 = 5_000;
+const MOST_ADDED: usize = 20;
 /// How many events may lead to one another before the chain is cut.
 const DEEPEST: u32 = 16;
 /// What a caller is told of an error that is not meant for them.
@@ -118,6 +122,7 @@ pub struct Engine {
     handlers: HashMap<String, Handler>,
     mailer: Option<Arc<dyn Mailer>>,
     pub(crate) store: Arc<dyn Store>,
+    pub(crate) recorder: Recorder,
     /// How far ahead of the machine's clock the app's is; for tests.
     pub(crate) ahead: AtomicI64,
     /// Whether calls are tried again at once; for tests.
@@ -156,6 +161,7 @@ impl Engine {
             spec: Arc::new(spec),
             handlers,
             mailer,
+            recorder: Recorder::new(Arc::clone(&store)),
             store,
             ahead: AtomicI64::new(0),
             hurried: AtomicBool::new(false),
@@ -693,6 +699,8 @@ impl Engine {
             writes,
             mailer: self.mailer.clone(),
             lives: Arc::clone(&self.lives),
+            recorder: self.recorder.clone(),
+            recorded: Arc::default(),
         };
         let work = AssertUnwindSafe(async { handler(cx).await }).catch_unwind();
         let answer =
@@ -716,6 +724,16 @@ impl Engine {
             if load(&mut tx, &run_id).await?.is_none() {
                 let run = Run { about: run_id.clone(), ..new_run(name, &flow.steps, &Caller::system(), now) };
                 self.settled(&run_id, run, tx).await?;
+            }
+        }
+        self.add_up().await
+    }
+
+    /// Adds up what was used since the last time, a part at a time.
+    async fn add_up(&self) -> Fallible<()> {
+        for _ in 0..MOST_ADDED {
+            if self.store.add_up(self.now(), ADDED_TOGETHER).await? < ADDED_TOGETHER {
+                break;
             }
         }
         Ok(())

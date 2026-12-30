@@ -49,6 +49,7 @@ use crate::engine::{Engine, Fault};
 use crate::sso::Sso;
 use crate::store::{Key, Memory, Store, StoreError};
 use crate::tx::Tx;
+use crate::usage::{Usage, left};
 use auth::Auth;
 use letters::Letters;
 use postgres::Postgres;
@@ -90,6 +91,23 @@ impl Server {
     pub async fn caller_or_key(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
         let caller = self.0.caller_or_key(headers).await?;
         if caller.key.is_some() { Ok(caller) } else { self.0.caller_in(headers, None).await }
+    }
+
+    /// Records what was used, and says once it is kept whether its key is new: the same key
+    /// of the same owner counts once. If this fails, record it again with the same key.
+    pub async fn record(&self, usage: Usage) -> Result<bool, Fault> {
+        self.0.engine.recorder.record(usage, self.0.engine.now()).await
+    }
+
+    /// What `owner` used of `metric` since the hour of `since`, in milliseconds since the epoch.
+    pub async fn used(&self, owner: &str, metric: &str, since: i64) -> Result<i64, Fault> {
+        Ok(self.0.engine.store.used(owner, metric, since).await?)
+    }
+
+    /// What is left of `limit` since then, or an answer 402 if nothing is. What is recorded
+    /// at the same moment is not seen, so many at once may go a little over it.
+    pub async fn within(&self, limit: i64, owner: &str, metric: &str, since: i64) -> Result<i64, Fault> {
+        left(metric, self.used(owner, metric, since).await?, limit).map_err(|why| Fault::new(402, why))
     }
 }
 
