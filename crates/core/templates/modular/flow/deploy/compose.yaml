@@ -7,6 +7,8 @@ services:
     environment:
       APP_TOKEN_KEY: ${APP_TOKEN_KEY:?put APP_TOKEN_KEY in deploy/.env, made with openssl rand -hex 32}
       APP_ADMIN: ${APP_ADMIN:-}
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-}
       DATABASE_URL: postgres://app:${POSTGRES_PASSWORD}@postgres:5432/app
     ports:
       - "127.0.0.1:${BOOTS_PORT:-8080}:8080"

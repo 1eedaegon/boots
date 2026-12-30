@@ -2,7 +2,7 @@
 //!
 //! You should not need to read this crate to write an app: AGENTS.md says all
 //! there is to know. What is public here is [`App`], [`Cx`], [`Reply`],
-//! [`Result`], [`refuse`] and, with the feature `server`, `main` and `Tester`.
+//! [`Result`], [`refuse`], [`Mail`] and, with the feature `server`, `main` and `Tester`.
 
 #![cfg_attr(not(feature = "server"), allow(dead_code, reason = "handlers are written against the types alone"))]
 
@@ -18,6 +18,7 @@ mod cx;
 mod engine;
 mod fields;
 mod live;
+mod mail;
 mod run;
 #[cfg(feature = "server")]
 mod server;
@@ -30,6 +31,7 @@ pub use access::{Caller, Member};
 pub use app::{App, Incoming, Signal, Signed, WebhookEvent};
 pub use cx::{Cx, Error, Reply, Result, broken, refuse};
 pub use engine::{Engine, Fault};
+pub use mail::{Mail, Mailer};
 pub use serde_json::{Value, json};
 pub use store::{Memory, Store};
 

@@ -12,8 +12,18 @@ Parameters:
     NoEcho: true
     Default: ""
     Description: The first admin, as email:password
+  SmtpUrl:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: The server that sends mail, as smtps://USER:PASSWORD@HOST:465
+  MailFrom:
+    Type: String
+    Default: ""
+    Description: The address mail is from
 Conditions:
   HasAdmin: !Not [!Equals [!Ref Admin, ""]]
+  HasMail: !Not [!Equals [!Ref SmtpUrl, ""]]
 Resources:
   TokenKey:
     Type: AWS::SecretsManager::Secret
@@ -32,6 +42,11 @@ Resources:
     Condition: HasAdmin
     Properties:
       SecretString: !Ref Admin
+  MailServer:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasMail
+    Properties:
+      SecretString: !Ref SmtpUrl
 
   ServerGroup:
     Type: AWS::EC2::SecurityGroup
@@ -88,6 +103,7 @@ Resources:
                   - !Ref TokenKey
                   - !Ref DatabasePassword
                   - !If [HasAdmin, !Ref AdminLogin, !Ref AWS::NoValue]
+                  - !If [HasMail, !Ref MailServer, !Ref AWS::NoValue]
   # What lets Express Mode make the load balancer, its certificate and the scaling.
   InfrastructureRole:
     Type: AWS::IAM::Role
@@ -119,10 +135,12 @@ Resources:
         Environment:
           - Name: DATABASE_URL
             Value: !Sub postgres://app@${Database.Endpoint.Address}:${Database.Endpoint.Port}/app?sslmode=require
+          - !If [HasMail, { Name: MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
         Secrets:
           - { Name: PGPASSWORD, ValueFrom: !Ref DatabasePassword }
           - { Name: APP_TOKEN_KEY, ValueFrom: !Ref TokenKey }
           - !If [HasAdmin, { Name: APP_ADMIN, ValueFrom: !Ref AdminLogin }, !Ref AWS::NoValue]
+          - !If [HasMail, { Name: SMTP_URL, ValueFrom: !Ref MailServer }, !Ref AWS::NoValue]
 Outputs:
   Address:
     Value: !GetAtt Server.Endpoint

@@ -1,12 +1,13 @@
 //! The whole app in memory, for its tests.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
 use axum::response::Response;
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ use super::http;
 use super::postgres::Postgres;
 use crate::app::{App, Signal, WebhookEvent};
 use crate::engine::Engine;
+use crate::mail::{Mail, Mailer};
 use crate::spec::{ADMIN, duration_ms};
 use crate::store::{Memory, Store};
 
@@ -26,6 +28,18 @@ pub struct Tester {
     pub(super) engine: Arc<Engine>,
     auth: Arc<Auth>,
     router: Router,
+    mails: Outbox,
+}
+
+/// Keeps mail instead of sending it.
+#[derive(Clone, Default)]
+struct Outbox(Arc<Mutex<Vec<Mail>>>);
+
+impl Mailer for Outbox {
+    fn send(&self, mail: Mail) -> BoxFuture<'_, crate::Result<()>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(mail);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Someone signed in.
@@ -59,12 +73,14 @@ impl Tester {
     }
 
     pub(super) fn with(app: App, store: Arc<dyn Store>) -> Self {
+        let mails = Outbox::default();
+        let app = app.mailer(mails.clone());
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).unwrap_or_else(|problems| panic!("{}", super::told(problems)));
         engine.hurried.store(true, Ordering::SeqCst);
         let auth = Arc::new(Auth::new(Arc::clone(&engine), b"only for tests".to_vec()));
         let router = http::router(Arc::clone(&engine), Arc::clone(&auth), hooks, Router::new());
-        Self { engine, auth, router }
+        Self { engine, auth, router, mails }
     }
 
     /// Someone new, with the first role of the app.
@@ -133,6 +149,13 @@ impl Tester {
         let Ok(response) = self.router.clone().oneshot(request).await;
         self.engine.quiet().await;
         response.status().as_u16()
+    }
+
+    /// The mail the app sent so far to `address`, oldest first. None of it is
+    /// really sent, whatever `App::mailer` says.
+    pub fn mails(&self, address: &str) -> Vec<Mail> {
+        let mails = self.mails.0.lock().unwrap_or_else(PoisonError::into_inner);
+        mails.iter().filter(|mail| mail.to == address).cloned().collect()
     }
 
     /// Lets time go by, such as `"3d"`: what ran out by then does.

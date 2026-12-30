@@ -13,6 +13,7 @@ mod routes;
 mod runs;
 mod schema;
 mod signed;
+mod smtp;
 #[cfg(test)]
 mod stored_tests;
 mod tester;
@@ -119,7 +120,7 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
-fn serve(app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Outcome<()> {
+fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Outcome<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let address = var("BIND_ADDRESS").unwrap_or_else(|| "127.0.0.1:8080".to_owned());
@@ -132,6 +133,9 @@ fn serve(app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Outcom
         }
         let (store, file) = store().await?;
         let key = token_key(address, &store).await?;
+        if app.mailer.is_none() {
+            app.mailer = smtp::from_env(address)?;
+        }
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;
         engine.works.store(works, Ordering::SeqCst);
