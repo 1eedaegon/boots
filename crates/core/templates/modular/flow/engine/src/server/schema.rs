@@ -157,7 +157,7 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         |name: &str, schema: &Value| json!({"type": "object", "required": [name], "properties": {name: schema}});
     let count = json!({"type": "object", "additionalProperties": {"type": "integer"}});
     // Names of records have no `_` here, so none is the same. An admin has the grade `admin` in each.
-    schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "members": count, "grades": {"type": "array", "items": text}})));
+    schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "provider": {"enum": ["required", "offered", null], "description": "whether members sign in with a provider of its own"}, "members": count, "grades": {"type": "array", "items": text}})));
     schemas.insert(
         "Org_Member".to_owned(),
         of(json!({"id": text, "email": {"type": ["string", "null"]}, "grade": grade})),
@@ -166,12 +166,24 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         "Org_Invite".to_owned(),
         of(json!({"id": text, "grade": grade, "until": {"type": "integer"}, "email": {"type": ["string", "null"]}, "code": text})),
     );
+    let maybe = json!({"type": ["string", "null"]});
+    schemas.insert(
+        "Org_Provider".to_owned(),
+        of(json!({"issuer": maybe, "client_id": maybe, "grade": maybe, "enforced": {"type": "boolean"}, "redirect_uri": maybe, "link": maybe})),
+    );
+    let connection = json!({"type": "object", "required": ["issuer", "client_id", "grade"], "properties": {
+        "issuer": text, "client_id": text,
+        "client_secret": {"type": "string", "description": "left out to keep the one there is"},
+        "grade": {"enum": spec.grades, "description": "what whoever signs in with it gets the first time"},
+        "enforced": {"type": "boolean", "description": "whether members get in no other way"},
+    }});
     let page = |name: &str| {
         of(json!({"items": {"type": "array", "items": named(name)}, "next": {"type": ["string", "null"]}}))
     };
     let (name, graded, code) = (needs("name", &text), needs("grade", &grade), needs("code", &text));
     let (org, members, invites) = ("/orgs/{org}", "/orgs/{org}/members", "/orgs/{org}/invites");
     let (member, invite) = ("/orgs/{org}/members/{id}", "/orgs/{org}/invites/{id}");
+    let provider = "/orgs/{org}/provider";
     let mut invited = graded.clone();
     invited["properties"]["email"] = json!({"type": "string", "description": "where to mail it as well"});
     let all = [
@@ -185,6 +197,9 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         ("get", invites, "List its invitations", None, "200", page("Org_Invite")),
         ("post", invites, "Make an invitation, whose `code` is told once", Some(&invited), "201", named("Org_Invite")),
         ("delete", invite, "Take an invitation back", None, "204", Value::Null),
+        ("get", provider, "Read its provider", None, "200", named("Org_Provider")),
+        ("put", provider, "Have members sign in with a provider", Some(&connection), "200", named("Org_Provider")),
+        ("delete", provider, "Remove its provider", None, "204", Value::Null),
         ("post", "/join", "Join with the code of an invitation", Some(&code), "201", named("Org")),
     ];
     for (method, path, summary, input, status, schema) in all {
@@ -395,7 +410,7 @@ pub(super) fn openapi(spec: &Spec) -> Value {
         org_paths(&mut add, spec, &mut schemas);
     }
     let text = json!({"type": "string"});
-    let account = json!({"type": "object", "properties": {"id": text, "email": text, "role": {"enum": spec.roles}, "blocked": {"type": "boolean"}, "confirmed": {"type": "boolean"}}});
+    let account = json!({"type": "object", "properties": {"id": text, "email": text, "role": {"enum": spec.roles}, "blocked": {"type": "boolean"}, "confirmed": {"type": "boolean"}, "via": {"type": ["string", "null"], "description": "the organization whose provider signed them in"}}});
     schemas.insert(
         "SignedIn".to_owned(),
         json!({"type": "object", "properties": {"token": text, "device": text, "account": account}}),

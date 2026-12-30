@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::auth::{ACCOUNTS, Account, DAY_MS, sound_email};
+use super::connections::{connect, connection, disconnect};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::letters::{Due, count, count_to, tell_due};
 use super::routes::{Given, Routes, place};
 use super::signer::Signer;
-use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, Since, grade_of, manages, membership};
+use crate::access::{CONNECTIONS, Caller, MEMBERSHIPS, Member, ORGS, Since, grade_of, manages, membership};
 use crate::engine::{Fallible, Fault, new_id};
 use crate::letter::Letter;
 use crate::spec::{ORG, no_such};
@@ -96,6 +97,9 @@ pub(super) fn routes(routes: Routes) -> Routes {
         .add("POST", "/orgs/{org}/invites", invite)
         .add("DELETE", "/orgs/{org}/invites/{p1}", revoke)
         .add("POST", "/join", join)
+        .add("GET", "/orgs/{org}/provider", connection)
+        .add("PUT", "/orgs/{org}/provider", connect)
+        .add("DELETE", "/orgs/{org}/provider", disconnect)
 }
 
 fn no_org() -> Fault {
@@ -116,7 +120,7 @@ fn author(caller: &Caller, org: &str) -> Author {
     Author { by: caller.account.clone(), org: Some(org.to_owned()), ..Author::default() }
 }
 
-fn tell(tx: &mut Tx, what: &str, org: &str, data: Value, caller: &Caller) {
+pub(super) fn tell(tx: &mut Tx, what: &str, org: &str, data: Value, caller: &Caller) {
     tx.tell(format!("{ORG}.{what}"), &Key::new(ORG, org), data, &author(caller, org));
 }
 
@@ -137,7 +141,7 @@ impl Api {
     /// app has a way to. Whom it belongs to may get the account later, and would then be in
     /// organizations with people that someone else chose.
     async fn shown_theirs(&self, tx: &mut Tx, caller: &Caller) -> Fallible<()> {
-        if caller.is_admin() || !(self.auth.links || self.sign_ins.is_some()) {
+        if caller.is_admin() || !(self.auth.links || self.sign_ins.as_ref().is_some_and(|sign_ins| sign_ins.offers())) {
             return Ok(());
         }
         if Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?.confirmed {
@@ -174,7 +178,7 @@ impl Api {
     }
 
     /// Makes `account` a member of this grade, or no member any more.
-    async fn set_grade(&self, tx: &mut Tx, org: &str, account: &str, grade: Option<&str>) -> Fallible<()> {
+    pub(super) async fn set_grade(&self, tx: &mut Tx, org: &str, account: &str, grade: Option<&str>) -> Fallible<()> {
         let was = grade_of(tx, org, account).await?;
         // Read and written each time, so that two who go at once do not both find the other there.
         let mut kept = org_doc(tx, org).await?;
@@ -224,23 +228,28 @@ struct Graded {
 
 /// The caller's organizations; every one for an admin.
 async fn orgs(State(api): Shared, headers: HeaderMap, Query(page): Query<Page>) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
-    let seen = |id: &str, org: &Doc, grade: &Value| {
+    let caller = api.auth.anyone(&headers).await?;
+    let seen = |id: &str, org: &Doc, grade: &Value, connection: Option<&Doc>| {
         let name = org.body.as_ref().map_or(Value::Null, |org| org["name"].clone());
-        json!({"id": id, "name": name, "grade": grade})
+        let connection = connection.and_then(|doc| doc.body.as_ref());
+        let provider = connection.map(|body| if body["enforced"] == true { "required" } else { "offered" });
+        json!({"id": id, "name": name, "grade": grade, "provider": provider})
     };
     if caller.is_admin() {
         let found = api.engine.store.list(page.listed(ORGS, None)).await?;
-        return Ok(page.of(found.iter().map(|(id, doc)| seen(id, doc, &json!(caller.role))).collect()));
+        return Ok(page.of(found.iter().map(|(id, doc)| seen(id, doc, &json!(caller.role), None)).collect()));
     }
     let before = page.before().map(|id| format!("{}:{id}", caller.account));
     let mut of = page.listed(MEMBERSHIPS, Some(&caller.account));
     of.before = before.as_deref();
     let found = api.engine.store.list(of).await?;
-    let found = api.others(ORGS, &found).await?;
-    let items = found.iter().map(|(id, member, org)| {
-        seen(id, org, &member.body.as_ref().map_or(Value::Null, |member| member["grade"].clone()))
+    let (named, connected) = tokio::try_join!(api.others(ORGS, &found), api.others(CONNECTIONS, &found))?;
+    let items = named.iter().zip(&connected).map(|((id, member, org), (_, _, connection))| {
+        let grade = member.body.as_ref().map_or(Value::Null, |member| member["grade"].clone());
+        seen(id, org, &grade, Some(connection))
     });
+    let only = |one: &Value| caller.via.as_ref().is_none_or(|via| one["id"] == via.org);
+    let items = items.filter(only);
     Ok(page.of(items.collect()))
 }
 
@@ -263,7 +272,7 @@ async fn create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answere
 
 /// An organization, with how many members it has of each grade.
 async fn org(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
-    let (caller, id) = (api.auth.caller(&headers).await?, place(&given, "org"));
+    let (caller, id) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     let mut tx = api.engine.tx();
     let member = api.member_of(&mut tx, &caller, id).await?;
     let Org { name, members } = org_doc(&mut tx, id).await?;
@@ -273,7 +282,7 @@ async fn org(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
 }
 
 async fn rename(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
-    let (caller, id) = (api.auth.caller(&headers).await?, place(&given, "org"));
+    let (caller, id) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     let (api, caller, bytes) = (&*api, &caller, &bytes);
     let work = |mut tx: Tx| async move {
         api.manager_of(&mut tx, caller, id).await?;
@@ -288,7 +297,7 @@ async fn rename(State(api): Shared, headers: HeaderMap, given: Given, bytes: Byt
 }
 
 async fn members(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
-    let (caller, org) = (api.auth.caller(&headers).await?, place(&given, "org"));
+    let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     api.member_of(&mut api.engine.tx(), &caller, org).await?;
     let before = page.before().map(|id| format!("{org}:{id}"));
     let mut of = page.listed(MEMBERS, Some(org));
@@ -303,7 +312,7 @@ async fn members(State(api): Shared, headers: HeaderMap, given: Given, Query(pag
 }
 
 async fn change_member(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (org, id) = (place(&given, "org"), place(&given, "p1"));
     let (api, caller, bytes) = (&*api, &caller, &bytes);
     let work = |mut tx: Tx| async move {
@@ -324,7 +333,7 @@ async fn change_member(State(api): Shared, headers: HeaderMap, given: Given, byt
 
 /// Takes a member out. Anyone may leave; others are removed by who manages.
 async fn remove_member(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (org, id) = (place(&given, "org"), place(&given, "p1"));
     let (api, caller) = (&*api, &caller);
     let work = |mut tx: Tx| async move {
@@ -343,7 +352,7 @@ async fn remove_member(State(api): Shared, headers: HeaderMap, given: Given) -> 
 }
 
 async fn invites(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
-    let (caller, org) = (api.auth.caller(&headers).await?, place(&given, "org"));
+    let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     api.manager_of(&mut api.engine.tx(), &caller, org).await?;
     let found = api.engine.store.list(page.listed(INVITES, Some(org))).await?;
     Ok(page.of(found.iter().map(|(id, doc)| seen_invite(id, doc.body.as_ref())).collect()))
@@ -357,7 +366,7 @@ fn seen_invite(id: &str, invite: Option<&Value>) -> Value {
 /// Makes a code that one person joins with. It is told here and not kept. With an
 /// `email`, it is mailed there as well.
 async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
-    let (caller, org) = (api.auth.caller(&headers).await?, place(&given, "org"));
+    let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct New {
@@ -401,7 +410,7 @@ async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Byt
 }
 
 async fn revoke(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (org, id) = (place(&given, "org"), place(&given, "p1"));
     let (api, caller) = (&*api, &caller);
     let work = |mut tx: Tx| async move {

@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 use super::keys::PREFIX;
 use super::letters::{Due, count_to, tell_due};
 use super::signer::Signer;
-use crate::access::Caller;
+use crate::access::{Caller, Via};
 pub(super) use crate::cx::ACCOUNTS;
 use crate::engine::{Engine, Fallible, Fault, RACES, lost, new_id};
 use crate::spec::ADMIN;
@@ -30,7 +30,11 @@ pub(super) const EMAILS: &str = "_email";
 const FAILURES: &str = "_failures";
 /// The header that names the organization a request is for.
 pub(super) const IN_ORG: &str = "x-org";
+/// What someone is told whom an organization let in, at what is not of it.
+pub(super) const ONE_ORG: &str = "your organization signed you in, for itself alone; sign in to your account for this";
 const TOKEN_DAYS: i64 = 30;
+/// How long someone is signed in whom an organization let in: it may have put them out since.
+const VIA_DAYS: i64 = 1;
 const DEVICE_DAYS: i64 = 180;
 pub(super) const DAY_MS: i64 = 86_400_000;
 const SHORTEST_PASSWORD: usize = 10;
@@ -67,6 +71,10 @@ pub(super) struct Account {
     /// Whether they showed that they get the mail sent to `email`.
     #[serde(default)]
     pub confirmed: bool,
+    /// The provider of an organization that this account is for, if it is for one: the
+    /// `origin` of the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// What a token says.
@@ -75,6 +83,7 @@ struct Token {
     epoch: i64,
     until: i64,
     id: String,
+    via: Option<Via>,
 }
 
 /// What an admin changes of an account.
@@ -123,6 +132,7 @@ impl Account {
             standing: 0,
             signed_out: Vec::new(),
             confirmed: false,
+            provider: None,
         }
     }
 
@@ -256,6 +266,9 @@ impl Auth {
     /// Takes a new password, which signs out everywhere but here.
     pub async fn new_password(&self, headers: &HeaderMap, given: NewPassword) -> Fallible<Value> {
         let (token, account) = self.token_of(headers).await?;
+        if token.via.is_some() {
+            return Err(Fault::new(403, ONE_ORG));
+        }
         // Whoever got hold of a token is not to find the password by it, nor to
         // keep the owner, who has another, from changing it.
         let tries = format!("{} {}", token.account, token.id);
@@ -308,6 +321,7 @@ impl Auth {
                 email: was.email,
                 signed_out: was.signed_out,
                 confirmed: was.confirmed,
+                provider: was.provider,
             };
             put(&mut tx, id, &account).await?;
             if tx.commit().await? {
@@ -338,17 +352,34 @@ impl Auth {
         self.changed(id, change, password, None).await.map(|_| ())
     }
 
-    /// The person who sends a request with `headers`. An API key is refused:
-    /// `caller_or_key` is for what programs may do too.
+    /// The person who sends a request with `headers`, for what is of their account. An
+    /// API key is refused: `caller_or_key` is for what programs may do too. So is
+    /// someone whom an organization let in.
     pub async fn caller(&self, headers: &HeaderMap) -> Fallible<Caller> {
-        let (token, found) = self.token_of(headers).await?;
-        Ok(Caller { account: token.account, role: found.role, member: None, key: None, epoch: Some(token.epoch) })
+        let caller = self.anyone(headers).await?;
+        if caller.via.is_some() {
+            return Err(Fault::new(403, ONE_ORG));
+        }
+        Ok(caller)
+    }
+
+    /// The same, also if an organization let them in. They have no role then, and are
+    /// a member of that organization.
+    pub async fn anyone(&self, headers: &HeaderMap) -> Fallible<Caller> {
+        let (Token { account, epoch, via, .. }, found) = self.token_of(headers).await?;
+        let role = if via.is_some() { String::new() } else { found.role };
+        let caller = Caller { account, role, member: None, key: None, epoch: Some(epoch), via };
+        let Some(org) = caller.via.as_ref().map(|via| via.org.clone()) else {
+            return Ok(caller);
+        };
+        let within = caller.within(&mut self.engine.tx(), Some(&org)).await?;
+        if within.member.is_none() { Err(Fault::new(401, "sign in again")) } else { Ok(within) }
     }
 
     /// The same within an organization: `org` or else the one `x-org` names, if
     /// it names one. Whoever is not in it is told that there is none.
     pub async fn caller_in(&self, headers: &HeaderMap, org: Option<&str>) -> Fallible<Caller> {
-        let caller = self.caller(headers).await?;
+        let caller = self.anyone(headers).await?;
         if self.engine.spec.grades.is_empty() {
             return Ok(caller);
         }
@@ -400,16 +431,26 @@ impl Auth {
 
     pub fn signed_in(&self, id: &str, account: &Account) -> Value {
         json!({
-            "token": self.token(id, account.epoch),
+            "token": self.token(id, account.epoch, None),
             "device": self.device(account),
             "account": account.seen(id),
         })
     }
 
-    fn token(&self, account: &str, epoch: i64) -> String {
+    /// The same for someone whom an organization let in. The device is not known by it:
+    /// they did not show that they know the password.
+    pub fn signed_in_via(&self, id: &str, account: &Account, via: &Via) -> Value {
+        let mut seen = account.seen(id);
+        seen["via"] = json!(via.org);
+        json!({"token": self.token(id, account.epoch, Some(via)), "account": seen})
+    }
+
+    fn token(&self, account: &str, epoch: i64, via: Option<&Via>) -> String {
         let now = self.engine.now();
+        let days = if via.is_some() { VIA_DAYS } else { TOKEN_DAYS };
         // Two of one moment differ, so that one can be signed out alone.
-        let said = format!("{account}.{epoch}.{}.{}", now + TOKEN_DAYS * DAY_MS, new_id(now));
+        let said = format!("{account}.{epoch}.{}.{}", now + days * DAY_MS, new_id(now));
+        let said = via.map_or(said.clone(), |via| format!("{said}.{}.{}", via.org, via.connection));
         format!("{said}.{}", self.signer.signature("token", &said))
     }
 
@@ -418,7 +459,12 @@ impl Auth {
         let said = self.signer.signed("token", token)?;
         let mut parts = said.split('.');
         let (account, epoch, until) = (parts.next()?.to_owned(), parts.next()?.parse().ok()?, parts.next()?);
-        let token = Token { account, epoch, until: until.parse().ok()?, id: parts.next()?.to_owned() };
+        let id = parts.next()?.to_owned();
+        let via = match (parts.next(), parts.next()) {
+            (None, _) => None,
+            (Some(org), connection) => Some(Via { org: org.to_owned(), connection: connection?.to_owned() }),
+        };
+        let token = Token { account, epoch, until: until.parse().ok()?, id, via };
         (token.until > self.engine.now()).then_some(token)
     }
 

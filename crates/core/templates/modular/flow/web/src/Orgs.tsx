@@ -1,15 +1,20 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ApiError, api, useAccount, useLink, useOrg, useOrgs, useQuery, type OrgDetail } from './api'
+import { ApiError, api, useAccount, useLink, useOrg, useOrgs, useQuery, useRefused, type OrgDetail } from './api'
+import OrgProvider from './OrgProvider'
 
 /** Chooses the organization that the app works in, makes new ones and joins others. */
 export default function Orgs() {
   const org = useOrg()
   const { data, error } = useOrgs()
-  const confirmed = useAccount()?.confirmed
+  const account = useAccount()
+  const confirmed = account?.confirmed
+  const [refused] = useRefused()
   const [failed, setFailed] = useState('')
   const [unconfirmed, setUnconfirmed] = useState(false)
   const [invitation, joined] = useLink('invite')
   const items = data?.items
+  const provider = items?.find((one) => one.id === org)?.provider
+  const outside = provider === 'required' && account?.via !== org && account?.role !== 'admin'
   // What was listed before the one chosen was made or joined.
   const [outdated, setOutdated] = useState<typeof data>()
   const known = data !== undefined && (data === outdated || data.items.some((one) => one.id === org))
@@ -42,6 +47,11 @@ export default function Orgs() {
     )
   }
 
+  async function signIn(id: string) {
+    setFailed('')
+    await api.orgs.signIn(id).catch((cause: Error) => setFailed(cause.message))
+  }
+
   async function join(code: string) {
     const org = await api.orgs.join(code.trim())
     joined()
@@ -62,26 +72,38 @@ export default function Orgs() {
           </select>
         </label>
       )}
-      <details open={items?.length === 0 || invitation !== null}>
-        <summary>New organization or invitation</summary>
-        <form onSubmit={(event) => submit(event, api.orgs.create)}>
-          <label>
-            Name
-            <input name="text" maxLength={80} required />
-          </label>
-          <button>Create</button>
-        </form>
-        <form onSubmit={(event) => submit(event, join)}>
-          <label>
-            Invitation code
-            <input name="text" autoComplete="off" defaultValue={invitation ?? ''} required />
-          </label>
-          <button>Join</button>
-        </form>
-      </details>
-      {(failed || error) && (
+      {org && provider && account?.via !== org && (
+        <p>
+          {outside
+            ? 'This organization has its members sign in with its own provider. '
+            : 'This organization has a provider. '}
+          <button className="link" onClick={() => void signIn(org)}>
+            Sign in with it
+          </button>
+        </p>
+      )}
+      {!account?.via && (
+        <details open={items?.length === 0 || invitation !== null}>
+          <summary>New organization or invitation</summary>
+          <form onSubmit={(event) => submit(event, api.orgs.create)}>
+            <label>
+              Name
+              <input name="text" maxLength={80} required />
+            </label>
+            <button>Create</button>
+          </form>
+          <form onSubmit={(event) => submit(event, join)}>
+            <label>
+              Invitation code
+              <input name="text" autoComplete="off" defaultValue={invitation ?? ''} required />
+            </label>
+            <button>Join</button>
+          </form>
+        </details>
+      )}
+      {(failed || error || refused) && (
         <p role="alert">
-          {failed || error}{' '}
+          {failed || error || refused}{' '}
           {unconfirmed && (
             <button className="link" onClick={() => void confirm()}>
               Mail me a link
@@ -89,7 +111,7 @@ export default function Orgs() {
           )}
         </p>
       )}
-      {org && known && <Members key={org} org={org} />}
+      {org && known && !outside && <Members key={org} org={org} />}
     </section>
   )
 }
@@ -138,6 +160,7 @@ function Members({ org }: { org: string }) {
         </footer>
       ))}
       {manages && <Invites detail={detail} attempt={attempt} />}
+      {manages && <OrgProvider detail={detail} attempt={attempt} />}
       {error && <p role="alert">{error}</p>}
     </details>
   )

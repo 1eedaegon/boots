@@ -22,8 +22,8 @@ use super::tester::{Answer, Client, Tester};
 use crate::app::App;
 use crate::sso::Sso;
 
-const ANN: &str = "ann@example.com";
-const PASSWORD: &str = "a long password";
+pub(super) const ANN: &str = "ann@example.com";
+pub(super) const PASSWORD: &str = "a long password";
 
 /// A key pair of a provider, and what it publishes of it.
 struct Pair {
@@ -52,8 +52,8 @@ struct Grant {
     token: String,
 }
 
-struct Provides {
-    issuer: String,
+pub(super) struct Provides {
+    pub issuer: String,
     pair: Mutex<Pair>,
     grants: Mutex<HashMap<String, Grant>>,
     /// Whether it takes the secret in the form rather than in a header.
@@ -63,11 +63,13 @@ struct Provides {
     looks: AtomicUsize,
     /// Whether it answers nothing but errors.
     down: AtomicBool,
+    /// Whether it takes codes and never answers.
+    pub mute: AtomicBool,
 }
 
-type Fake = Arc<Provides>;
+pub(super) type Fake = Arc<Provides>;
 
-async fn provider(in_form: bool) -> Fake {
+pub(super) async fn provider(in_form: bool) -> Fake {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let fake = Arc::new(Provides {
@@ -78,6 +80,7 @@ async fn provider(in_form: bool) -> Fake {
         tokens: AtomicUsize::new(0),
         looks: AtomicUsize::new(0),
         down: AtomicBool::new(false),
+        mute: AtomicBool::new(false),
     });
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -104,6 +107,9 @@ async fn discovery(State(fake): State<Fake>) -> Result<Json<Value>, StatusCode> 
 /// Gives the token for a code, once, to who asked for it and shows it.
 async fn token(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     fake.tokens.fetch_add(1, Ordering::SeqCst);
+    if fake.mute.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
     let given: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
     let refused = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": why})));
     let known = if fake.in_form {
@@ -125,7 +131,7 @@ async fn token(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> (St
 impl Provides {
     /// Lets someone in at `page` with a token that says `claims` besides the usual, and
     /// returns what the browser comes back with.
-    fn lets_in(&self, page: &str, claims: &Value) -> String {
+    pub fn lets_in(&self, page: &str, claims: &Value) -> String {
         let asked = asked_at(page);
         let mut said = json!({
             "iss": self.issuer, "aud": "test", "sub": "1", "nonce": asked["nonce"], "email": ANN,
@@ -187,10 +193,11 @@ async fn traded(anyone: &Client, onward: &str, secret: &str) -> Answer {
 async fn through(anyone: &Client, fake: &Provides, claims: Value) -> Result<Answer, String> {
     let (page, secret) = begun(anyone).await;
     let onward = onward(anyone, &fake.lets_in(&page, &claims)).await.unwrap();
-    match onward.strip_prefix("https://app.test/#sso-error=") {
-        Some(error) => Err(error.to_owned()),
-        None => Ok(traded(anyone, &onward, &secret).await),
+    if let Some(error) = onward.strip_prefix("https://app.test/#sso-error=") {
+        return Err(error.to_owned());
     }
+    let answer = traded(anyone, &onward, &secret).await;
+    if answer.status == 200 { Ok(answer) } else { Err(answer.body["error"].as_str().unwrap().to_owned()) }
 }
 
 fn id(answer: &Answer) -> &str {
@@ -245,6 +252,17 @@ async fn whoever_signed_up_with_the_address_before_is_put_out() {
 }
 
 #[tokio::test]
+async fn nothing_changes_until_who_began_it_trades_the_token() {
+    let (_tester, fake, anyone) = open("").await;
+    let bob = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
+    // A page that someone else opened for them has them come back signed in at the provider.
+    let (page, _) = begun(&anyone).await;
+    onward(&anyone, &fake.lets_in(&page, &json!({}))).await.unwrap();
+    assert_eq!(bob.get("/me").await.body["confirmed"], json!(false));
+    assert_eq!(anyone.post("/login", json!({"email": ANN, "password": PASSWORD})).await.status, 200);
+}
+
+#[tokio::test]
 async fn an_address_is_confirmed_before_the_account_is_in_an_organization() {
     let (tester, fake, anyone) = open("orgs: [owner, member]\n").await;
     let owner = tester.org().await;
@@ -267,7 +285,7 @@ async fn no_provider_opens_the_account_of_an_admin_by_its_email() {
     let (tester, fake, anyone) = open("").await;
     let account = json!({"email": ANN, "password": PASSWORD, "role": "admin"});
     assert_eq!(tester.admin().await.post("/accounts", account).await.status, 201);
-    assert_eq!(through(&anyone, &fake, json!({})).await.unwrap_err(), "admin");
+    assert!(through(&anyone, &fake, json!({})).await.unwrap_err().contains("an admin"));
     // It keeps its password.
     assert_eq!(anyone.post("/login", json!({"email": ANN, "password": PASSWORD})).await.status, 200);
 }
@@ -282,7 +300,8 @@ async fn an_address_that_the_provider_does_not_vouch_for_counts_for_nothing() {
         json!({"email": null}),
         json!({"email": "x<ann@example.com>"}),
     ] {
-        assert_eq!(through(&anyone, &fake, claims.clone()).await.unwrap_err(), "unverified", "{claims}");
+        let why = through(&anyone, &fake, claims.clone()).await.unwrap_err();
+        assert!(why.contains("does not say"), "{claims}: {why}");
     }
     assert_eq!(through(&anyone, &fake, json!({"email_verified": "true"})).await.unwrap().status, 200);
 }
@@ -362,6 +381,17 @@ async fn an_answer_counts_only_for_what_was_asked_here() {
 }
 
 #[tokio::test]
+async fn an_answer_counts_only_where_its_provider_sends_people_back_to() {
+    let (fake, other) = (provider(false).await, provider(false).await);
+    let anyone =
+        Tester::new(app("", &fake).sso(Sso::new("other", "Other", &other.issuer))).customer().await.signed_out();
+    let answer = fake.lets_in(&begun(&anyone).await.0, &json!({}));
+    let path = format!("/sso/other/callback?{answer}");
+    assert_eq!(anyone.asked("GET", &path, &Value::Null, None).await.status(), 400);
+    assert!(onward(&anyone, &answer).await.unwrap().contains("#sso="));
+}
+
+#[tokio::test]
 async fn what_the_browser_comes_back_with_is_worth_nothing_without_the_secret() {
     let (tester, fake, anyone) = open("").await;
     let (page, secret) = begun(&anyone).await;
@@ -383,7 +413,7 @@ async fn what_the_browser_comes_back_with_is_worth_nothing_without_the_secret() 
 #[tokio::test]
 async fn who_is_blocked_or_has_no_account_where_only_admins_open_them_stays_out() {
     let (tester, fake, anyone) = open("signup: closed\n").await;
-    assert_eq!(through(&anyone, &fake, json!({})).await.unwrap_err(), "closed");
+    assert!(through(&anyone, &fake, json!({})).await.unwrap_err().contains("ask an admin"));
     let admin = tester.admin().await;
     let account = json!({"email": ANN, "password": PASSWORD, "role": "user"});
     let opened = admin.post("/accounts", account).await;
@@ -393,9 +423,10 @@ async fn who_is_blocked_or_has_no_account_where_only_admins_open_them_stays_out(
     let (page, secret) = begun(&anyone).await;
     let back = onward(&anyone, &fake.lets_in(&page, &json!({}))).await.unwrap();
     admin.patch(&format!("/accounts/{}", id(&signed_in)), json!({"blocked": true})).await;
-    assert_eq!(traded(&anyone, &back, &secret).await.status, 400);
-    assert_eq!(through(&anyone, &fake, json!({})).await.unwrap_err(), "blocked");
-    assert_eq!(through(&anyone, &fake, json!({"sub": "2"})).await.unwrap_err(), "blocked");
+    assert_eq!(traded(&anyone, &back, &secret).await.status, 403);
+    for sub in ["1", "2"] {
+        assert!(through(&anyone, &fake, json!({"sub": sub})).await.unwrap_err().contains("blocked"));
+    }
 }
 
 #[tokio::test]
@@ -439,7 +470,7 @@ async fn new_keys_of_a_provider_are_asked_for() {
     assert!(oidc.identity(&by, &code(fake.lets_in(&page, &json!({}))), &asked).await.is_err());
     oidc.again = Duration::ZERO;
     let who = oidc.identity(&by, &code(fake.lets_in(&page, &json!({}))), &asked).await.unwrap();
-    assert_eq!((who.subject.as_str(), who.email.as_deref()), ("1", Some(ANN)));
+    assert_eq!((who.subject.as_str(), who.email.as_deref(), who.verified), ("1", Some(ANN), true));
 }
 
 #[tokio::test]
@@ -466,6 +497,27 @@ async fn a_provider_is_asked_once_for_many_and_not_at_once_again_if_it_fails() {
     let code = fake.lets_in(&page, &json!({})).split(['=', '&']).nth(1).unwrap().to_owned();
     assert!(oidc.identity(&by, &code, &asked).await.unwrap_err().contains("a key it does not name"));
     assert_eq!(looks(), 3);
+}
+
+#[tokio::test]
+async fn a_provider_that_does_not_answer_does_not_hold_up_another() {
+    let (mute, fake, oidc) = (provider(false).await, provider(false).await, Arc::new(Oidc::new().unwrap()));
+    mute.mute.store(true, Ordering::SeqCst);
+    let by =
+        |fake: &Fake| Provider { issuer: fake.issuer.clone(), id: "test".to_owned(), secret: "a secret".to_owned() };
+    let asked = Asked { back: "https://app.test/back", nonce: "n", verifier: "v" };
+    let held = tokio::spawn({
+        let (oidc, by) = (Arc::clone(&oidc), by(&mute));
+        async move { futures_util::future::join_all((0..400).map(|_| oidc.identity(&by, "junk", &asked))).await.len() }
+    });
+    while mute.tokens.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let asked = Asked { back: "https://app.test/back", nonce: "n", verifier: "v" };
+    let page = oidc.page(&by(&fake), "s", &asked).await.unwrap();
+    let code = fake.lets_in(&page, &json!({})).split(['=', '&']).nth(1).unwrap().to_owned();
+    assert!(oidc.identity(&by(&fake), &code, &asked).await.is_ok());
+    held.abort();
 }
 
 #[test]

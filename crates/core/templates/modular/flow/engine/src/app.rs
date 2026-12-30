@@ -184,6 +184,10 @@ impl App {
         })
     }
 
+    pub(crate) fn has_orgs(&self) -> bool {
+        Spec::parse(&self.yaml).is_ok_and(|spec| !spec.grades.is_empty())
+    }
+
     /// Adds a flow of the engine's own with one step.
     pub(crate) fn built_in<F, Fut>(mut self, name: &str, flow: Flow, step: &str, handler: F) -> Self
     where

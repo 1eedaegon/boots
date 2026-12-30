@@ -15,11 +15,15 @@ const FIRST_SUMS: &str = "modular/flow/engine-0.2.1.sums";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Files outside `crates/flow` that must match the engine version.
 const WITH_ENGINE: [(&str, &str); 1] = [("modular/flow/base/AGENTS.md", "AGENTS.md")];
-const WITH_WEB: [(&str, &str); 4] = [
+const WITH_WEB: [(&str, &str); 5] = [
     ("modular/flow/web/src/api.ts", "apps/client/web/src/api.ts"),
     (
         "modular/flow/web/src/Keys.tsx",
         "apps/client/web/src/Keys.tsx",
+    ),
+    (
+        "modular/flow/web/src/OrgProvider.tsx",
+        "apps/client/web/src/OrgProvider.tsx",
     ),
     (
         "modular/flow/web/src/Orgs.tsx",

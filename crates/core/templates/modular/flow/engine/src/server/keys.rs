@@ -14,7 +14,7 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::auth::{ACCOUNTS, Account, Auth, DAY_MS, IN_ORG, bearer};
+use super::auth::{ACCOUNTS, Account, Auth, DAY_MS, IN_ORG, ONE_ORG, bearer};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::orgs::{hash, secret, sound_name};
 use super::routes::{Given, Routes, place};
@@ -43,7 +43,7 @@ impl Auth {
     /// Who sends a request, be it a person or a program with an API key.
     pub async fn caller_or_key(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let Some(key) = bearer(headers).filter(|given| given.starts_with(PREFIX)) else {
-            return self.caller(headers).await;
+            return self.anyone(headers).await;
         };
         let caller = self.key_caller(key).await?;
         its_own(&caller, headers, None)?;
@@ -101,6 +101,7 @@ fn text(key: &ApiKey) -> Fallible<Value> {
 async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<(String, Since)> {
     match org {
         Some(org) => api.manager_of(tx, caller, org).await.map(|since| (org.to_owned(), since)),
+        None if caller.via.is_some() => Err(Fault::new(403, ONE_ORG)),
         None => {
             caller.still_signed_in(tx).await?;
             let account = Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?;
@@ -110,7 +111,7 @@ async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fa
 }
 
 async fn keys(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (owner, _) = owner(&api, &mut api.engine.tx(), &caller, given.org()).await?;
     let found = api.engine.store.list(page.listed(API_KEYS, Some(&owner))).await?;
     let seen = found.iter().filter_map(|(id, doc)| Some(seen(&ApiKey::of(doc.body.clone())?, id)));
@@ -128,7 +129,7 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
         /// For how long it holds; for good if left out.
         days: Option<i64>,
     }
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (key, org) = (secret(PREFIX)?, given.org());
     let id = hash(&key);
     let (api, caller, bytes, id) = (&*api, &caller, &bytes, &id);
@@ -174,7 +175,7 @@ fn tell(tx: &mut Tx, what: &str, id: &str, key: &ApiKey, caller: &Caller) {
 }
 
 async fn revoke(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let (org, id) = (given.org(), place(&given, "p1"));
     let (api, caller) = (&*api, &caller);
     let work = |mut tx: Tx| async move {
