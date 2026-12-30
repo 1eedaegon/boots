@@ -8,11 +8,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::access::Caller;
 use crate::app::WebhookEvent;
 use crate::cx::{Error, Reply};
-use crate::engine::{After, Caller, Engine, Fallible, Fault, HELD_MS, Launch, RACES, current, load, lost};
+use crate::engine::{After, Engine, Fallible, Fault, HELD_MS, Launch, RACES, current, load, lost};
 use crate::run::{RUNS, Run, StepRun, StepState};
-use crate::spec::{ADMIN, Kind, STARTER, Spec, Step};
+use crate::spec::{Kind, STARTER, Step};
 use crate::steps::{
     Place, answered_wait, asked, fail, finish, late, set, stuck, task_key, told_reply, visible, waits_at,
 };
@@ -203,8 +204,12 @@ impl Engine {
     ) -> Fallible<Run> {
         for race in 0..RACES {
             let mut tx = self.tx();
-            let run = load(&mut tx, run_id).await?.filter(|run| visible(run, caller));
-            let run = run.ok_or_else(|| Fault::new(404, "there is no such run"))?;
+            let missing = || Fault::new(404, "there is no such run");
+            let run = load(&mut tx, run_id).await?.ok_or_else(missing)?;
+            let caller = &caller.within(&mut tx, run.org()).await?;
+            if !visible(&run, caller) {
+                return Err(missing());
+            }
             let found = run.plan.iter().find(|one| one.name == step).cloned();
             let Some((found, Kind::Ask(role))) = found.as_ref().map(|found| (found, &found.kind)) else {
                 return Err(Fault::new(404, "nobody is asked there"));
@@ -213,13 +218,13 @@ impl Engine {
                 if !caller.may_see(&run.by) {
                     return Err(Fault::new(403, "this is for who started it to answer"));
                 }
-            } else if !Spec::allows(std::slice::from_ref(role), &caller.role) {
+            } else if !caller.is_one_of(std::slice::from_ref(role), run.org().is_some()) {
                 return Err(Fault::new(403, format!("this is for a {role} to answer")));
-            } else if caller.account == run.by && caller.role != ADMIN {
+            } else if caller.account == run.by && !caller.is_admin() {
                 return Err(Fault::new(403, format!("this is for another {role} to answer")));
             }
             let reply = Reply { out: json!({"by": caller.account, "data": reply.out}), ..reply.clone() };
-            tx.put(task_key(run_id, found), asked(&run, role), None, None).await?;
+            tx.put(task_key(run_id, found), &asked(&run, role), None, None).await?;
             if !waits_at(&run, step) {
                 return Err(Fault::new(409, "this was answered already"));
             }
@@ -267,7 +272,7 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
     }
 
     async fn go(engine: &Arc<Engine>) {
-        let caller = Caller { account: "ann".to_owned(), role: "customer".to_owned() };
+        let caller = Caller { account: "ann".to_owned(), role: "customer".to_owned(), member: None };
         let start = Start { flow: "go".to_owned(), caller, params: IndexMap::new(), input: json!({}), key: None };
         engine.start(start).await.map_err(|fault| fault.message).unwrap();
     }

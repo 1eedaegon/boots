@@ -10,7 +10,7 @@ One backend and one UI, shipped as web, desktop and mobile apps. Write only thes
 | `apps/client/web/src/App.tsx` | the UI of all three apps |
 
 Routes, sign-in, storage, retries, OpenAPI, TypeScript types and the API client follow
-from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx` or `schema.ts`: this page says all
+from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx`, `Orgs.tsx` or `schema.ts`: this page says all
 there is to know. Run `boots check` after each change; it prints only what is wrong.
 
 ## app.yaml
@@ -65,6 +65,44 @@ flows:
   that tells `run.late` with `{flow, step, ref, told: {outcome, data}}`, so start a flow `on: run.late` to give money back.
 - A flow may be started many times for one record, at once too: have its first `do` step check the state and change it.
 - `shows` names the output fields a client may see.
+
+## Organizations
+
+For an app whose customers are companies or teams. Without `orgs` there are none.
+
+```yaml
+orgs: [owner, member, viewer]     # grades within an organization; whoever makes one has the first, which manages members
+records:
+  project:
+    of: org                       # belongs to the organization, not to an account: `owner` is the id of the organization
+    fields: { name: text! }
+    crud: [owner, member]         # grades, not roles; these also read
+    read: all                     # every member; or grades. With neither `crud` nor `read`, only handlers get at it
+flows:
+  archive:
+    on: POST /project/{id}/archive   # or an event: `project.created`, `org.joined`
+    of: org                       # needed if it is about a record `of: org` or on an event of one
+    as: [owner, member]           # grades; so is the one that a step asks (`ask: owner`)
+    about: project
+    steps: { mark: }
+```
+
+- Requests for what is `of: org` name the organization: `x-org: <id>` or `/api/orgs/<id>/project`. Without one the answer is
+  400. What is of another organization, or of one the caller is not in, is 404. Membership is read at each request.
+- In a flow `of: org`, `cx.org()` is the organization and `cx.grade()` the grade of who started it. `cx.get`, `cx.mine`,
+  `cx.list(record, None, n)`, `cx.find` and `cx.put` get only at records of that organization, and a new one belongs to it.
+- Ids are shared by all organizations. Put `cx.org()` in one that is not chance: `format!("{}-2027-01", cx.org())`.
+- A flow without `of: org`, such as one that runs `every 1h`, gets at the records of all organizations. It can change them
+  but not make new ones: `cx.tell("project.due", id, data)` starts a flow `of: org` in the organization of that record.
+- A run is seen by who started it and by those it asks, as long as they are members.
+- Members join with a code that holds once and for 7 days: `POST /api/orgs/{org}/invites {"grade": "member"}`, then
+  `POST /api/join {"code": "..."}`. A code stops when whoever made it may not invite any more. The last member of the first grade cannot leave or be given another.
+- `admin` gets at every organization; only an admin may leave out `x-org`, to list or read records of all.
+- Adding `of: org` to a record there already is does not move what is kept: that still belongs to accounts.
+- UI: put `<Orgs />` (from `./Orgs`) in `App.tsx` to choose, make, join and manage. `useOrg()` is the id of the one chosen,
+  which every request is for, or null. `api.orgs` has the calls.
+- Tests: `let ann = tester.org().await` is someone new with a new organization, `tester.member(&ann, "viewer").await` someone
+  new in it. `ann.org()` is its id, and `bob.within(id)` the same person asking for another.
 
 ## Handlers
 
@@ -168,9 +206,9 @@ Who signs up gets the first role. `APP_ADMIN` makes the first admin, who opens a
 
 ## Not included
 
-Email, password reset by email, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
+Email, password reset by email, deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
 `flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
-with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`) unless it is public.
+with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`, and `caller.member` with `org` and `grade` if `x-org` names one) unless it is public.
 
 ## Commands
 

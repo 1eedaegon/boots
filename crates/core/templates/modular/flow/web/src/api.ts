@@ -17,6 +17,33 @@ export interface Account {
   blocked: boolean
 }
 
+export interface Org {
+  id: string
+  name: string
+  /** What the caller is in it. */
+  grade: string
+}
+
+export interface OrgDetail extends Org {
+  /** How many members have each grade. */
+  members: Record<string, number>
+  /** The grades there are; members of the first manage the organization. */
+  grades: string[]
+}
+
+export interface Member {
+  id: string
+  email: string | null
+  grade: string
+}
+
+export interface Invite {
+  id: string
+  grade: string
+  /** When it runs out, in ms. */
+  until: number
+}
+
 export interface Run<F extends keyof Flows = keyof Flows> {
   id: string
   flow: F
@@ -33,6 +60,8 @@ export interface Task {
   flow: keyof Flows
   about: string
   then: string[]
+  /** The organization it is in, if its flow is of one. */
+  org?: string
 }
 
 export interface Page<T> {
@@ -52,6 +81,8 @@ export class ApiError extends Error {
 interface Session {
   token: string
   account: Account
+  /** The organization that requests are for. */
+  org?: string
 }
 
 /** What the server gives a device, so that others who guess do not lock it out. */
@@ -59,7 +90,9 @@ const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
 
 function signedIn({ device, ...next }: Session & { device: string }) {
   localStorage.setItem(deviceOf(next.account.email), device)
-  setSession(next)
+  // A new password does not leave the organization; another account does.
+  const org = session?.account.id === next.account.id ? session.org : undefined
+  setSession({ ...next, org })
 }
 
 function kept(): Session | null {
@@ -100,6 +133,7 @@ async function send(method: string, path: string, body?: unknown, more: Record<s
     headers: {
       ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       ...(sent ? { authorization: `Bearer ${sent}` } : {}),
+      ...(session?.org ? { 'x-org': session.org } : {}),
       ...more,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -183,6 +217,29 @@ export const api = {
     change: (id: string, to: { role?: Role; password?: string; blocked?: boolean }) =>
       call<Account>('PATCH', `/accounts/${id}`, to),
   },
+  /** If app.yaml has `orgs`. Members of the first grade manage names, members and invitations. */
+  orgs: {
+    list: (before?: string) => call<Page<Org>>('GET', `/orgs${before ? `?before=${before}` : ''}`),
+    get: (id: string) => call<OrgDetail>('GET', `/orgs/${id}`),
+    create: (name: string) => call<Org>('POST', '/orgs', { name }),
+    rename: (id: string, name: string) => call<{ id: string; name: string }>('PATCH', `/orgs/${id}`, { name }),
+    /** Joins with the code of an invitation. */
+    join: (code: string) => call<Org>('POST', '/join', { code }),
+    /** Has requests be for this organization from now on. */
+    select: (id: string | null) => {
+      if (session) setSession({ ...session, org: id ?? undefined })
+    },
+    members: (id: string, before?: string) =>
+      call<Page<Member>>('GET', `/orgs/${id}/members${before ? `?before=${before}` : ''}`),
+    change: (id: string, member: string, grade: string) =>
+      call<{ id: string; grade: string }>('PATCH', `/orgs/${id}/members/${member}`, { grade }),
+    /** Takes out a member, or leaves if it is oneself. */
+    remove: (id: string, member: string) => call<void>('DELETE', `/orgs/${id}/members/${member}`),
+    invites: (id: string) => call<Page<Invite>>('GET', `/orgs/${id}/invites`),
+    /** The code is told this once. */
+    invite: (id: string, grade: string) => call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade }),
+    revoke: (id: string, invite: string) => call<void>('DELETE', `/orgs/${id}/invites/${invite}`),
+  },
   run: (id: string) => call<Run>('GET', `/runs/${id}`),
   tasks: () => call<Page<Task>>('GET', '/tasks'),
   answer: (task: Pick<Task, 'run' | 'step'>, outcome?: string, data?: unknown) =>
@@ -203,10 +260,21 @@ export function useAccount(): Account | null {
   return useSyncExternalStore(listen, () => session)?.account ?? null
 }
 
+/** The id of the organization that requests are for, or null. */
+export function useOrg(): string | null {
+  return useSyncExternalStore(listen, () => session)?.org ?? null
+}
+
 /** What `read` gives, read again after every write made here, and `every` so many ms for what others write. */
 export function useQuery<T>(read: () => Promise<T>, deps: unknown[], every?: number) {
-  // What was found for other `deps` is not shown for these.
-  const key = JSON.stringify(deps)
+  // What was found for other `deps`, or in another organization, is not shown for these.
+  return useRead(read, JSON.stringify([useOrg(), ...deps]), every)
+}
+
+/** The organizations of the caller. */
+export const useOrgs = () => useRead(() => api.orgs.list(), 'orgs')
+
+function useRead<T>(read: () => Promise<T>, key: string, every?: number) {
   const [kept, setKept] = useState<{ key: string; data?: T; error?: string }>({ key })
   const wrote = useSyncExternalStore(listen, () => writes)
   const [asked, setAsked] = useState(0)
@@ -228,7 +296,7 @@ export function useQuery<T>(read: () => Promise<T>, deps: unknown[], every?: num
       wanted = false
       clearTimeout(timer)
     }
-    // `read` is new at each render; `deps` say when it means something else.
+    // `read` is new at each render; `key` says when it means something else.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wrote, asked, every, key])
   const { data, error } = kept.key === key ? kept : {}

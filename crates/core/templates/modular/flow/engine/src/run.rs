@@ -4,7 +4,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::access::Member;
 use crate::spec::Step;
+use crate::tx::Author;
 
 /// Where runs are kept.
 pub(crate) const RUNS: &str = "_run";
@@ -71,6 +73,9 @@ pub struct Run {
     pub flow: String,
     pub by: String,
     pub role: String,
+    /// The organization it runs for, and what whoever started it was there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<Member>,
     /// What the run is about: the `{id}` of its route, the record its event
     /// tells of, or else the run's own id.
     pub about: String,
@@ -91,6 +96,15 @@ pub struct Run {
 impl Run {
     pub fn step(&self, name: &str) -> Option<&StepRun> {
         self.steps.get(name)
+    }
+
+    pub fn org(&self) -> Option<&str> {
+        self.member.as_ref().map(|member| member.org.as_str())
+    }
+
+    /// Who writes when the run `run_id` does.
+    pub fn author(&self, run_id: &str) -> Author {
+        Author { by: self.by.clone(), run: Some(run_id.to_owned()), org: self.org().map(str::to_owned) }
     }
 
     /// When it is to be looked at next: soon if it goes on, at the first

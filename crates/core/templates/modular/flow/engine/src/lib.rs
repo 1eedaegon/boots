@@ -6,6 +6,11 @@
 
 #![cfg_attr(not(feature = "server"), allow(dead_code, reason = "handlers are written against the types alone"))]
 
+// The tests inside share an app with those outside.
+#[cfg(test)]
+extern crate self as flow;
+
+mod access;
 mod answers;
 mod app;
 mod cx;
@@ -20,9 +25,10 @@ mod steps;
 mod store;
 mod tx;
 
+pub use access::{Caller, Member};
 pub use app::{App, Incoming, Signal, Signed, WebhookEvent};
 pub use cx::{Cx, Error, Reply, Result, broken, refuse};
-pub use engine::{Caller, Engine, Fault};
+pub use engine::{Engine, Fault};
 pub use serde_json::{Value, json};
 pub use store::{Memory, Store};
 

@@ -1,0 +1,242 @@
+//! Who gets at what, for every route there is and everyone who may ask. A route
+//! that is not in the table fails the test.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::http;
+use super::schema;
+use super::tester::{Client, Tester};
+
+#[path = "../../tests/common/desk.rs"]
+mod desk;
+
+/// Those who ask, in the order of the columns below.
+const WHO: [&str; 7] = ["owner", "member", "viewer", "owner of another", "of none", "put out", "admin"];
+
+/// What each is answered at `method path` when it is for the first organization.
+fn expected(method: &str, path: &str) -> Option<[u16; 7]> {
+    let all = |status| [status; 7];
+    let admin = |status| [403, 403, 403, 403, 403, 403, status];
+    let members = |status| [status, status, status, 404, 404, 404, status];
+    let writers = |status| [status, status, 403, 404, 404, 404, status];
+    let owners = |status| [status, 403, 403, 404, 404, 404, status];
+    let asked = |status| [status, 404, 404, 404, 404, 404, status];
+    let one_of_another = |status| [404, 404, 404, 404, 404, 404, status];
+    Some(match (method, path.strip_prefix("/orgs/{org}").filter(|rest| !rest.is_empty()).unwrap_or(path)) {
+        ("GET", "/openapi.json" | "/me" | "/orgs" | "/note") => all(200),
+        ("POST", "/signup" | "/login") => all(400),
+        ("POST", "/logout") => all(204),
+        ("POST", "/password") => all(403),
+        ("GET", "/accounts" | "/events") | ("PATCH", "/accounts/{id}") => admin(200),
+        ("POST", "/accounts") => admin(201),
+        ("POST", "/signals") => admin(404),
+        ("POST", "/hooks/{name}") => all(404),
+        ("POST", "/orgs" | "/note") => all(201),
+        ("POST", "/stray") => all(422),
+        ("POST", "/help") => all(202),
+        ("GET", "/note/{p1}" | "/note/{p1}/history") | ("PATCH", "/note/{p1}") => one_of_another(200),
+        ("DELETE", "/note/{p1}") => one_of_another(204),
+
+        ("GET", "/orgs/{org}" | "/members" | "/tasks") => members(200),
+        ("PATCH", "/orgs/{org}" | "/members/{p1}") | ("GET", "/invites") => owners(200),
+        ("DELETE", "/members/{p1}" | "/invites/{p1}") => owners(204),
+        ("POST", "/invites") => owners(201),
+        ("POST", "/join") => [409, 409, 409, 201, 201, 201, 201],
+
+        ("GET", "/project" | "/project/{p1}" | "/project/{p1}/history") => members(200),
+        ("GET", "/log" | "/log/{p1}" | "/log/{p1}/history") => members(200),
+        ("POST", "/project") => writers(201),
+        ("PATCH", "/project/{p1}") => writers(200),
+        ("DELETE", "/project/{p1}") => writers(204),
+        ("GET", "/secret" | "/secret/{p1}" | "/secret/{p1}/history") | ("PATCH", "/secret/{p1}") => owners(200),
+        ("POST", "/secret") => owners(201),
+        ("DELETE", "/secret/{p1}") => owners(204),
+
+        ("POST", "/project/{p1}/archive") => writers(200),
+        ("POST", "/project/{p1}/look" | "/reach") => members(200),
+        ("POST", "/delete" | "/slow") => writers(202),
+        ("POST", "/think") => writers(200),
+        ("GET", "/runs/{p1}" | "/runs/{p1}/watch") => asked(200),
+        ("POST", "/runs/{p1}/{p2}") => asked(202),
+        _ => return None,
+    })
+}
+
+/// Two organizations, everyone who asks and something of each kind.
+struct World {
+    tester: Tester,
+    org: String,
+    asking: Vec<Client>,
+}
+
+impl World {
+    async fn new() -> Self {
+        let tester = Tester::new(desk::desk());
+        let owner = tester.org().await;
+        let org = owner.org().to_owned();
+        let (member, viewer) = (tester.member(&owner, "member").await, tester.member(&owner, "viewer").await);
+        let put_out = tester.member(&owner, "owner").await;
+        owner.delete(&format!("/orgs/{org}/members/{}", put_out.id)).await;
+        let others = [tester.org().await, tester.customer().await, put_out, tester.admin().await];
+        let asking = [owner, member, viewer].into_iter().chain(others.map(|one| one.within(&org))).collect();
+        Self { tester, org, asking }
+    }
+
+    /// `path` with something new of the first organization in its places, and a body.
+    async fn filled(&self, path: &str) -> (String, Value) {
+        let owner = &self.asking[0];
+        let id = |answer: super::Answer| answer.body["id"].as_str().unwrap_or_else(|| panic!("{answer:?}")).to_owned();
+        let kind = path.strip_prefix("/orgs/{org}/").unwrap_or(&path[1..]).split('/').next().unwrap();
+        let (one, body) = match kind {
+            "project" if path.ends_with("archive") || path.ends_with("look") => (desk::project(owner).await, json!({})),
+            "project" => (desk::project(owner).await, json!({"name": "y"})),
+            "secret" => (id(owner.post("/secret", json!({"text": "s"})).await), json!({"text": "t"})),
+            "log" => (format!("made-{}", desk::project(owner).await), Value::Null),
+            "note" => {
+                (id(self.tester.customer().await.post("/note", json!({"title": "n"})).await), json!({"title": "m"}))
+            }
+            "runs" => {
+                let other = self.tester.member(owner, "owner").await;
+                (id(other.post("/delete", json!({})).await), json!({"outcome": "yes"}))
+            }
+            "members" => (self.tester.member(owner, "viewer").await.id, json!({"grade": "member"})),
+            "invites" => {
+                let made = owner.post(&format!("/orgs/{}/invites", self.org), json!({"grade": "viewer"})).await;
+                (id(made), json!({"grade": "viewer"}))
+            }
+            "join" => {
+                let made = owner.post(&format!("/orgs/{}/invites", self.org), json!({"grade": "viewer"})).await;
+                (String::new(), json!({"code": made.body["code"]}))
+            }
+            "orgs" | "orgs/{org}" => (String::new(), json!({"name": "z"})),
+            "accounts" if path.contains("{id}") => (self.tester.customer().await.id, json!({"blocked": true})),
+            "accounts" => (String::new(), json!({"email": "a@b.c", "password": "long enough", "role": "clerk"})),
+            "password" => (String::new(), json!({"old": "not it at all", "new": "another one"})),
+            "signals" => (String::new(), json!({"name": "none", "ref": "x"})),
+            "reach" => (String::new(), json!({"project": "x", "how": "get"})),
+            _ => (String::new(), json!({})),
+        };
+        let path = path.replace("{org}", &self.org).replace("{p1}", &one).replace("{id}", &one);
+        (path.replace("{p2}", "sure").replace("{name}", "none"), body)
+    }
+}
+
+fn every_route() -> Vec<(String, String)> {
+    let spec = desk::desk().check().unwrap();
+    http::routes(&spec).all
+}
+
+#[test]
+fn what_is_of_an_organization_is_in_the_openapi_document() {
+    let spec = desk::desk().check().unwrap();
+    let document = schema::openapi(&spec);
+    let shape = |path: &str| {
+        path.split('/').map(|part| if part.starts_with('{') { "{}" } else { part }).collect::<Vec<_>>().join("/")
+    };
+    let told: Vec<(String, String)> = document["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, methods)| {
+            methods.as_object().unwrap().keys().map(|method| (method.to_uppercase(), shape(&path["/api".len()..])))
+        })
+        .collect();
+    // Not told of for any app.
+    let left_out = |path: &str| path.ends_with("/history") || path.contains("/tasks") || path.contains("/runs/");
+    for (method, path) in every_route().iter().filter(|(_, path)| path.starts_with("/orgs") && !left_out(path)) {
+        assert!(told.contains(&(method.clone(), shape(path))), "{method} {path}");
+    }
+    assert!(schema::typescript(&spec).contains("export type Grade = \"owner\" | \"member\" | \"viewer\";"));
+}
+
+/// Asks as `client`, and says only how it was answered: a watched run goes on.
+async fn status(client: &Client, method: &str, path: &str, body: &Value) -> u16 {
+    let body = if method == "GET" || method == "DELETE" { &Value::Null } else { body };
+    client.asked(method, path, body, None).await.status().as_u16()
+}
+
+#[tokio::test]
+async fn everyone_gets_at_what_is_theirs_and_at_nothing_else() {
+    let mut wrong = Vec::new();
+    for (method, route) in every_route() {
+        let Some(expected) = expected(&method, &route) else {
+            wrong.push(format!("{method} {route}: say in the table who gets at it"));
+            continue;
+        };
+        for (nth, expected) in expected.into_iter().enumerate() {
+            // Anew each time: some requests change who is what.
+            let world = World::new().await;
+            let (path, body) = world.filled(&route).await;
+            let got = status(&world.asking[nth], &method, &path, &body).await;
+            if got != expected {
+                wrong.push(format!("{method} {route} as {}: {got}, not {expected}", WHO[nth]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn what_is_of_an_organization_is_not_found_from_another() {
+    let world = World::new().await;
+    let other = &world.asking[3];
+    let own = other.get("/orgs").await.body["items"][0]["id"].as_str().unwrap().to_owned();
+    let other = other.within(&own);
+    let theirs = |route: &&(String, String)| route.1.contains("{p1}") && !route.1.starts_with("/note");
+    let routes = every_route();
+    assert!(routes.iter().filter(theirs).count() > 30, "{routes:?}");
+    for (method, route) in routes.iter().filter(theirs) {
+        let (path, body) = world.filled(route).await;
+        let path = path.replace(&world.org, &own);
+        assert_eq!(status(&other, method, &path, &body).await, 404, "{method} {route}");
+        // It is not told either that it is there.
+        let made_up = path.split('/').map(|part| if part.len() > 20 && part != own { "made-up" } else { part });
+        let made_up = made_up.collect::<Vec<_>>().join("/");
+        let body = if method == "GET" || method == "DELETE" { Value::Null } else { body };
+        let (there, not_there) =
+            (other.send(method, &path, &body, None).await, other.send(method, &made_up, &body, None).await);
+        assert_eq!((there.status, there.body), (not_there.status, not_there.body), "{method} {route}");
+    }
+}
+
+#[tokio::test]
+async fn nobody_gets_at_anything_without_signing_in_or_saying_where() {
+    let world = World::new().await;
+    // Signals are signed another way, and turned away the same.
+    let open = ["/openapi.json", "/signup", "/login", "/hooks/{name}"];
+    let of_orgs: Vec<String> =
+        every_route().iter().filter_map(|(_, path)| path.strip_prefix("/orgs/{org}").map(str::to_owned)).collect();
+    for (method, route) in every_route() {
+        let (path, body) = world.filled(&route).await;
+        let nobody = world.asking[0].signed_out();
+        let got = status(&nobody, &method, &path, &body).await;
+        assert_eq!(got == 401, !open.contains(&route.as_str()), "{method} {route}: {got}");
+        let of_run = route == "/tasks" || route.starts_with("/runs/");
+        if of_orgs.contains(&route) && !of_run {
+            let got = status(&world.asking[0].within(""), &method, &path, &body).await;
+            assert_eq!(got, 400, "{method} {route}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn who_is_put_out_while_watching_hears_no_more() {
+    let world = World::new().await;
+    let (owner, member) = (&world.asking[0], &world.asking[1]);
+    let started = member.asked("POST", "/slow", &json!({}), None).await;
+    let started = axum::body::to_bytes(started.into_body(), usize::MAX).await.unwrap();
+    let run: Value = serde_json::from_slice(&started).unwrap();
+    // It emits every 50 ms for half a minute.
+    let watch = format!("/runs/{}/watch", run["id"].as_str().unwrap());
+    let watched = member.asked("GET", &watch, &Value::Null, None).await;
+    assert_eq!(watched.status(), 200);
+    let heard = tokio::spawn(axum::body::to_bytes(watched.into_body(), usize::MAX));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let path = format!("/orgs/{}/members/{}", world.org, member.id);
+    assert_eq!(status(owner, "DELETE", &path, &Value::Null).await, 204);
+    let heard = tokio::time::timeout(Duration::from_secs(5), heard).await.expect("it is still told");
+    let heard = String::from_utf8(heard.unwrap().unwrap().to_vec()).unwrap();
+    assert!(heard.contains("event: data"), "{heard}");
+}

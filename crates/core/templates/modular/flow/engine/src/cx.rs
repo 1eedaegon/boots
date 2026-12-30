@@ -10,8 +10,8 @@ use tokio::sync::Mutex;
 
 use crate::live::Lives;
 use crate::run::Run;
-use crate::spec::ADMIN;
-use crate::store::{Key, Listed, Store, fits};
+use crate::spec::{ADMIN, ORG, Spec};
+use crate::store::{Doc, Key, Listed, Store, StoreError, fits};
 use crate::tx::{Author, Tx, whole};
 
 /// Where accounts are kept.
@@ -88,6 +88,7 @@ pub struct Cx {
     pub(crate) attempt: u32,
     pub(crate) tx: Arc<Mutex<Tx>>,
     pub(crate) store: Arc<dyn Store>,
+    pub(crate) spec: Arc<Spec>,
     /// Only `do` steps write.
     pub(crate) writes: bool,
     pub(crate) lives: Arc<Lives>,
@@ -101,6 +102,16 @@ impl Cx {
 
     pub fn role(&self) -> &str {
         &self.run.role
+    }
+
+    /// The organization the run is for; empty if its flow is not `of: org`.
+    pub fn org(&self) -> &str {
+        self.run.org().unwrap_or_default()
+    }
+
+    /// The grade in it of whoever started the run; empty if an event did.
+    pub fn grade(&self) -> &str {
+        self.run.member.as_ref().map_or("", |member| &member.grade)
     }
 
     /// What the run is about: the `{id}` of its route, the record its event tells
@@ -152,10 +163,12 @@ impl Cx {
         Ok(doc.body.and_then(|body| body["email"].as_str().map(str::to_owned)))
     }
 
-    /// The record `id`, with its `id` and `owner`, whoever's it is.
+    /// The record `id`, with its `id` and `owner`, whoever's it is. In a flow of an
+    /// organization, one of another organization is not there.
     pub async fn get<T: DeserializeOwned>(&self, record: &str, id: &str) -> Result<Option<T>> {
         app_owned(record)?;
-        let doc = self.tx.lock().await.get(&Key::new(record, id)).await?;
+        let doc = self.seen(&mut *self.tx.lock().await, &Key::new(record, id)).await?;
+        let doc = doc.unwrap_or_default();
         if doc.body.is_none() {
             return Ok(None);
         }
@@ -163,18 +176,25 @@ impl Cx {
     }
 
     /// The record `id` if it belongs to whoever started the run (or they are an
-    /// admin), else a refusal. For an id that came in the input.
+    /// admin) or to the organization it runs for, else a refusal. For an id that
+    /// came in the input.
     pub async fn mine<T: DeserializeOwned>(&self, record: &str, id: &str) -> Result<T> {
         app_owned(record)?;
-        let doc = self.tx.lock().await.get(&Key::new(record, id)).await?;
-        if doc.body.is_none() || (doc.owner != self.run.by && self.run.role != ADMIN) {
+        let doc = self.seen(&mut *self.tx.lock().await, &Key::new(record, id)).await?.unwrap_or_default();
+        let theirs = match self.run.org() {
+            Some(org) if self.spec.of_org(record) => doc.owner == org,
+            _ => doc.owner == self.run.by || self.run.role == ADMIN,
+        };
+        if doc.body.is_none() || !theirs {
             return Err(refuse(format!("there is no such {record}")));
         }
         read(whole(id, &doc), &format!("{record} {id}"))
     }
 
     /// Keeps `value` as the record `id`, in place of what it held. A new one
-    /// belongs to whoever started the run.
+    /// belongs to whoever started the run or, if it is `of: org`, to the
+    /// organization it runs for. Put `cx.org()` in an id that is not chance:
+    /// organizations do not share ids.
     pub async fn put(&self, record: &str, id: &str, value: impl Serialize) -> Result<()> {
         let mut body = serde_json::to_value(value)?;
         let Some(map) = body.as_object_mut() else {
@@ -193,12 +213,30 @@ impl Cx {
     async fn write(&self, record: &str, id: &str, body: Option<Value>) -> Result<()> {
         self.may_write()?;
         app_owned(record)?;
-        let author = self.author();
-        self.tx.lock().await.put_record(Key::new(record, id), body, &author).await?;
-        Ok(())
+        let mut tx = self.tx.lock().await;
+        let key = Key::new(record, id);
+        let Some(doc) = self.seen(&mut tx, &key).await? else {
+            return Err(broken(format!("{record} {id} is of another organization; put `cx.org()` in the id")));
+        };
+        let owner = match self.run.org() {
+            _ if !self.spec.of_org(record) => &self.run.by,
+            Some(org) => org,
+            None if doc.body.is_some() => &doc.owner,
+            None => return Err(broken(format!("a new {record} is of an organization: make it in a flow `of: org`"))),
+        };
+        Ok(tx.put_record(key, owner, body, &self.author()).await?)
     }
 
-    /// The records of `owner` (everyone's if none), newest first, as last
+    /// The document under `key`, or none if it is or was of another organization
+    /// than the run. A run that is for no organization sees them all.
+    async fn seen(&self, tx: &mut Tx, key: &Key) -> std::result::Result<Option<Doc>, StoreError> {
+        let doc = tx.get(key).await?;
+        let others = |org| doc.version > 0 && doc.owner != org && self.spec.of_org(&key.kind);
+        Ok(if self.run.org().is_some_and(others) { None } else { Some(doc) })
+    }
+
+    /// The records of `owner` (everyone's if none; in a flow of an organization,
+    /// all that are the organization's), newest first, as last
     /// committed. Unlike `get`, nothing keeps them from changing meanwhile: keep a
     /// total that must be right in a record of its own.
     pub async fn list<T: DeserializeOwned>(&self, record: &str, owner: Option<&str>, limit: i64) -> Result<Vec<T>> {
@@ -222,6 +260,13 @@ impl Cx {
     async fn listed<T: DeserializeOwned>(&self, of: Listed<'_>) -> Result<Vec<T>> {
         let record = of.kind;
         app_owned(record)?;
+        let org = self.run.org().filter(|_| self.spec.of_org(record));
+        if org.is_some() && of.owner.is_some_and(|owner| Some(owner) != org) {
+            return Err(broken(format!(
+                "each {record} is of the organization, not of an account: list them of `None`"
+            )));
+        }
+        let of = Listed { owner: org.or(of.owner), ..of };
         let found = self.store.list(of).await;
         if found.is_err() {
             self.tx.lock().await.broken = true;
@@ -240,8 +285,19 @@ impl Cx {
         if !about.fits() {
             return Err(refuse("an event is about an id that is too long"));
         }
-        let author = self.author();
-        self.tx.lock().await.tell(name.to_owned(), &about, data, &author);
+        let mut tx = self.tx.lock().await;
+        if let Some(org) = self.run.org() {
+            // It would start flows in another organization, or be in the history of a record yet to come.
+            let own = match kind {
+                ORG => id == org,
+                _ if self.spec.of_org(kind) => self.seen(&mut tx, &about).await?.is_some_and(|doc| doc.version > 0),
+                _ => true,
+            };
+            if !own {
+                return Err(refuse(format!("there is no such {kind}")));
+            }
+        }
+        tx.tell(name.to_owned(), &about, data, &self.author());
         Ok(())
     }
 
@@ -254,7 +310,7 @@ impl Cx {
     }
 
     fn author(&self) -> Author {
-        Author { by: self.run.by.clone(), run: Some(self.run_id.clone()) }
+        self.run.author(&self.run_id)
     }
 
     fn may_write(&self) -> Result<()> {

@@ -6,12 +6,13 @@ use std::sync::atomic::Ordering;
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
+use axum::response::Response;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::auth::Auth;
+use super::auth::{Account, Auth, IN_ORG};
 use super::http;
 use super::postgres::Postgres;
 use crate::app::{App, Signal, WebhookEvent};
@@ -22,7 +23,7 @@ use crate::store::{Memory, Store};
 /// Runs an app as it is served, without a network or a database. Each call ends
 /// once nothing more is being done, so a test never waits or sleeps.
 pub struct Tester {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     auth: Arc<Auth>,
     router: Router,
 }
@@ -31,6 +32,8 @@ pub struct Tester {
 pub struct Client {
     pub id: String,
     token: String,
+    /// The organization it asks for; empty if none.
+    org: String,
     engine: Arc<Engine>,
     router: Router,
 }
@@ -55,7 +58,7 @@ impl Tester {
         Self::with(app, Arc::new(store.unwrap_or_else(|error| panic!("{url}: {error}"))))
     }
 
-    fn with(app: App, store: Arc<dyn Store>) -> Self {
+    pub(super) fn with(app: App, store: Arc<dyn Store>) -> Self {
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).unwrap_or_else(|problems| panic!("{}", super::told(problems)));
         engine.hurried.store(true, Ordering::SeqCst);
@@ -78,13 +81,34 @@ impl Tester {
         let email = format!("{}@test.example", crate::engine::new_id(self.engine.now()));
         let opened = self.auth.open_hashed(email, String::new(), role).await;
         let (id, account) = opened.unwrap_or_else(|fault| panic!("{}", fault.message));
-        let signed_in = self.auth.signed_in(&id, &account);
+        self.signed_in(&id, &account)
+    }
+
+    pub(super) fn signed_in(&self, id: &str, account: &Account) -> Client {
+        let signed_in = self.auth.signed_in(id, account);
         Client {
-            id,
+            id: id.to_owned(),
             token: signed_in["token"].as_str().unwrap_or_default().to_owned(),
+            org: String::new(),
             engine: Arc::clone(&self.engine),
             router: self.router.clone(),
         }
+    }
+
+    /// Someone new who made an organization, and asks for it.
+    pub async fn org(&self) -> Client {
+        let maker = self.customer().await;
+        let made = maker.post("/orgs", json!({"name": "test"})).await;
+        maker.within(made.body["id"].as_str().unwrap_or_else(|| panic!("{made:?}")))
+    }
+
+    /// Someone new who joined the organization of `manager` with this grade.
+    pub async fn member(&self, manager: &Client, grade: &str) -> Client {
+        let invited = manager.post(&format!("/orgs/{}/invites", manager.org), json!({"grade": grade})).await;
+        let someone = self.customer().await.within(&manager.org);
+        let joined = someone.post("/join", json!({"code": invited.body["code"]})).await;
+        assert_eq!(joined.status, 201, "{invited:?} {joined:?}");
+        someone
     }
 
     /// Tells what a step waits for: `Signal::new("payment.confirmed", reference).to("ok")`.
@@ -132,9 +156,32 @@ impl Client {
         Self {
             id: said(&signed_in.body["account"]["id"]),
             token: said(&signed_in.body["token"]),
+            org: self.org.clone(),
             engine: Arc::clone(&self.engine),
             router: self.router.clone(),
         }
+    }
+
+    /// The same person, asking for the organization `org` or, if empty, for none.
+    pub fn within(&self, org: &str) -> Self {
+        Self {
+            id: self.id.clone(),
+            token: self.token.clone(),
+            org: org.to_owned(),
+            engine: Arc::clone(&self.engine),
+            router: self.router.clone(),
+        }
+    }
+
+    /// The same without a token that holds.
+    #[cfg(test)]
+    pub(super) fn signed_out(&self) -> Self {
+        Self { token: String::new(), ..self.within(&self.org) }
+    }
+
+    /// The id of the organization it asks for.
+    pub fn org(&self) -> &str {
+        &self.org
     }
 
     pub async fn get(&self, path: &str) -> Answer {
@@ -166,19 +213,28 @@ impl Client {
     }
 
     async fn ask(&self, method: &str, path: &str, body: Value, key: Option<&str>) -> Answer {
+        let response = self.asked(method, path, &body, key).await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap_or_default();
+        Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_default() }
+    }
+
+    /// The response to a request, whose body may still go on.
+    pub(super) async fn asked(&self, method: &str, path: &str, body: &Value, key: Option<&str>) -> Response {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/api{path}"))
             .header("authorization", format!("Bearer {}", self.token));
+        if !self.org.is_empty() {
+            request = request.header(IN_ORG, &self.org);
+        }
         if let Some(key) = key {
             request = request.header("idempotency-key", key);
         }
         let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
         let request = request.body(body).unwrap_or_else(|error| panic!("{method} {path}: {error}"));
         let Ok(response) = self.router.clone().oneshot(request).await;
-        let status = response.status().as_u16();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap_or_default();
-        Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_default() }
+        response
     }
 }
 
