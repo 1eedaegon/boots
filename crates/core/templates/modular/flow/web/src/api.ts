@@ -44,6 +44,19 @@ export interface Invite {
   until: number
 }
 
+export interface ApiKey {
+  id: string
+  name: string
+  /** Its grade in the organization, or its role. */
+  grade: string
+  /** The account that made it. It stops when that one may not make it any more. */
+  by: string
+  /** When it runs out, in ms; never if null. */
+  until: number | null
+  /** The day it was last used, in ms. */
+  used: number | null
+}
+
 export interface Run<F extends keyof Flows = keyof Flows> {
   id: string
   flow: F
@@ -158,6 +171,8 @@ function newKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+const keysOf = (org: string | null) => (org ? `/orgs/${org}/api-keys` : '/api-keys')
+
 type Named = keyof Records & string
 
 export interface Query<R extends Named> {
@@ -239,6 +254,14 @@ export const api = {
     /** The code is told this once. */
     invite: (id: string, grade: string) => call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade }),
     revoke: (id: string, invite: string) => call<void>('DELETE', `/orgs/${id}/invites/${invite}`),
+  },
+  /** For programs. `org` is needed if app.yaml has `orgs`, and so is the grade. */
+  keys: {
+    list: (org: string | null) => call<Page<ApiKey>>('GET', keysOf(org)),
+    /** The key itself is told this once. */
+    make: (org: string | null, key: { name: string; grade?: string; days?: number }) =>
+      call<ApiKey & { key: string }>('POST', keysOf(org), key),
+    revoke: (org: string | null, id: string) => call<void>('DELETE', `${keysOf(org)}/${id}`),
   },
   run: (id: string) => call<Run>('GET', `/runs/${id}`),
   tasks: () => call<Page<Task>>('GET', '/tasks'),

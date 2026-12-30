@@ -19,7 +19,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use super::auth::{ACCOUNTS, Account, Auth, Change, Credentials, IN_ORG};
 use super::routes::{Given, Routes};
-use super::{orgs, records, runs, schema};
+use super::{keys, orgs, records, runs, schema};
 use crate::access::Caller;
 use crate::app::{Incoming, Reads, Signal, Signed, WebhookEvent};
 use crate::engine::{Engine, Fallible, Fault, NO_ORG};
@@ -49,10 +49,13 @@ impl Api {
     /// Who asks. For what is of an organization, within the one that the path or
     /// `x-org` names; only an admin may name none.
     pub async fn caller_for(&self, of_org: bool, headers: &HeaderMap, given: &Given) -> Fallible<Caller> {
+        if let Some(key) = self.auth.key_in(headers, of_org, given.org()).await? {
+            return Ok(key);
+        }
         if !of_org {
             return self.auth.caller(headers).await;
         }
-        let caller = self.auth.caller_in(headers, given.0.get("org").map(String::as_str)).await?;
+        let caller = self.auth.caller_in(headers, given.org()).await?;
         if caller.member.is_none() && !caller.is_admin() {
             return Err(Fault::new(400, NO_ORG));
         }
@@ -113,7 +116,7 @@ pub(super) fn routes(spec: &Spec) -> Routes {
         .add("GET", "/events", events)
         .add("POST", "/signals", signal)
         .add_large("POST", "/hooks/{name}", LARGEST_HOOK, hook);
-    routes = runs::routes(routes, orgs);
+    routes = keys::routes(runs::routes(routes, orgs), orgs);
     if orgs {
         routes = orgs::routes(routes);
     }

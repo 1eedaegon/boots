@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::auth::ACCOUNTS;
+use super::auth::{ACCOUNTS, DAY_MS};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::routes::{Given, Routes, place};
-use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, grade_of, manages, membership};
+use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, Since, grade_of, manages, membership};
 use crate::engine::{Fallible, Fault, new_id};
 use crate::spec::{ORG, no_such};
 use crate::store::{Doc, Key};
@@ -30,7 +30,6 @@ const MEMBERS: &str = "_member";
 /// Invitations by the hash of their code, owned by the organization.
 const INVITES: &str = "_invite";
 const INVITE_DAYS: i64 = 7;
-const DAY_MS: i64 = 86_400_000;
 /// What a code begins with, so that one found somewhere is known for what it is.
 const CODE: &str = "inv_";
 const LONGEST_NAME: usize = 80;
@@ -50,7 +49,7 @@ struct Invite {
     /// Who made it, and since when they managed the organization. It holds until
     /// they do not, and not again if they do later.
     by: String,
-    since: i64,
+    since: Since,
     until: i64,
 }
 
@@ -84,14 +83,14 @@ async fn put_org(tx: &mut Tx, id: &str, org: &Org) -> Fallible<()> {
 }
 
 fn author(caller: &Caller, org: &str) -> Author {
-    Author { by: caller.account.clone(), run: None, org: Some(org.to_owned()) }
+    Author { by: caller.account.clone(), org: Some(org.to_owned()), ..Author::default() }
 }
 
 fn tell(tx: &mut Tx, what: &str, org: &str, data: Value, caller: &Caller) {
     tx.tell(format!("{ORG}.{what}"), &Key::new(ORG, org), data, &author(caller, org));
 }
 
-fn sound_name(name: &str) -> Fallible<String> {
+pub(super) fn sound_name(name: &str) -> Fallible<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > LONGEST_NAME {
         return Err(Fault::new(400, format!("a name has 1 to {LONGEST_NAME} characters")));
@@ -101,7 +100,7 @@ fn sound_name(name: &str) -> Fallible<String> {
 
 impl Api {
     /// The grade whoever makes an organization has, which manages it.
-    fn top(&self) -> &str {
+    pub fn top(&self) -> &str {
         &self.engine.spec.grades[0]
     }
 
@@ -112,13 +111,13 @@ impl Api {
 
     /// Turns away who does not manage the organization.
     /// Says since when others do, as `manages`.
-    async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<i64> {
+    pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Since> {
         self.member_of(tx, caller, org).await?;
         let since = manages(tx, self.top(), org, &caller.account).await?;
         since.ok_or_else(|| Fault::new(403, format!("this is for: {}", self.top())))
     }
 
-    fn known_grade(&self, grade: &str) -> Fallible<()> {
+    pub fn known_grade(&self, grade: &str) -> Fallible<()> {
         let grades = &self.engine.spec.grades;
         if grades.iter().any(|known| known == grade) {
             return Ok(());
@@ -308,9 +307,7 @@ fn seen_invite(id: &str, invite: Option<&Value>) -> Value {
 /// Makes a code that one person joins with. It is told here and not kept.
 async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     let (caller, org) = (api.auth.caller(&headers).await?, place(&given, "org"));
-    let mut secret = [0_u8; 32];
-    getrandom::fill(&mut secret).map_err(|error| Fault::new(500, error.to_string()))?;
-    let code = format!("{CODE}{}", super::base64url(&secret));
+    let code = secret(CODE)?;
     let id = hash(&code);
     let (api, caller, bytes, id) = (&*api, &caller, &bytes, &id);
     let work = |mut tx: Tx| async move {
@@ -380,6 +377,15 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     Ok((StatusCode::CREATED, Json(joined)).into_response())
 }
 
-fn hash(code: &str) -> String {
+/// 32 random bytes as text, after `prefix`, by which one found somewhere is known
+/// for what it is.
+pub(super) fn secret(prefix: &str) -> Fallible<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| Fault::new(500, error.to_string()))?;
+    Ok(format!("{prefix}{}", super::base64url(&bytes)))
+}
+
+/// What stands for a secret in the store.
+pub(super) fn hash(code: &str) -> String {
     Sha256::digest(code.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }

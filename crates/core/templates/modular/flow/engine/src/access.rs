@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::api_key::{API_KEYS, ApiKey};
 use crate::cx::ACCOUNTS;
 use crate::engine::{Fallible, Fault};
 use crate::spec::{ADMIN, Record, Spec};
@@ -18,6 +19,8 @@ pub(crate) const ORGS: &str = "_org";
 /// Memberships as `account:org`, owned by the account. This one is read to decide on access.
 pub(crate) const MEMBERSHIPS: &str = "_membership";
 
+pub(crate) const KEY_ENDED: &str = "this API key does not hold; make a new one";
+
 /// Who asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
@@ -25,6 +28,8 @@ pub struct Caller {
     pub role: String,
     /// The organization the request is for, if it is for one.
     pub member: Option<Member>,
+    /// The id of the API key that asks, which `account` made. None if a person does.
+    pub key: Option<String>,
 }
 
 /// An organization and what someone is in it.
@@ -37,7 +42,7 @@ pub struct Member {
 impl Caller {
     /// The app itself, for what no person started.
     pub(crate) fn system() -> Self {
-        Self { account: String::new(), role: ADMIN.to_owned(), member: None }
+        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None }
     }
 
     pub fn is_admin(&self) -> bool {
@@ -46,6 +51,11 @@ impl Caller {
 
     pub fn org(&self) -> Option<&str> {
         self.member.as_ref().map(|member| member.org.as_str())
+    }
+
+    /// The account or, apart from it, the key: `key:<id>`.
+    pub(crate) fn who(&self) -> String {
+        who(&self.account, self.key.as_deref())
     }
 
     /// Whether what belongs to the account `owner` is theirs, or they are an admin.
@@ -89,7 +99,12 @@ impl Caller {
 
     /// The same person within `org`, without a membership if they have none. An
     /// admin is in every organization there is.
+    /// A key is in its own and in no other, whatever its maker is in.
     pub(crate) async fn within(&self, tx: &mut Tx, org: Option<&str>) -> Result<Self, StoreError> {
+        if self.key.is_some() {
+            let member = self.member.clone().filter(|member| Some(member.org.as_str()) == org);
+            return Ok(Self { member, ..self.clone() });
+        }
         let grade = match org {
             Some(org) if self.is_admin() => {
                 tx.get(&Key::new(ORGS, org)).await?.body.is_some().then(|| ADMIN.to_owned())
@@ -101,9 +116,16 @@ impl Caller {
         Ok(Self { member, ..self.clone() })
     }
 
-    /// Turns the request away if they were put out of the organization, or got
-    /// another grade, since it came. `tx` then fails if that happens before it commits.
-    pub(crate) async fn still_member(&self, tx: &mut Tx) -> Fallible<()> {
+    /// Turns the request away if, since it came, they were put out of the
+    /// organization or got another grade, or the API key ended. `tx` then fails if
+    /// that happens before it commits.
+    pub(crate) async fn still_may(&self, tx: &mut Tx, spec: &Spec) -> Fallible<()> {
+        if let Some(id) = &self.key {
+            let ended = || Fault::new(401, KEY_ENDED);
+            let kept = tx.get(&Key::new(API_KEYS, id)).await?.body;
+            let kept = ApiKey::of(kept).ok_or_else(ended)?;
+            return kept.caller(tx, id, spec).await?.map(|_| ()).ok_or_else(ended);
+        }
         if self.member.is_none() {
             return Ok(());
         }
@@ -115,19 +137,28 @@ impl Caller {
     }
 }
 
-/// Whether `account` manages `org` by now, and since when: the version of its
-/// membership, or 0 for an admin. What it made in the name of the organization
-/// holds as long as this stays the same.
-pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Result<Option<i64>, StoreError> {
+/// Since when an account manages an organization: its `standing`, and the version
+/// of its membership, or 0 for an admin. What it made in the name of the
+/// organization holds as long as this stays the same.
+pub(crate) type Since = (i64, i64);
+
+/// Whether `account` manages `org` by now, and since when.
+pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Result<Option<Since>, StoreError> {
     let found = tx.get(&Key::new(ACCOUNTS, account)).await?.body.unwrap_or_default();
     if found["blocked"] == true || found.is_null() {
         return Ok(None);
     }
+    let standing = found["standing"].as_i64().unwrap_or(0);
     if found["role"] == ADMIN {
-        return Ok(Some(0));
+        return Ok(Some((standing, 0)));
     }
     let member = tx.get(&membership(org, account)).await?;
-    Ok(member.body.filter(|body| body["grade"] == top).map(|_| member.version))
+    Ok(member.body.filter(|body| body["grade"] == top).map(|_| (standing, member.version)))
+}
+
+/// How events name who did something.
+pub(crate) fn who(account: &str, key: Option<&str>) -> String {
+    key.map_or_else(|| account.to_owned(), |key| format!("key:{key}"))
 }
 
 /// The grade `account` has in `org`, if it is a member.

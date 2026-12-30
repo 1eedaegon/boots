@@ -76,6 +76,9 @@ pub struct Run {
     /// The organization it runs for, and what whoever started it was there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<Member>,
+    /// The API key that started it, which `by` made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// What the run is about: the `{id}` of its route, the record its event
     /// tells of, or else the run's own id.
     pub about: String,
@@ -104,7 +107,12 @@ impl Run {
 
     /// Who writes when the run `run_id` does.
     pub fn author(&self, run_id: &str) -> Author {
-        Author { by: self.by.clone(), run: Some(run_id.to_owned()), org: self.org().map(str::to_owned) }
+        Author {
+            by: self.by.clone(),
+            key: self.key.clone(),
+            run: Some(run_id.to_owned()),
+            org: self.org().map(str::to_owned),
+        }
     }
 
     /// When it is to be looked at next: soon if it goes on, at the first

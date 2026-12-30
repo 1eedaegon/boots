@@ -29,7 +29,7 @@ use crate::steps::{
     told_reply,
 };
 use crate::store::{Key, Store, StoreError, fits};
-use crate::tx::{Told, Tx};
+use crate::tx::{Author, Told, Tx};
 
 /// Where signals and those who wait for them meet.
 pub(crate) const SIGNALS: &str = "_signal";
@@ -194,8 +194,8 @@ impl Engine {
             return Err(Fault::new(400, NO_ORG));
         }
         let run_id = new_id(self.now());
-        // The same key in another organization is another request.
-        let whose = caller.org().map_or_else(|| caller.account.clone(), |org| format!("{}:{org}", caller.account));
+        // The same key in another organization, or sent with another API key, is another request.
+        let whose = caller.org().map_or_else(|| caller.who(), |org| format!("{}:{org}", caller.who()));
         for race in 0..RACES {
             let mut tx = self.tx();
             let key = start.key.as_ref().map(|key| Key::new(KEYS, &format!("{whose}:{key}")));
@@ -204,7 +204,7 @@ impl Engine {
             {
                 return self.started_already(&mut tx, &kept, &start).await;
             }
-            caller.still_member(&mut tx).await?;
+            caller.still_may(&mut tx, &self.spec).await?;
             let about = start.params.get("id").cloned().unwrap_or_else(|| run_id.clone());
             if let Some(About { record, any }) = &flow.about {
                 let doc = tx.get(&Key::new(record, &about)).await?;
@@ -298,7 +298,12 @@ impl Engine {
                     continue;
                 }
                 let member = org.map(|org| Member { org, grade: String::new() });
-                let caller = Caller { account: event.by.clone(), role: String::new(), member };
+                let caller = Caller {
+                    account: told.author.by.clone(),
+                    role: String::new(),
+                    member,
+                    key: told.author.key.clone(),
+                };
                 let run = Run {
                     about: event.id.clone(),
                     input: event.data.clone(),
@@ -318,7 +323,7 @@ impl Engine {
     /// The organization an event is of: that of the record it is about, else
     /// that of the run that told of it.
     async fn org_of(&self, tx: &mut Tx, told: &Told) -> Result<Option<String>, StoreError> {
-        let Told { event, org } = told;
+        let Told { event, author: Author { org, .. } } = told;
         let kind = event.name.split('.').next().unwrap_or_default();
         let key = match kind {
             ORG => Key::new(ORGS, &event.id),

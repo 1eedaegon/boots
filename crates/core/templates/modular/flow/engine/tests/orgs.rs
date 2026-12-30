@@ -67,8 +67,15 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
     assert_eq!(ann.delete(&format!("/orgs/{}/members/{}", ann.org(), bob.id)).await.status, 204);
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
-    // Nor does it hold again once they are back.
+    // Nor does it hold again once they are back, or their account is.
     assert_eq!(bob.post("/join", json!({"code": invited(&ann, "owner").await})).await.status, 201);
+    assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
+    // The same if they were blocked meanwhile.
+    let code = invited(&bob.within(ann.org()), "owner").await;
+    let admin = tester.admin().await;
+    for blocked in [true, false] {
+        admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": blocked})).await;
+    }
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
 }
 
@@ -219,11 +226,16 @@ async fn tasks_of_the_app_are_listed_along_with_those_of_the_organization() {
     tester.customer().await.post("/help", json!({})).await;
     ann.post("/delete", json!({})).await;
     let flows = |answer: flow::Answer| {
-        answer.body["items"].as_array().unwrap().iter().map(|task| task["flow"].clone()).collect::<Vec<_>>()
+        let items = answer.body["items"].as_array().unwrap();
+        // Those made in the same millisecond are in no order.
+        let mut flows: Vec<_> = items.iter().map(|task| task["flow"].as_str().unwrap().to_owned()).collect();
+        flows.sort();
+        flows
     };
-    assert_eq!(flows(clerk.get("/tasks").await), [json!("delete"), json!("help")]);
-    assert_eq!(flows(clerk.within("").get("/tasks").await), [json!("help")]);
-    assert_eq!(flows(clerk.get(&format!("/orgs/{}/tasks", ann.org())).await), [json!("delete")]);
+    assert_eq!(flows(clerk.get("/tasks").await), ["delete", "help"]);
+    assert_eq!(flows(clerk.within("").get("/tasks").await), ["help"]);
+    assert_eq!(flows(clerk.get(&format!("/orgs/{}/tasks", ann.org())).await), ["delete"]);
+    assert!(flows(ann.get("/tasks").await).is_empty(), "another owner has to approve it");
 }
 
 #[tokio::test]

@@ -143,12 +143,12 @@ struct Asked {
 
 impl Asked {
     fn new(headers: HeaderMap, given: &Given) -> Self {
-        Self { headers, id: place(given, "p1").to_owned(), org: given.0.get("org").cloned() }
+        Self { headers, id: place(given, "p1").to_owned(), org: given.org().map(str::to_owned) }
     }
 
     /// Who asks and the run, if they may see it by now.
     async fn run(&self, api: &Api) -> Fallible<(Caller, Run)> {
-        let caller = api.auth.caller(&self.headers).await?;
+        let caller = api.auth.caller_or_key(&self.headers).await?;
         let mut tx = api.engine.tx();
         let run = load(&mut tx, &self.id).await?.ok_or_else(|| missing("run"))?;
         let caller = caller.within(&mut tx, run.org()).await?;
@@ -160,7 +160,7 @@ impl Asked {
     }
 }
 
-/// Counts what an account watches, until it is dropped.
+/// Counts what an account and its keys watch, until it is dropped.
 struct Watching(Arc<Api>, String);
 
 impl Watching {
@@ -278,7 +278,7 @@ async fn watch(
 /// started it. If `x-org` names an organization: also what waits in it, for someone
 /// of their grade. If the path does: only that.
 async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
-    let caller = api.auth.caller_in(&headers, given.0.get("org").map(String::as_str)).await?;
+    let caller = api.auth.caller_in(&headers, given.org()).await?;
     let store = &api.engine.store;
     if caller.is_admin() && caller.member.is_none() {
         let found = store.list(page.listed(TASKS, None)).await?;
@@ -287,7 +287,7 @@ async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page)
     let (spec, all) = (&api.engine.spec, caller.is_admin());
     let mut own = Vec::new();
     let mut owners = Vec::new();
-    if !given.0.contains_key("org") {
+    if given.org().is_none() {
         owners.extend(if all { spec.roles.clone() } else { vec![caller.role.clone()] });
         own.push(caller.account.clone());
     }
@@ -324,6 +324,8 @@ struct Said {
 }
 
 async fn answer(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
+    // A step asks a person, not a program.
+    api.auth.caller(&headers).await?;
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;
     let said: Said = body(&bytes)?;

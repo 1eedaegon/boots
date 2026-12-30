@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::Semaphore;
 
+use super::keys::PREFIX;
 use super::signed::mac;
 use crate::access::Caller;
 pub(super) use crate::cx::ACCOUNTS;
@@ -34,7 +35,7 @@ const FAILURES: &str = "_failures";
 pub(super) const IN_ORG: &str = "x-org";
 const TOKEN_DAYS: i64 = 30;
 const DEVICE_DAYS: i64 = 180;
-const DAY_MS: i64 = 86_400_000;
+pub(super) const DAY_MS: i64 = 86_400_000;
 const SHORTEST_PASSWORD: usize = 10;
 const LONGEST_PASSWORD: usize = 200;
 const LONGEST_EMAIL: usize = 254;
@@ -58,6 +59,10 @@ pub(super) struct Account {
     epoch: i64,
     #[serde(default)]
     pub blocked: bool,
+    /// Goes up when the role changes or an admin blocks the account, which ends
+    /// the API keys and invitations it made.
+    #[serde(default)]
+    pub standing: i64,
     /// The tokens signed out before their time, and until when they would hold.
     #[serde(default)]
     signed_out: Vec<(String, i64)>,
@@ -98,7 +103,7 @@ pub(super) struct NewPassword {
 }
 
 pub(super) struct Auth {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     key: Vec<u8>,
     hashing: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -113,6 +118,11 @@ impl Account {
         let body = doc.body.clone().ok_or_else(|| Fault::new(404, "there is no such account"))?;
         serde_json::from_value(body).map_err(|error| Fault::new(500, format!("an account does not read: {error}")))
     }
+}
+
+/// What stands for the sender in `headers`: a token or an API key.
+pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// What the signature of a device is of.
@@ -148,8 +158,15 @@ impl Auth {
     }
 
     pub(super) async fn open_hashed(&self, email: String, password: String, role: &str) -> Fallible<(String, Account)> {
-        let account =
-            Account { email, role: role.to_owned(), password, epoch: 0, blocked: false, signed_out: Vec::new() };
+        let account = Account {
+            email,
+            role: role.to_owned(),
+            password,
+            epoch: 0,
+            blocked: false,
+            standing: 0,
+            signed_out: Vec::new(),
+        };
         let id = new_id(self.engine.now());
         for race in 0..RACES {
             let mut tx = self.engine.tx();
@@ -254,9 +271,12 @@ impl Auth {
         for race in 0..RACES {
             let mut tx = self.engine.tx();
             let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
+            let other_role = change.role.as_ref().is_some_and(|role| *role != was.role);
+            let now_blocked = change.blocked == Some(true) && !was.blocked;
             let account = Account {
                 role: change.role.clone().unwrap_or(was.role),
                 blocked: change.blocked.unwrap_or(was.blocked),
+                standing: was.standing + i64::from(other_role || now_blocked),
                 epoch: was.epoch + i64::from(password.is_some()),
                 password: password.clone().unwrap_or(was.password),
                 email: was.email,
@@ -291,10 +311,11 @@ impl Auth {
         self.changed(id, change, password).await.map(|_| ())
     }
 
-    /// Who sends a request with `headers`.
+    /// The person who sends a request with `headers`. An API key is refused:
+    /// `caller_or_key` is for what programs may do too.
     pub async fn caller(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let (token, found) = self.token_of(headers).await?;
-        Ok(Caller { account: token.account, role: found.role, member: None })
+        Ok(Caller { account: token.account, role: found.role, member: None, key: None })
     }
 
     /// The same within an organization: `org` or else the one `x-org` names, if
@@ -313,9 +334,11 @@ impl Auth {
     }
 
     async fn token_of(&self, headers: &HeaderMap) -> Fallible<(Token, Account)> {
-        let given = headers.get("authorization").and_then(|value| value.to_str().ok());
-        let given =
-            given.and_then(|value| value.strip_prefix("Bearer ")).ok_or_else(|| Fault::new(401, "sign in first"))?;
+        let given = bearer(headers).ok_or_else(|| Fault::new(401, "sign in first"))?;
+        if given.starts_with(PREFIX) {
+            self.key_caller(given).await?;
+            return Err(Fault::new(403, "this is for a person to do, not for an API key"));
+        }
         let again = || Fault::new(401, "sign in again");
         let token = self.opened(given).ok_or_else(again)?;
         let doc = self.engine.tx().get(&Key::new(ACCOUNTS, &token.account)).await?;

@@ -10,7 +10,7 @@ One backend and one UI, shipped as web, desktop and mobile apps. Write only thes
 | `apps/client/web/src/App.tsx` | the UI of all three apps |
 
 Routes, sign-in, storage, retries, OpenAPI, TypeScript types and the API client follow
-from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx`, `Orgs.tsx` or `schema.ts`: this page says all
+from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx`, `Orgs.tsx`, `Keys.tsx` or `schema.ts`: this page says all
 there is to know. Run `boots check` after each change; it prints only what is wrong.
 
 ## app.yaml
@@ -204,11 +204,30 @@ Who signs up gets the first role. `APP_ADMIN` makes the first admin, who opens a
 `api.accounts.list()`, `.open({ email, password, role })`, `.change(id, { role, password, blocked })`, or at `GET`, `POST`
 `/api/accounts` and `PATCH /api/accounts/{id}`. `role` is `admin` or one of `roles`.
 
+## API keys
+
+For programs that call the API, sent as `Authorization: Bearer boots_key_...`. With `orgs`, a member of the first grade makes
+one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "days"}`; without, everyone makes their own at
+`POST /api/api-keys {"name", "days"}`, with the role they have. The key is told once and only a hash is kept. `GET` lists them,
+`DELETE .../{id}` revokes one. UI: `<Keys grades={["owner", "member"]} />` from `./Keys`, without `grades` if there are no `orgs`.
+
+- A key gets at records, flows and the runs it started. It is refused with 403 at accounts, passwords, members, keys, tasks,
+  and at answering an `ask`. None can be an admin's.
+- It is refused from the moment it is revoked or runs out, or whoever made it leaves the organization, may not manage it any more,
+  is blocked or gets another role: they may still have a copy. It does not work again if that is undone; make a new one.
+  Runs it started before go on.
+- A new password does not end keys. If someone else had the account, look through its keys and revoke them.
+- In the events, `by` is `key:<id>`. In a flow, `cx.by()` is who made it and `cx.api_key()` its id. For an `ask` of a role or
+  grade, who made it does not count as someone else; an `ask: starter` is theirs to answer.
+- Tests: `ann.with_key(made.body["key"].as_str().unwrap())`.
+
 ## Not included
 
 Email, password reset by email, deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
 `flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
 with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`, and `caller.member` with `org` and `grade` if `x-org` names one) unless it is public.
+`server.caller` refuses API keys; `server.caller_or_key` takes them too, with the id in `caller.key`. `caller.account` is then who made
+the key, whose own data it is not to get at. Take the organization from `caller.member` and not from the request.
 
 ## Commands
 

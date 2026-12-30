@@ -104,6 +104,11 @@ impl Cx {
         &self.run.role
     }
 
+    /// The id of the API key that started the run, if one did. `by` is who made it.
+    pub fn api_key(&self) -> Option<&str> {
+        self.run.key.as_deref()
+    }
+
     /// The organization the run is for; empty if its flow is not `of: org`.
     pub fn org(&self) -> &str {
         self.run.org().unwrap_or_default()

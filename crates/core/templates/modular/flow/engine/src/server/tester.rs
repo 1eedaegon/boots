@@ -24,7 +24,7 @@ use crate::store::{Memory, Store};
 /// once nothing more is being done, so a test never waits or sleeps.
 pub struct Tester {
     pub(super) engine: Arc<Engine>,
-    auth: Arc<Auth>,
+    pub(super) auth: Arc<Auth>,
     router: Router,
 }
 
@@ -160,6 +160,11 @@ impl Client {
             engine: Arc::clone(&self.engine),
             router: self.router.clone(),
         }
+    }
+
+    /// Requests with an API key: the `key` that `/api-keys` answered.
+    pub fn with_key(&self, key: &str) -> Self {
+        Self { token: key.to_owned(), ..self.within("") }
     }
 
     /// The same person, asking for the organization `org` or, if empty, for none.

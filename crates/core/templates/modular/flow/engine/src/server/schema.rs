@@ -191,6 +191,26 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     }
 }
 
+fn key_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut Map<String, Value>) {
+    let (text, when) = (json!({"type": "string"}), json!({"type": ["integer", "null"]}));
+    let fields = json!({"id": text, "name": text, "grade": text, "by": text, "until": when, "used": when, "key": text});
+    schemas.insert("ApiKey".to_owned(), json!({"type": "object", "properties": fields}));
+    let mut new =
+        json!({"type": "object", "required": ["name"], "properties": {"name": text, "days": {"type": "integer"}}});
+    let mut all = "/api-keys";
+    if !spec.grades.is_empty() {
+        all = "/orgs/{org}/api-keys";
+        new["properties"]["grade"] = json!({"enum": spec.grades});
+        new["required"] = json!(["name", "grade"]);
+    }
+    let one = format!("{all}/{{id}}");
+    let page = json!({"type": "object", "properties": {"items": {"type": "array", "items": named("ApiKey")}, "next": {"type": ["string", "null"]}}});
+    add("get", all, operation("List API keys", all, None, answers("200", "a page", page)));
+    let made = answers("201", "the key, which is told once as `key`", named("ApiKey"));
+    add("post", all, operation("Make an API key", all, Some(new), made));
+    add("delete", &one, operation("Revoke an API key", &one, None, answers("204", "gone", Value::Null)));
+}
+
 fn record_paths(spec: &Spec, add: &mut impl FnMut(&str, &str, Value), schemas: &mut Map<String, Value>) {
     for (name, record) in &spec.records {
         let is = type_name(name);
@@ -297,6 +317,7 @@ pub(super) fn openapi(spec: &Spec) -> Value {
     let mut schemas = Map::new();
     record_paths(spec, &mut add, &mut schemas);
     flow_paths(spec, &mut add);
+    key_paths(&mut add, spec, &mut schemas);
     if !spec.grades.is_empty() {
         org_paths(&mut add, spec, &mut schemas);
     }
@@ -322,7 +343,7 @@ pub(super) fn openapi(spec: &Spec) -> Value {
         "openapi": "3.1.0",
         "info": {"title": spec.name, "version": "1"},
         "paths": paths,
-        "components": {"schemas": schemas, "securitySchemes": {"token": {"type": "http", "scheme": "bearer"}}},
+        "components": {"schemas": schemas, "securitySchemes": {"token": {"type": "http", "scheme": "bearer", "description": "a token of /login, or an API key"}}},
         "security": [{"token": []}],
     })
 }
