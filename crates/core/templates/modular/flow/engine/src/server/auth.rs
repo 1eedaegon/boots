@@ -59,6 +59,10 @@ pub(super) struct Account {
     epoch: i64,
     #[serde(default)]
     pub blocked: bool,
+    /// Goes up when the role changes or an admin blocks the account, which ends
+    /// the API keys and invitations it made.
+    #[serde(default)]
+    pub standing: i64,
     /// The tokens signed out before their time, and until when they would hold.
     #[serde(default)]
     signed_out: Vec<(String, i64)>,
@@ -154,8 +158,15 @@ impl Auth {
     }
 
     pub(super) async fn open_hashed(&self, email: String, password: String, role: &str) -> Fallible<(String, Account)> {
-        let account =
-            Account { email, role: role.to_owned(), password, epoch: 0, blocked: false, signed_out: Vec::new() };
+        let account = Account {
+            email,
+            role: role.to_owned(),
+            password,
+            epoch: 0,
+            blocked: false,
+            standing: 0,
+            signed_out: Vec::new(),
+        };
         let id = new_id(self.engine.now());
         for race in 0..RACES {
             let mut tx = self.engine.tx();
@@ -260,9 +271,12 @@ impl Auth {
         for race in 0..RACES {
             let mut tx = self.engine.tx();
             let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
+            let other_role = change.role.as_ref().is_some_and(|role| *role != was.role);
+            let now_blocked = change.blocked == Some(true) && !was.blocked;
             let account = Account {
                 role: change.role.clone().unwrap_or(was.role),
                 blocked: change.blocked.unwrap_or(was.blocked),
+                standing: was.standing + i64::from(other_role || now_blocked),
                 epoch: was.epoch + i64::from(password.is_some()),
                 password: password.clone().unwrap_or(was.password),
                 email: was.email,

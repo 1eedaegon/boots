@@ -218,11 +218,12 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 
 - A key gets at records, flows and the runs it started. It is refused with 403 at accounts, passwords, members, keys, tasks,
   and at answering an `ask`. None can be an admin's.
-- It stops at once when it is revoked or runs out, and when whoever made it leaves the organization, may not manage it any more,
-  is blocked or gets another role: they may still have a copy. It does not work again
-  if they come back. Have another member make a new one before that.
-- In the events, `by` is `key:<id>`. In a flow, `cx.by()` is who made it and `cx.api_key()` its id. Who made it does not approve
-  what it started.
+- It is refused from the moment it is revoked or runs out, or whoever made it leaves the organization, may not manage it any more,
+  is blocked or gets another role: they may still have a copy. It does not work again if that is undone; make a new one.
+  Runs it started before go on.
+- A new password does not end keys. If someone else had the account, look through its keys and revoke them.
+- In the events, `by` is `key:<id>`. In a flow, `cx.by()` is who made it and `cx.api_key()` its id. For an `ask` of a role or
+  grade, who made it does not count as someone else; an `ask: starter` is theirs to answer.
 - Tests: `ann.with_key(made.body["key"].as_str().unwrap())`.
 
 ## Not included
@@ -230,7 +231,8 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 Password reset by email, deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
 `flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
 with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`, and `caller.member` with `org` and `grade` if `x-org` names one) unless it is public.
-`server.caller` refuses API keys; `server.caller_or_key` takes them too, with the id in `caller.key`.
+`server.caller` refuses API keys; `server.caller_or_key` takes them too, with the id in `caller.key`. `caller.account` is then who made
+the key, whose own data it is not to get at. Take the organization from `caller.member` and not from the request.
 
 ## Commands
 

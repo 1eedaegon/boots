@@ -26,7 +26,7 @@ use crate::store::{Memory, Store};
 /// once nothing more is being done, so a test never waits or sleeps.
 pub struct Tester {
     pub(super) engine: Arc<Engine>,
-    auth: Arc<Auth>,
+    pub(super) auth: Arc<Auth>,
     router: Router,
     mails: Outbox,
 }

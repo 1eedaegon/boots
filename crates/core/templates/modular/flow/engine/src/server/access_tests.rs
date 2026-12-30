@@ -4,9 +4,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
+use super::auth::IN_ORG;
 use super::http;
 use super::schema;
 use super::tester::{Client, Tester};
@@ -165,6 +168,24 @@ fn what_is_of_an_organization_is_in_the_openapi_document() {
         assert!(told.contains(&(method.clone(), shape(path))), "{method} {path}");
     }
     assert!(schema::typescript(&spec).contains("export type Grade = \"owner\" | \"member\" | \"viewer\";"));
+}
+
+#[tokio::test]
+async fn a_route_of_the_app_takes_a_key_for_its_own_organization_only() {
+    let tester = Tester::new(desk::desk());
+    let (owner, other) = (tester.org().await, tester.org().await);
+    let made = owner.post(&format!("/orgs/{}/api-keys", owner.org()), json!({"name": "k", "grade": "member"})).await;
+    let bearer = format!("Bearer {}", made.body["key"].as_str().unwrap());
+    let asks = async |org: Option<&str>| {
+        let mut headers = HeaderMap::from_iter([(AUTHORIZATION, bearer.parse().unwrap())]);
+        if let Some(org) = org {
+            headers.insert(IN_ORG, org.parse().unwrap());
+        }
+        tester.auth.caller_or_key(&headers).await.map(|caller| caller.org().map(str::to_owned))
+    };
+    assert_eq!(asks(None).await.unwrap().as_deref(), Some(owner.org()));
+    assert_eq!(asks(Some(owner.org())).await.unwrap().as_deref(), Some(owner.org()));
+    assert_eq!(asks(Some(other.org())).await.unwrap_err().status, 404);
 }
 
 #[tokio::test]

@@ -137,19 +137,23 @@ impl Caller {
     }
 }
 
-/// Whether `account` manages `org` by now, and since when: the version of its
-/// membership, or 0 for an admin. What it made in the name of the organization
-/// holds as long as this stays the same.
-pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Result<Option<i64>, StoreError> {
+/// Since when an account manages an organization: its `standing`, and the version
+/// of its membership, or 0 for an admin. What it made in the name of the
+/// organization holds as long as this stays the same.
+pub(crate) type Since = (i64, i64);
+
+/// Whether `account` manages `org` by now, and since when.
+pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) -> Result<Option<Since>, StoreError> {
     let found = tx.get(&Key::new(ACCOUNTS, account)).await?.body.unwrap_or_default();
     if found["blocked"] == true || found.is_null() {
         return Ok(None);
     }
+    let standing = found["standing"].as_i64().unwrap_or(0);
     if found["role"] == ADMIN {
-        return Ok(Some(0));
+        return Ok(Some((standing, 0)));
     }
     let member = tx.get(&membership(org, account)).await?;
-    Ok(member.body.filter(|body| body["grade"] == top).map(|_| member.version))
+    Ok(member.body.filter(|body| body["grade"] == top).map(|_| (standing, member.version)))
 }
 
 /// How events name who did something.

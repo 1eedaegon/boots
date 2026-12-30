@@ -67,8 +67,15 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
     assert_eq!(ann.delete(&format!("/orgs/{}/members/{}", ann.org(), bob.id)).await.status, 204);
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
-    // Nor does it hold again once they are back.
+    // Nor does it hold again once they are back, or their account is.
     assert_eq!(bob.post("/join", json!({"code": invited(&ann, "owner").await})).await.status, 201);
+    assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
+    // The same if they were blocked meanwhile.
+    let code = invited(&bob.within(ann.org()), "owner").await;
+    let admin = tester.admin().await;
+    for blocked in [true, false] {
+        admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": blocked})).await;
+    }
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
 }
 
