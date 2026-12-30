@@ -12,7 +12,7 @@ cargo install --locked --git https://github.com/1eedaegon/boots boots
 
 Rust 1.100+. Node.js 24+ for frontends. [Releases](https://github.com/1eedaegon/boots/releases)
 
-## One command, four apps
+## Create an app
 
 ```sh
 boots app my-app
@@ -20,12 +20,11 @@ cd my-app
 boots dev
 ```
 
-This makes a backend and one UI that runs as a web, desktop and mobile app. The backend is one file,
-`crates/core/app.yaml`, that names records and flows, and a Rust function for each step. Sign-in, permissions, storage in
-PostgreSQL, retries, undoing, webhooks, live updates, OpenAPI and a typed client come with it, in source, in `crates/flow`.
+This creates a backend and one UI that runs as a web, desktop and mobile app. Records and flows are declared in
+`crates/core/app.yaml`, and each step of a flow is a Rust function. The engine in `crates/flow` provides sign-in, permissions,
+PostgreSQL storage, retries, undo steps, webhooks, live updates, OpenAPI and a typed client. Its source is copied into the app.
 
-`AGENTS.md` tells a coding agent all it needs in one page, so that it writes only what is particular to your app.
-`boots check` formats, lints and tests, and prints only what is wrong.
+`AGENTS.md` documents all of this for coding agents. `boots check` formats, lints and tests, and prints only failures.
 
 ## Generate a project
 
@@ -45,7 +44,7 @@ cargo run -p my-app-api
 | Command | Output |
 | --- | --- |
 | `boots dev --desktop` | Server, web and desktop app, rebuilt as files change |
-| `boots check` | What is wrong with a workspace of flows, if anything |
+| `boots check` | Failures from formatting, linting and tests of an app |
 | `boots upgrade` | Replaces the engine with the one in the installed boots, then runs `boots check` and the engine tests |
 | `boots doctor` | Disk usage by directory |
 | `boots status` | Targets and available build tools |
@@ -75,7 +74,7 @@ boots deploy --backend vercel --dry-run
 boots deploy --backend cloudflare --dry-run
 ```
 
-Remove `--dry-run` to deploy. Compose, Helm and Kustomize run containers of your own. An app made with `boots app` can also go to a provider's stack: `aws` (ECS Express Mode and RDS), `vercel` (Vercel and Supabase) or `cloudflare` (Workers, Containers and a PostgreSQL of yours). `boots app NAME --deploy vercel --postgres 17` chooses both when the app is made and keeps them in `boots.toml`, so that `boots deploy` needs no `--backend`. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
+Remove `--dry-run` to deploy. Compose, Helm and Kustomize run containers on your own infrastructure. An app created with `boots app` can also be deployed to `aws` (ECS Express Mode and RDS), `vercel` (Vercel and Supabase) or `cloudflare` (Workers, Containers and your own PostgreSQL). `boots app NAME --deploy vercel --postgres 17` stores both choices in `boots.toml`, and `boots deploy` then needs no `--backend`. Helm and Kustomize use a published image and the current Kubernetes context unless `--context` is set. Compose builds locally. systemd installs the supplied Linux binary as a user service.
 
 ## Checks
 
