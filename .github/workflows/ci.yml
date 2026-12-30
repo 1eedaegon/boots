@@ -23,13 +23,38 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest and newest versions supported by `--postgres`.
+        postgres: [15, 19]
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Used by the engine tests in generated apps.
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - name: Run tests
         run: cargo test --locked --workspace --all-features
+      - name: Verify that the tests used PostgreSQL
+        run: |
+          psql "$TEST_DATABASE_URL" -c 'select version()'
+          made=$(psql "$TEST_DATABASE_URL" -Atc "select sum(tup_inserted) from pg_stat_database")
+          echo "rows inserted: $made"
+          test "$made" -gt 1000
 
   build:
     needs: [lint, test]
