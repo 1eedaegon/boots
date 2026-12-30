@@ -32,6 +32,8 @@ enum Commands {
     Dev(modular::Dev),
     /// Check and test everything, printing only what is wrong.
     Check,
+    /// Replace the engine in crates/flow with this version's, then run the tests.
+    Upgrade(modular::Upgrade),
     /// Show disk usage for directories below the current directory.
     Doctor,
     /// Show configured targets and local build support.
@@ -120,6 +122,7 @@ fn main() -> Result<()> {
         Commands::Init(options) => return options.run(),
         Commands::Dev(options) => return options.run(),
         Commands::Check => return modular::check(),
+        Commands::Upgrade(options) => return options.run(),
         Commands::Doctor => return doctor::run(&env::current_dir()?),
         Commands::Status => return modular::status(),
         Commands::Plan(options) => return options.run(true),

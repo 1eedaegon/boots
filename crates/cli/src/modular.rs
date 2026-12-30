@@ -146,6 +146,31 @@ impl Dev {
     }
 }
 
+#[derive(Args, Clone)]
+pub struct Upgrade {
+    /// List the changes without writing them.
+    #[arg(long)]
+    dry_run: bool,
+    /// Replace edited files too, keeping each as FILE.orig.
+    #[arg(long)]
+    force: bool,
+    /// Skip boots check and the engine tests after the upgrade.
+    #[arg(long)]
+    no_test: bool,
+}
+
+impl Upgrade {
+    pub fn run(self) -> Result<()> {
+        let (root, config) = Workspace::load(&env::current_dir()?)?;
+        let options = modular::Upgrade {
+            dry_run: self.dry_run,
+            force: self.force,
+            no_test: self.no_test,
+        };
+        modular::upgrade(&root, &config, options)
+    }
+}
+
 pub fn check() -> Result<()> {
     let (root, config) = Workspace::load(&env::current_dir()?)?;
     modular::check(&root, &config)
