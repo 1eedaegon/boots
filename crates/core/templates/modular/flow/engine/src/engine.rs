@@ -18,21 +18,22 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
 
+use crate::access::{Caller, Member, ORGS};
 use crate::app::{App, Handler};
 use crate::cx::{Cx, Error, Reply, refuse};
 use crate::live::Lives;
 use crate::run::{RUNS, Run, State, StepRun, StepState};
-use crate::spec::{ADMIN, About, After as Led, Kind, Spec, Step, TIMEOUT, Trigger};
+use crate::spec::{About, After as Led, Kind, ORG, Spec, Step, TIMEOUT, Trigger};
 use crate::steps::{
     Claim, asked, awaited, claim, close, end, fail, finish, late, new_run, ready, set, state_of, stuck, task_key,
     told_reply,
 };
 use crate::store::{Key, Store, StoreError, fits};
-use crate::tx::Tx;
+use crate::tx::{Told, Tx};
 
 /// Where signals and those who wait for them meet.
 pub(crate) const SIGNALS: &str = "_signal";
-/// Where the steps that wait for a person are listed, each owned by the role asked.
+/// Where the steps that wait for a person are listed, each owned by whom `steps::asked` names.
 pub(crate) const TASKS: &str = "_task";
 /// Where the idempotency keys of started runs are kept.
 const KEYS: &str = "_key";
@@ -51,6 +52,9 @@ pub(crate) const RACES: u32 = 200;
 const DEEPEST: u32 = 16;
 /// What a caller is told of an error that is not meant for them.
 pub(crate) const HIDDEN: &str = "something went wrong";
+
+/// What a request is told that is for an organization and does not say which.
+pub(crate) const NO_ORG: &str = "say for which organization: send its id as `x-org`, or call /api/orgs/{org}/...";
 
 /// Why a request was turned down, before or instead of running anything.
 #[derive(Debug)]
@@ -82,24 +86,6 @@ impl From<StoreError> for Fault {
 
 pub(crate) type Fallible<T> = Result<T, Fault>;
 
-/// Who asks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Caller {
-    pub account: String,
-    pub role: String,
-}
-
-impl Caller {
-    /// The app itself, for what no person started.
-    fn system() -> Self {
-        Self { account: String::new(), role: ADMIN.to_owned() }
-    }
-
-    pub fn may_see(&self, owner: &str) -> bool {
-        self.role == ADMIN || self.account == owner
-    }
-}
-
 /// How a run is started.
 pub(crate) struct Start {
     pub flow: String,
@@ -127,7 +113,7 @@ pub(crate) struct After {
 }
 
 pub struct Engine {
-    pub(crate) spec: Spec,
+    pub(crate) spec: Arc<Spec>,
     handlers: HashMap<String, Handler>,
     pub(crate) store: Arc<dyn Store>,
     /// How far ahead of the machine's clock the app's is; for tests.
@@ -164,7 +150,7 @@ impl Engine {
     pub fn new(app: App, store: Arc<dyn Store>) -> Result<Arc<Self>, Vec<String>> {
         let (spec, handlers) = app.checked()?;
         Ok(Arc::new(Self {
-            spec,
+            spec: Arc::new(spec),
             handlers,
             store,
             ahead: AtomicI64::new(0),
@@ -203,10 +189,16 @@ impl Engine {
     /// Starts a run and takes it as far as it goes without the outside world.
     pub(crate) async fn start(self: &Arc<Self>, start: Start) -> Fallible<(String, Run)> {
         let flow = self.spec.flows.get(&start.flow).ok_or_else(|| Fault::new(404, "no such flow"))?;
+        let caller = Caller { member: start.caller.member.clone().filter(|_| flow.of_org), ..start.caller.clone() };
+        if flow.of_org && caller.member.is_none() {
+            return Err(Fault::new(400, NO_ORG));
+        }
         let run_id = new_id(self.now());
+        // The same key in another organization is another request.
+        let whose = caller.org().map_or_else(|| caller.account.clone(), |org| format!("{}:{org}", caller.account));
         for race in 0..RACES {
             let mut tx = self.tx();
-            let key = start.key.as_ref().map(|key| Key::new(KEYS, &format!("{}:{key}", start.caller.account)));
+            let key = start.key.as_ref().map(|key| Key::new(KEYS, &format!("{whose}:{key}")));
             if let Some(key) = &key
                 && let Some(kept) = tx.get(key).await?.body
             {
@@ -214,18 +206,17 @@ impl Engine {
             }
             let about = start.params.get("id").cloned().unwrap_or_else(|| run_id.clone());
             if let Some(About { record, any }) = &flow.about {
-                let any = *any;
                 let doc = tx.get(&Key::new(record, &about)).await?;
-                let any = any && self.spec.records.get(record).is_some_and(|record| record.read_by(&start.caller.role));
-                if doc.body.is_none() || !(any || start.caller.may_see(&doc.owner)) {
+                let may = |spec| if *any { caller.may_read(spec, &doc.owner) } else { caller.has(spec, &doc.owner) };
+                if doc.body.is_none() || !self.spec.records.get(record).is_some_and(may) {
                     return Err(Fault::new(404, format!("there is no such {record}")));
                 }
             }
-            let run = new_run(&start.flow, &flow.steps, &start.caller, tx.now);
+            let run = new_run(&start.flow, &flow.steps, &caller, tx.now);
             let run = Run { about, params: start.params.clone(), input: start.input.clone(), ..run };
             if let Some(key) = key {
                 let kept = json!({"run": run_id, "flow": start.flow, "input": start.input, "params": start.params});
-                tx.put(key, &start.caller.account, Some(kept), None).await?;
+                tx.put(key, &caller.account, Some(kept), None).await?;
             }
             if let Some(run) = self.settled(&run_id, run, tx).await? {
                 return Ok((run_id, run));
@@ -244,6 +235,24 @@ impl Engine {
         let run_id = kept["run"].as_str().unwrap_or_default();
         let run = load(tx, run_id).await?.ok_or_else(|| Fault::new(404, "there is no such run"))?;
         Ok((run_id.to_owned(), run))
+    }
+
+    /// Commits what `work` writes with the runs its events start, over again if it
+    /// lost a race. It is given the transaction and hands it back with its answer.
+    pub(crate) async fn committed<T, Fut>(self: &Arc<Self>, work: impl Fn(Tx) -> Fut) -> Fallible<T>
+    where
+        Fut: Future<Output = Fallible<(Tx, T)>>,
+    {
+        for race in 0..RACES {
+            let (mut tx, made) = work(self.tx()).await?;
+            let started = self.start_told(&mut tx, 0).await?;
+            if tx.commit().await? {
+                self.take_up(started);
+                return Ok(made);
+            }
+            lost(race).await;
+        }
+        Err(Fault::raced())
     }
 
     /// Settles `run` in `tx` and commits it, then sees to what follows. Nothing
@@ -272,16 +281,23 @@ impl Engine {
     /// same commit, so that each event starts each of them exactly once.
     pub(crate) async fn start_told(&self, tx: &mut Tx, depth: u32) -> Result<Vec<String>, StoreError> {
         let mut started = Vec::new();
-        for event in tx.events().to_vec() {
+        for told in tx.events().to_vec() {
+            let event = &told.event;
             for (name, flow) in &self.spec.flows {
                 if flow.on != Trigger::Event(event.name.clone()) {
+                    continue;
+                }
+                let org = if flow.of_org { self.org_of(tx, &told).await? } else { None };
+                if flow.of_org && org.is_none() {
+                    eprintln!("flow {name}: not started, `{}` about {} is of no organization", event.name, event.id);
                     continue;
                 }
                 if depth >= DEEPEST {
                     eprintln!("flow {name}: not started, {DEEPEST} events have led to one another");
                     continue;
                 }
-                let caller = Caller { account: event.by.clone(), role: String::new() };
+                let member = org.map(|org| Member { org, grade: String::new() });
+                let caller = Caller { account: event.by.clone(), role: String::new(), member };
                 let run = Run {
                     about: event.id.clone(),
                     input: event.data.clone(),
@@ -296,6 +312,20 @@ impl Engine {
             }
         }
         Ok(started)
+    }
+
+    /// The organization an event is of: that of the record it is about, else
+    /// that of the run that told of it.
+    async fn org_of(&self, tx: &mut Tx, told: &Told) -> Result<Option<String>, StoreError> {
+        let Told { event, org } = told;
+        let kind = event.name.split('.').next().unwrap_or_default();
+        let key = match kind {
+            ORG => Key::new(ORGS, &event.id),
+            _ if self.spec.of_org(kind) => Key::new(kind, &event.id),
+            _ => return Ok(org.clone()),
+        };
+        let doc = tx.get(&key).await?;
+        Ok(if doc.version == 0 { org.clone() } else { Some(if kind == ORG { key.id } else { doc.owner }) })
     }
 
     pub(crate) fn follow(self: &Arc<Self>, after: After) {
@@ -644,6 +674,7 @@ impl Engine {
             attempt,
             tx: Arc::clone(tx),
             store: Arc::clone(&self.store),
+            spec: Arc::clone(&self.spec),
             writes,
             lives: Arc::clone(&self.lives),
         };

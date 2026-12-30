@@ -15,20 +15,28 @@ pub(crate) struct Tx {
     read: HashMap<Key, Doc>,
     /// Every document written, as it will be.
     written: HashMap<Key, Doc>,
-    events: Vec<Event>,
+    events: Vec<Told>,
     /// Whether the store failed under it, so that whatever came of it is not to
     /// be believed.
     pub broken: bool,
 }
 
 /// What a piece of work was to write at some moment, to go back to.
-pub(crate) struct Mark(HashMap<Key, Doc>, Vec<Event>);
+pub(crate) struct Mark(HashMap<Key, Doc>, Vec<Told>);
+
+/// An event, and the organization that whoever told of it worked for.
+#[derive(Clone)]
+pub(crate) struct Told {
+    pub event: Event,
+    pub org: Option<String>,
+}
 
 /// Who writes, for the events that tell of it.
 #[derive(Clone, Default)]
 pub(crate) struct Author {
     pub by: String,
     pub run: Option<String>,
+    pub org: Option<String>,
 }
 
 impl Tx {
@@ -66,7 +74,14 @@ impl Tx {
     }
 
     /// Writes a record, telling of it: `note.created`, `note.updated`, `note.deleted`.
-    pub async fn put_record(&mut self, key: Key, body: Option<Value>, author: &Author) -> Result<(), StoreError> {
+    /// A new one belongs to `owner`.
+    pub async fn put_record(
+        &mut self,
+        key: Key,
+        owner: &str,
+        body: Option<Value>,
+        author: &Author,
+    ) -> Result<(), StoreError> {
         body.as_ref().map_or(Ok(()), fits)?;
         let was = self.get(&key).await?;
         let what = match (&was.body, &body) {
@@ -75,14 +90,14 @@ impl Tx {
             (Some(_), Some(_)) => "updated",
             (Some(_), None) => "deleted",
         };
-        let owner = if was.body.is_some() { was.owner } else { author.by.clone() };
+        let owner = if was.body.is_some() { was.owner } else { owner.to_owned() };
         let data = body.clone().or(was.body).unwrap_or_default();
         self.tell(format!("{}.{what}", key.kind), &key, data, author);
         self.put(key, &owner, body, None).await
     }
 
     pub fn tell(&mut self, name: String, about: &Key, data: Value, author: &Author) {
-        self.events.push(Event {
+        let event = Event {
             seq: 0,
             at: self.now,
             name,
@@ -91,10 +106,11 @@ impl Tx {
             by: author.by.clone(),
             run: author.run.clone(),
             data,
-        });
+        };
+        self.events.push(Told { event, org: author.org.clone() });
     }
 
-    pub fn events(&self) -> &[Event] {
+    pub fn events(&self) -> &[Told] {
         &self.events
     }
 
@@ -115,7 +131,7 @@ impl Tx {
         let batch = Batch {
             expect: self.read.into_iter().map(|(key, doc)| (key, doc.version)).collect(),
             put: self.written.into_iter().collect(),
-            events: self.events,
+            events: self.events.into_iter().map(|told| told.event).collect(),
         };
         self.store.commit(batch).await
     }

@@ -1,0 +1,76 @@
+name: desk
+roles: [customer, clerk]
+orgs: [owner, member, viewer]
+records:
+  note:
+    fields: { title: text! }
+    crud: customer
+  project:
+    of: org
+    fields: { name: text!, state: text ro }
+    crud: [owner, member]
+    read: all
+  secret:
+    of: org
+    fields: { text: text! }
+    crud: owner
+  log:
+    of: org
+    fields: { project: text, note: text }
+    read: all
+flows:
+  archive:
+    on: POST /project/{id}/archive
+    of: org
+    as: [owner, member]
+    about: project
+    steps:
+      mark: { shows: [org, grade, seen] }
+  look:
+    on: POST /project/{id}/look
+    of: org
+    as: [owner, member, viewer]
+    about: any project
+    steps:
+      see:
+  delete:
+    on: POST /delete
+    of: org
+    as: [owner, member]
+    steps:
+      sure: { ask: owner, then: [yes, no] }
+      agree: { after: sure.yes, ask: starter }
+      gone: { after: agree }
+  reach:
+    on: POST /reach
+    of: org
+    as: [owner, member, viewer]
+    input: { project: text!, how: get|mine|put|delete|tell|find|list|owned }
+    steps:
+      try: { shows: [found] }
+  record:
+    on: project.created
+    of: org
+    steps:
+      write:
+  remind:
+    on: project.due
+    of: org
+    steps:
+      write:
+  greet:
+    on: org.joined
+    of: org
+    steps:
+      write:
+  slow:
+    on: POST /slow
+    of: org
+    as: [owner, member]
+    steps:
+      wait: { call: true }
+  stray:
+    on: POST /stray
+    as: customer
+    steps:
+      write:

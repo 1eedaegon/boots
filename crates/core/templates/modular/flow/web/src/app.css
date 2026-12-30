@@ -27,7 +27,8 @@ header, footer { display: flex; justify-content: space-between; align-items: cen
 h1, h2, p { margin: 0; overflow-wrap: anywhere; }
 h1 { font-size: 1.4rem; }
 h2 { font-size: 1.1rem; }
-.card { display: grid; gap: 0.75rem; padding: 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 0.75rem; }
+.card, details, details > form { display: grid; gap: 0.75rem; }
+.card { padding: 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 0.75rem; }
 .quiet { color: var(--quiet); }
 [role='alert'] { color: var(--wrong); }
 label { display: grid; gap: 0.25rem; }

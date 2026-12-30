@@ -4,17 +4,18 @@
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
+use crate::access::Caller;
 use crate::cx::{Error, Reply};
-use crate::engine::{Caller, Fallible, Fault, HIDDEN, SIGNALS, TASKS};
+use crate::engine::{Fallible, Fault, HIDDEN, SIGNALS, TASKS};
 use crate::run::{Run, State, StepRun, StepState};
 use crate::spec::{Kind, STARTER, Step, TIMEOUT};
 use crate::store::{Key, StoreError};
-use crate::tx::{Author, Tx};
+use crate::tx::Tx;
 
 /// Notes that nobody knows how `step` stands, which a person must see to.
 pub(crate) fn stuck(run_id: &str, run: &mut Run, step: &Step, tx: &mut Tx) {
     eprintln!("run {run_id}: `{}` needs a person to look at it", step.name);
-    let author = Author { by: run.by.clone(), run: Some(run_id.to_owned()) };
+    let author = run.author(run_id);
     let data = json!({"flow": run.flow, "step": step.name});
     tx.tell("run.stuck".to_owned(), &Key::new("run", run_id), data, &author);
     if let Some(at) = run.steps.get_mut(&step.name) {
@@ -28,6 +29,7 @@ pub(crate) fn new_run(flow: &str, steps: &[Step], caller: &Caller, now: i64) -> 
         flow: flow.to_owned(),
         by: caller.account.clone(),
         role: caller.role.clone(),
+        member: caller.member.clone(),
         about: String::new(),
         params: IndexMap::new(),
         input: Value::Null,
@@ -56,9 +58,16 @@ pub(crate) fn task_key(run_id: &str, step: &Step) -> Key {
     Key::new(TASKS, &format!("{run_id}:{}", step.name))
 }
 
-/// Whose the task is that `role` is asked to do in `run`: an account's or a role's.
-pub(crate) fn asked<'a>(run: &'a Run, role: &'a str) -> &'a str {
-    if role == STARTER { &run.by } else { role }
+/// Who owns the task of a step that asks `role`: that role or, for `starter`,
+/// the account that started the run. In an organization, only within it.
+pub(crate) fn asked(run: &Run, role: &str) -> String {
+    let who = if role == STARTER { &run.by } else { role };
+    run.org().map_or_else(|| who.to_owned(), |org| task_owner(org, who))
+}
+
+/// Who owns the tasks that wait for `who`, a grade or an account, in `org`.
+pub(crate) fn task_owner(org: &str, who: &str) -> String {
+    format!("{org}:{who}")
 }
 
 /// Where the signal that `step` waits for comes, if it has a reference to wait by.
@@ -98,7 +107,7 @@ pub(crate) async fn claim(tx: &mut Tx, place: &Place, run_id: &str, step: &Step)
 
 /// Tells that what `step` waited for did come, but the run went on without it.
 pub(crate) fn late(run_id: &str, run: &Run, step: &str, place: &Place, told: &Value, tx: &mut Tx) {
-    let author = Author { by: run.by.clone(), run: Some(run_id.to_owned()) };
+    let author = run.author(run_id);
     let data = json!({"flow": run.flow, "step": step, "ref": place.reference, "told": told});
     tx.tell("run.late".to_owned(), &Key::new("run", run_id), data, &author);
 }
@@ -108,18 +117,26 @@ pub(crate) fn late(run_id: &str, run: &Run, step: &str, place: &Place, told: &Va
 pub(crate) async fn close(tx: &mut Tx, run_id: &str, run: &Run, step: &Step) -> Result<(), StoreError> {
     match &step.kind {
         Kind::Ask(role) if waits_at(run, &step.name) => {
-            tx.put(task_key(run_id, step), asked(run, role), None, None).await
+            tx.put(task_key(run_id, step), &asked(run, role), None, None).await
         }
         _ => Ok(()),
     }
 }
 
 /// Whether `caller` may see `run`: they started it, it waits for their answer,
-/// they gave one, or they are an admin.
+/// they gave one, or they are an admin. If it runs for an organization, they
+/// also have to be a member by now: `caller` is given within that one.
 pub(crate) fn visible(run: &Run, caller: &Caller) -> bool {
+    if caller.is_admin() {
+        return true;
+    }
+    if caller.org() != run.org() {
+        return false;
+    }
+    let name = caller.member.as_ref().map_or(&caller.role, |member| &member.grade);
     let asked = |step: &Step| {
         let at = run.step(&step.name);
-        matches!(&step.kind, Kind::Ask(role) if *role == caller.role)
+        matches!(&step.kind, Kind::Ask(role) if role == name)
             && at.is_some_and(|at| at.state == StepState::Waiting || at.out["by"] == json!(caller.account))
     };
     caller.may_see(&run.by) || run.plan.iter().any(asked)

@@ -1,11 +1,19 @@
 //! The app over HTTP: sign-in, records, flows, what outside services send, and
 //! the web build if there is one.
 
+#[cfg(test)]
+mod access_tests;
 mod auth;
 mod http;
+mod orgs;
 mod postgres;
+mod records;
+mod routes;
+mod runs;
 mod schema;
 mod signed;
+#[cfg(test)]
+mod stored_tests;
 mod tester;
 
 use std::io::ErrorKind;
@@ -21,8 +29,9 @@ use axum::http::HeaderMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+use crate::access::Caller;
 use crate::app::App;
-use crate::engine::{Caller, Engine, Fault};
+use crate::engine::{Engine, Fault};
 use crate::store::{Key, Memory, Store, StoreError};
 use crate::tx::Tx;
 use auth::Auth;
@@ -52,9 +61,10 @@ pub fn main(app: App) -> ExitCode {
 pub struct Server(Arc<Auth>);
 
 impl Server {
-    /// Who sent a request with `headers`, or an answer that turns it away.
+    /// Who sent a request with `headers`, or an answer that turns it away. If
+    /// `x-org` names an organization, `caller.member` is what they are in it.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
-        self.0.caller(headers).await
+        self.0.caller_in(headers, None).await
     }
 }
 

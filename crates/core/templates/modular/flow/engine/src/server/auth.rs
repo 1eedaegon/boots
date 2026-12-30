@@ -19,8 +19,9 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 use super::signed::mac;
+use crate::access::Caller;
 pub(super) use crate::cx::ACCOUNTS;
-use crate::engine::{Caller, Engine, Fallible, Fault, RACES, lost, new_id};
+use crate::engine::{Engine, Fallible, Fault, RACES, lost, new_id};
 use crate::spec::ADMIN;
 use crate::store::{Doc, Key};
 use crate::tx::Tx;
@@ -29,6 +30,8 @@ use crate::tx::Tx;
 const EMAILS: &str = "_email";
 /// How often signing in with an email has failed lately.
 const FAILURES: &str = "_failures";
+/// The header that names the organization a request is for.
+pub(super) const IN_ORG: &str = "x-org";
 const TOKEN_DAYS: i64 = 30;
 const DEVICE_DAYS: i64 = 180;
 const DAY_MS: i64 = 86_400_000;
@@ -291,7 +294,22 @@ impl Auth {
     /// Who sends a request with `headers`.
     pub async fn caller(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let (token, found) = self.token_of(headers).await?;
-        Ok(Caller { account: token.account, role: found.role })
+        Ok(Caller { account: token.account, role: found.role, member: None })
+    }
+
+    /// The same within an organization: `org` or else the one `x-org` names, if
+    /// it names one. Whoever is not in it is told that there is none.
+    pub async fn caller_in(&self, headers: &HeaderMap, org: Option<&str>) -> Fallible<Caller> {
+        let caller = self.caller(headers).await?;
+        if self.engine.spec.grades.is_empty() {
+            return Ok(caller);
+        }
+        let named = headers.get(IN_ORG).map(|named| named.to_str().unwrap_or_default());
+        let Some(org) = org.or(named) else {
+            return Ok(caller);
+        };
+        let within = caller.within(&mut self.engine.tx(), Some(org)).await?;
+        if within.member.is_none() { Err(Fault::new(404, "there is no such organization")) } else { Ok(within) }
     }
 
     async fn token_of(&self, headers: &HeaderMap) -> Fallible<(Token, Account)> {

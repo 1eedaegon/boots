@@ -36,6 +36,12 @@ pub(crate) const TIMEOUT: &str = "timeout";
 pub(crate) const STARTER: &str = "starter";
 /// Words that mean something where a role is named.
 const NOT_ROLES: [&str; 4] = [STARTER, "owner", "all", "any"];
+/// The same where a grade is named. `owner` is one like any other.
+const NOT_GRADES: [&str; 4] = [STARTER, "all", "any", ADMIN];
+/// What events of an organization are about, such as `org.joined`.
+pub(crate) const ORG: &str = "org";
+/// Names the API takes as well if there are organizations.
+const TAKEN_BY_ORGS: [&str; 5] = [ORG, "orgs", "members", "invites", "join"];
 
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -44,6 +50,9 @@ pub struct Spec {
     pub roles: Vec<String>,
     /// Whether anyone may sign up, or only an admin opens accounts.
     pub signup: bool,
+    /// What members of an organization may be; the first is given to whoever
+    /// makes one. None if the app has no organizations.
+    pub grades: Vec<String>,
     pub records: IndexMap<String, Record>,
     pub flows: IndexMap<String, Flow>,
 }
@@ -52,6 +61,8 @@ pub struct Spec {
 #[derive(Debug, Clone)]
 pub struct Record {
     pub fields: Fields,
+    /// Whether it belongs to an organization, and `crud` and `readers` name grades.
+    pub of_org: bool,
     /// Who may make, change and delete their own over HTTP; nobody if empty.
     pub crud: Vec<String>,
     /// Who may read everyone's, besides an admin; the others read their own.
@@ -61,6 +72,8 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub struct Flow {
     pub on: Trigger,
+    /// Whether it runs for an organization, and `roles` names grades.
+    pub of_org: bool,
     pub roles: Vec<String>,
     /// The record `{id}` of the route names.
     pub about: Option<About>,
@@ -70,7 +83,7 @@ pub struct Flow {
 }
 
 impl Record {
-    /// Whether `role` may read everyone's.
+    /// Whether `role`, or grade, may read everyone's.
     pub fn read_by(&self, role: &str) -> bool {
         match &self.readers {
             Readers::Everyone => true,
@@ -142,6 +155,8 @@ struct RawSpec {
     #[serde(default)]
     signup: Option<String>,
     #[serde(default)]
+    orgs: Vec<String>,
+    #[serde(default)]
     records: IndexMap<String, RawRecord>,
     #[serde(default)]
     flows: IndexMap<String, RawFlow>,
@@ -150,6 +165,8 @@ struct RawSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRecord {
+    #[serde(default)]
+    of: Option<String>,
     #[serde(default)]
     fields: IndexMap<String, String>,
     #[serde(default)]
@@ -162,6 +179,8 @@ struct RawRecord {
 #[serde(deny_unknown_fields)]
 struct RawFlow {
     on: String,
+    #[serde(default)]
+    of: Option<String>,
     #[serde(default, rename = "as")]
     roles: Many,
     #[serde(default)]
@@ -263,6 +282,11 @@ impl Spec {
         names
     }
 
+    /// Whether records of this kind belong to organizations.
+    pub fn of_org(&self, record: &str) -> bool {
+        self.records.get(record).is_some_and(|record| record.of_org)
+    }
+
     /// Whether `role` may act where `allowed` may.
     pub fn allows(allowed: &[String], role: &str) -> bool {
         role == ADMIN || allowed.iter().any(|one| one == role)
@@ -294,36 +318,97 @@ fn check(raw: RawSpec, problems: &mut Problems) -> Spec {
     for role in roles.iter().filter(|role| NOT_ROLES.contains(&role.as_str())) {
         problems.add("roles", format!("`{role}` has a meaning of its own; name this role another way"));
     }
+    let grades = raw.orgs;
+    check_grades(&grades, problems);
+    let names = Names { roles: &roles, grades: &grades };
     let mut records = IndexMap::new();
     for (name, record) in raw.records {
         let place = format!("records.{name}");
         name_ok(&name, &place, problems);
-        if TAKEN.contains(&name.as_str()) {
+        if names.taken(&name) {
             problems.add(&place, "the API uses this name itself");
         }
-        let crud = known_roles(record.crud.list(), &roles, &format!("{place}.crud"), problems);
-        let mut read = record.read.list();
-        read.retain(|who| who != "owner");
-        let readers = if read.iter().any(|who| who == "all") {
-            Readers::Everyone
-        } else {
-            Readers::Roles(known_roles(read, &roles, &format!("{place}.read"), problems))
-        };
-        for name in record.fields.keys().filter(|name| PAGED.contains(&name.as_str())) {
-            problems.add(&format!("{place}.fields.{name}"), "lists are asked for with that word; take another name");
-        }
-        let fields = parse_fields(record.fields, &format!("{place}.fields"), &mut problems.0);
-        records.insert(name, Record { fields, crud, readers });
+        records.insert(name, check_record(record, &place, &names, problems));
     }
     let mut flows = IndexMap::new();
     let mut taken = record_routes(&records);
     for (name, flow) in raw.flows {
         let place = format!("flows.{name}");
         name_ok(&name, &place, problems);
-        let flow = check_flow(flow, &place, &roles, &records, &mut taken, problems);
+        let flow = check_flow(flow, &place, &names, &records, &mut taken, problems);
         flows.insert(name, flow);
     }
-    Spec { name: raw.name, roles, signup, records, flows }
+    Spec { name: raw.name, roles, signup, grades, records, flows }
+}
+
+/// Who may be named where.
+struct Names<'a> {
+    roles: &'a [String],
+    grades: &'a [String],
+}
+
+impl Names<'_> {
+    fn taken(&self, name: &str) -> bool {
+        TAKEN.contains(&name) || (!self.grades.is_empty() && TAKEN_BY_ORGS.contains(&name))
+    }
+
+    /// Whether `of` says that something is of an organization.
+    fn of_org(&self, of: Option<&str>, place: &str, problems: &mut Problems) -> bool {
+        match of {
+            None => return false,
+            Some(ORG) if self.grades.is_empty() => {
+                problems.add(place, "`of: org` needs the grades of members, as in `orgs: [owner, member]`");
+            }
+            Some(ORG) => {}
+            Some(other) => problems.add(&format!("{place}.of"), format!("`{other}` is not `org`")),
+        }
+        true
+    }
+
+    /// `given`, each of which has to be a grade or a role.
+    fn known(&self, given: Vec<String>, of_org: bool, place: &str, problems: &mut Problems) -> Vec<String> {
+        let (what, known) = if of_org { ("grade", self.grades) } else { ("role", self.roles) };
+        for name in given.iter().filter(|name| !known.contains(name)) {
+            problems.add(place, no_such(what, name, known.iter()));
+        }
+        given
+    }
+}
+
+fn check_grades(grades: &[String], problems: &mut Problems) {
+    for (nth, grade) in grades.iter().enumerate() {
+        name_ok(grade, "orgs", problems);
+        if NOT_GRADES.contains(&grade.as_str()) {
+            problems.add("orgs", format!("`{grade}` has a meaning of its own; name this grade another way"));
+        }
+        if grades[..nth].contains(grade) {
+            problems.add("orgs", format!("`{grade}` is there twice"));
+        }
+    }
+}
+
+fn check_record(raw: RawRecord, place: &str, names: &Names, problems: &mut Problems) -> Record {
+    let of_org = names.of_org(raw.of.as_deref(), place, problems);
+    let crud = names.known(raw.crud.list(), of_org, &format!("{place}.crud"), problems);
+    let mut read = raw.read.list();
+    if !of_org {
+        read.retain(|who| who != "owner");
+    }
+    let readers = if read.iter().any(|who| who == "all") {
+        Readers::Everyone
+    } else {
+        let mut read = names.known(read, of_org, &format!("{place}.read"), problems);
+        if of_org {
+            // Nobody in particular owns it, so who writes it is named here to read it.
+            read.extend(crud.iter().cloned());
+        }
+        Readers::Roles(read)
+    };
+    for name in raw.fields.keys().filter(|name| PAGED.contains(&name.as_str())) {
+        problems.add(&format!("{place}.fields.{name}"), "lists are asked for with that word; take another name");
+    }
+    let fields = parse_fields(raw.fields, &format!("{place}.fields"), &mut problems.0);
+    Record { fields, of_org, crud, readers }
 }
 
 /// The routes records with `crud` take, so that no flow takes them too.
@@ -348,13 +433,14 @@ fn record_routes(records: &IndexMap<String, Record>) -> Vec<(String, String)> {
 fn check_flow(
     raw: RawFlow,
     place: &str,
-    roles: &[String],
+    names: &Names,
     records: &IndexMap<String, Record>,
     taken: &mut Vec<(String, String)>,
     problems: &mut Problems,
 ) -> Flow {
     let on = trigger(&raw.on, &format!("{place}.on"), problems);
-    let flow_roles = known_roles(raw.roles.list(), roles, &format!("{place}.as"), problems);
+    let of_org = names.of_org(raw.of.as_deref(), place, problems);
+    let flow_roles = names.known(raw.roles.list(), of_org, &format!("{place}.as"), problems);
     if let Trigger::Http { method, path } = &on {
         let route = (method.clone(), route_shape(path));
         if taken.contains(&route) {
@@ -362,7 +448,7 @@ fn check_flow(
         }
         taken.push(route);
         let first = path.split('/').nth(1).unwrap_or("");
-        if TAKEN.contains(&first) {
+        if names.taken(first) {
             problems.add(&format!("{place}.on"), format!("the API uses `/{first}` itself"));
         }
         if flow_roles.is_empty() {
@@ -385,19 +471,53 @@ fn check_flow(
                 problems.add(place, format!("`{what}` is for flows started over HTTP"));
             }
         }
+        check_event_org(&on, of_org, names, records, place, problems);
     }
     let about = raw.about.map(|about| {
         let any = about.strip_prefix("any ");
         About { record: any.unwrap_or(&about).trim().to_owned(), any: any.is_some() }
     });
-    if let Some(About { record, .. }) = &about
-        && !records.contains_key(record)
-    {
-        problems.add(&format!("{place}.about"), no_such("record", record, records.keys()));
+    if let Some(About { record, .. }) = &about {
+        match records.get(record) {
+            None => problems.add(&format!("{place}.about"), no_such("record", record, records.keys())),
+            Some(found) => same_org(found.of_org, of_org, record, place, problems),
+        }
     }
     let input = parse_fields(raw.input, &format!("{place}.input"), &mut problems.0);
-    let steps = check_steps(raw.steps, &format!("{place}.steps"), roles, problems);
-    Flow { on, roles: flow_roles, about, input, steps }
+    let steps = check_steps(raw.steps, &format!("{place}.steps"), names, of_org, problems);
+    Flow { on, of_org, roles: flow_roles, about, input, steps }
+}
+
+/// A flow and the record it is about are both of an organization, or neither is.
+fn same_org(record: bool, flow: bool, name: &str, place: &str, problems: &mut Problems) {
+    if record && !flow {
+        problems.add(place, format!("a `{name}` is of an organization, so this flow has to be `of: org` too"));
+    } else if flow && !record {
+        problems.add(place, format!("a `{name}` is not of an organization, so this flow cannot be `of: org`"));
+    }
+}
+
+/// A flow that no request starts finds its organization by the event.
+fn check_event_org(
+    on: &Trigger,
+    of_org: bool,
+    names: &Names,
+    records: &IndexMap<String, Record>,
+    place: &str,
+    problems: &mut Problems,
+) {
+    let Trigger::Event(event) = on else {
+        if of_org {
+            problems.add(place, "`every` starts one run for the whole app, so this flow cannot be `of: org`");
+        }
+        return;
+    };
+    let kind = event.split('.').next().unwrap_or(event);
+    if kind == ORG && !names.grades.is_empty() {
+        same_org(true, of_org, kind, place, problems);
+    } else if let Some(record) = records.get(kind) {
+        same_org(record.of_org, of_org, kind, place, problems);
+    }
 }
 
 /// `path` with every parameter named the same.
@@ -438,7 +558,8 @@ fn trigger(on: &str, place: &str, problems: &mut Problems) -> Trigger {
 fn check_steps(
     raw: IndexMap<String, Option<RawStep>>,
     place: &str,
-    roles: &[String],
+    names: &Names,
+    of_org: bool,
     problems: &mut Problems,
 ) -> Vec<Step> {
     if raw.is_empty() {
@@ -448,7 +569,7 @@ fn check_steps(
     for (name, step) in raw {
         let place = format!("{place}.{name}");
         name_ok(&name, &place, problems);
-        steps.push(check_step(name, step.unwrap_or_default(), &place, roles, problems));
+        steps.push(check_step(name, step.unwrap_or_default(), &place, names, of_org, problems));
     }
     for step in &steps {
         let place = format!("{place}.{}", step.name);
@@ -491,7 +612,7 @@ impl Step {
     }
 }
 
-fn check_step(name: String, raw: RawStep, place: &str, roles: &[String], problems: &mut Problems) -> Step {
+fn check_step(name: String, raw: RawStep, place: &str, names: &Names, of_org: bool, problems: &mut Problems) -> Step {
     let kinds = usize::from(raw.call) + usize::from(raw.wait.is_some()) + usize::from(raw.ask.is_some());
     if kinds > 1 {
         problems.add(place, "a step is one of `call`, `wait` and `ask`");
@@ -507,11 +628,11 @@ fn check_step(name: String, raw: RawStep, place: &str, roles: &[String], problem
         });
         Kind::Wait { signal, step: step.to_owned(), field: field.to_owned() }
     } else if let Some(role) = raw.ask {
-        if role == roles[0] {
+        if !of_org && role == names.roles[0] {
             let hint = "whoever signs up has this role: `ask: starter` asks who started the run";
             problems.add(&format!("{place}.ask"), hint);
         } else if role != STARTER {
-            known_roles(vec![role.clone()], roles, &format!("{place}.ask"), problems);
+            names.known(vec![role.clone()], of_org, &format!("{place}.ask"), problems);
         }
         Kind::Ask(role)
     } else if raw.call {
@@ -580,16 +701,7 @@ fn in_order(mut steps: Vec<Step>, place: &str, problems: &mut Problems) -> Vec<S
     ordered
 }
 
-fn known_roles(given: Vec<String>, roles: &[String], place: &str, problems: &mut Problems) -> Vec<String> {
-    for role in &given {
-        if !roles.contains(role) {
-            problems.add(place, no_such("role", role, roles.iter()));
-        }
-    }
-    given
-}
-
-fn no_such<'a>(what: &str, name: &str, known: impl Iterator<Item = &'a String>) -> String {
+pub(crate) fn no_such<'a>(what: &str, name: &str, known: impl Iterator<Item = &'a String>) -> String {
     let known = known.map(String::as_str).collect::<Vec<_>>().join(", ");
     let known = if known.is_empty() { "none".to_owned() } else { known };
     format!("no {what} `{name}` (there is: {known})")

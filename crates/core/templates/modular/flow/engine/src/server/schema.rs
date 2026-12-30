@@ -22,6 +22,10 @@ pub(super) fn typescript(spec: &Spec) -> String {
     let mut out = String::from("// Made from app.yaml by `boots check` and `boots dev`; do not edit.\n");
     let roles = spec.roles.iter().map(|role| format!("{role:?}")).collect::<Vec<_>>().join(" | ");
     let _ = writeln!(out, "\nexport type Role = {roles};");
+    if !spec.grades.is_empty() {
+        let grades = spec.grades.iter().map(|grade| format!("{grade:?}")).collect::<Vec<_>>().join(" | ");
+        let _ = writeln!(out, "\nexport type Grade = {grades};");
+    }
     for (name, record) in &spec.records {
         let _ = writeln!(out, "\nexport interface {} {{\n  id: string;\n  owner: string;", type_name(name));
         for (field, kind) in &record.fields {
@@ -124,6 +128,66 @@ fn run(status: &str, what: &str) -> Value {
     answers(status, what, named("Run"))
 }
 
+/// Adds `operation` as it is, or if it is `of_org` for the organization that
+/// `x-org` names and for the one in the path.
+fn add_for(add: &mut impl FnMut(&str, &str, Value), of_org: bool, method: &str, path: &str, mut operation: Value) {
+    if !of_org {
+        return add(method, path, operation);
+    }
+    let mut named = operation.clone();
+    let place =
+        |kind: &str, name: &str| json!({"name": name, "in": kind, "required": true, "schema": {"type": "string"}});
+    let put = |operation: &mut Value, place: Value| {
+        operation["parameters"].as_array_mut().into_iter().for_each(|all| all.insert(0, place.clone()));
+    };
+    put(&mut operation, place("header", "x-org"));
+    put(&mut named, place("path", "org"));
+    if let Some(id) = operation["operationId"].as_str() {
+        named["operationId"] = json!(format!("{id}_in_org"));
+    }
+    add(method, path, operation);
+    add(method, &format!("/orgs/{{org}}{path}"), named);
+}
+
+fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut Map<String, Value>) {
+    let text = json!({"type": "string"});
+    let grade = json!({"enum": spec.grades});
+    let of = |fields: Value| json!({"type": "object", "properties": fields});
+    let needs =
+        |name: &str, schema: &Value| json!({"type": "object", "required": [name], "properties": {name: schema}});
+    let count = json!({"type": "object", "additionalProperties": {"type": "integer"}});
+    // An admin has the grade `admin` in each.
+    schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "members": count, "grades": {"type": "array", "items": text}})));
+    schemas.insert("Member".to_owned(), of(json!({"id": text, "email": {"type": ["string", "null"]}, "grade": grade})));
+    schemas.insert(
+        "Invite".to_owned(),
+        of(json!({"id": text, "grade": grade, "until": {"type": "integer"}, "code": text})),
+    );
+    let page = |name: &str| {
+        of(json!({"items": {"type": "array", "items": named(name)}, "next": {"type": ["string", "null"]}}))
+    };
+    let (name, graded, code) = (needs("name", &text), needs("grade", &grade), needs("code", &text));
+    let (org, members, invites) = ("/orgs/{org}", "/orgs/{org}/members", "/orgs/{org}/invites");
+    let (member, invite) = ("/orgs/{org}/members/{id}", "/orgs/{org}/invites/{id}");
+    let all = [
+        ("get", "/orgs", "List my organizations", None, "200", page("Org")),
+        ("post", "/orgs", "Make an organization", Some(&name), "201", named("Org")),
+        ("get", org, "Read an organization", None, "200", named("Org")),
+        ("patch", org, "Rename an organization", Some(&name), "200", named("Org")),
+        ("get", members, "List its members", None, "200", page("Member")),
+        ("patch", member, "Change the grade of a member", Some(&graded), "200", named("Member")),
+        ("delete", member, "Take a member out, or leave", None, "204", Value::Null),
+        ("get", invites, "List its invitations", None, "200", page("Invite")),
+        ("post", invites, "Make an invitation, whose `code` is told once", Some(&graded), "201", named("Invite")),
+        ("delete", invite, "Take an invitation back", None, "204", Value::Null),
+        ("post", "/join", "Join with the code of an invitation", Some(&code), "201", named("Org")),
+    ];
+    for (method, path, summary, input, status, schema) in all {
+        let input: Option<&Value> = input;
+        add(method, path, operation(summary, path, input.cloned(), answers(status, "done", schema)));
+    }
+}
+
 fn record_paths(spec: &Spec, add: &mut impl FnMut(&str, &str, Value), schemas: &mut Map<String, Value>) {
     for (name, record) in &spec.records {
         let is = type_name(name);
@@ -135,27 +199,50 @@ fn record_paths(spec: &Spec, add: &mut impl FnMut(&str, &str, Value), schemas: &
         let page = json!({"type": "object", "properties": {"items": {"type": "array", "items": named(&is)}, "next": {"type": ["string", "null"]}}});
         let mut list = operation(&format!("List {name}, newest first"), &all, None, answers("200", "a page", page));
         let query = |name: &str, kind: &str| json!({"name": name, "in": "query", "schema": {"type": kind}});
-        let paged = [query("before", "string"), query("limit", "integer"), query("mine", "boolean")];
+        let mut paged = vec![query("before", "string"), query("limit", "integer")];
+        if !record.of_org {
+            paged.push(query("mine", "boolean"));
+        }
         let by = record
             .fields
             .iter()
             .filter(|(name, field)| field.kind.is_asked() && !paged.iter().any(|one| one["name"] == **name));
         let by = by.map(|(name, field)| json!({"name": name, "in": "query", "schema": field.kind.schema()}));
         list["parameters"] = Value::Array(paged.iter().cloned().chain(by).collect());
-        add("get", &all, list);
-        add("get", &one, operation(&format!("Read a {name}"), &one, None, answers("200", "the record", named(&is))));
+        add_for(add, record.of_org, "get", &all, list);
+        add_for(
+            add,
+            record.of_org,
+            "get",
+            &one,
+            operation(&format!("Read a {name}"), &one, None, answers("200", "the record", named(&is))),
+        );
         if record.crud.is_empty() {
             continue;
         }
         let made = answers("201", "the record", named(&is));
-        add("post", &all, operation(&format!("Create a {name}"), &all, Some(object(&record.fields, true, true)), made));
+        add_for(
+            add,
+            record.of_org,
+            "post",
+            &all,
+            operation(&format!("Create a {name}"), &all, Some(object(&record.fields, true, true)), made),
+        );
         let changed = answers("200", "the record", named(&is));
-        add(
+        add_for(
+            add,
+            record.of_org,
             "patch",
             &one,
             operation(&format!("Change a {name}"), &one, Some(object(&record.fields, true, false)), changed),
         );
-        add("delete", &one, operation(&format!("Delete a {name}"), &one, None, answers("204", "gone", Value::Null)));
+        add_for(
+            add,
+            record.of_org,
+            "delete",
+            &one,
+            operation(&format!("Delete a {name}"), &one, None, answers("204", "gone", Value::Null)),
+        );
     }
 }
 
@@ -172,7 +259,7 @@ fn flow_paths(spec: &Spec, add: &mut impl FnMut(&str, &str, Value)) {
         operation["operationId"] = json!(name);
         let key = json!({"name": "Idempotency-Key", "in": "header", "schema": {"type": "string"}});
         operation["parameters"].as_array_mut().into_iter().for_each(|all| all.push(key.clone()));
-        add(method, path, operation);
+        add_for(add, flow.of_org, method, path, operation);
     }
 }
 
@@ -207,6 +294,9 @@ pub(super) fn openapi(spec: &Spec) -> Value {
     let mut schemas = Map::new();
     record_paths(spec, &mut add, &mut schemas);
     flow_paths(spec, &mut add);
+    if !spec.grades.is_empty() {
+        org_paths(&mut add, spec, &mut schemas);
+    }
     let text = json!({"type": "string"});
     let account = json!({"type": "object", "properties": {"id": text, "email": text, "role": {"enum": spec.roles}, "blocked": {"type": "boolean"}}});
     schemas.insert(
