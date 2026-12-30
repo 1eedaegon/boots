@@ -36,6 +36,7 @@ fn render_workspace(root: &Path, config: &Workspace) -> Result<()> {
     let mut engine = TemplateEngine::new();
     engine.set("project_name", &config.name);
     engine.set("project_name_snake", &config.name.replace('-', "_"));
+    engine.set("app_identifier", &config.name.replace('-', ""));
     engine.set("modules", &member_list(&components, true));
     engine.set("default_members", &member_list(&components, false));
     engine.set("workspace_dependencies", &workspace_dependencies(config));

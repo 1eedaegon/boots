@@ -51,6 +51,7 @@ const HASHES_WAITING: usize = 64;
 pub(super) struct Account {
     pub email: String,
     pub role: String,
+    /// Its hash; empty if they only sign in with a provider.
     pub password: String,
     /// Tokens of an earlier epoch do not count any more.
     pub epoch: i64,
@@ -209,8 +210,8 @@ impl Auth {
         let device = given.device.filter(|device| account.as_ref().is_some_and(|account| self.knows(device, account)));
         let tries = device.map_or_else(|| email.clone(), |device| format!("{email} {device}"));
         self.count_try(&tries).await?;
-        // As long for an email without an account as for one with.
-        let hash = account.as_ref().map(|account| account.password.clone());
+        // As long for an email without an account or a password as for one with.
+        let hash = account.as_ref().map(|account| account.password.clone()).filter(|hash| !hash.is_empty());
         let right = self.matches(given.password, hash).await?;
         let account = account.filter(|_| right).ok_or_else(wrong)?;
         if account.blocked {

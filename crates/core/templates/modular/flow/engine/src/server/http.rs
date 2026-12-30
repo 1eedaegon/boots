@@ -19,7 +19,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use super::auth::{ACCOUNTS, Account, Auth, Change, Credentials, IN_ORG};
 use super::routes::{Given, Routes};
-use super::{keys, letters, orgs, records, runs, schema};
+use super::sso::SignIns;
+use super::{keys, letters, orgs, records, runs, schema, sso};
 use crate::access::Caller;
 use crate::app::{Incoming, Reads, Signal, Signed, WebhookEvent};
 use crate::engine::{Engine, Fallible, Fault, NO_ORG};
@@ -37,6 +38,8 @@ const NATIVE_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost"
 pub(super) struct Api {
     pub engine: Arc<Engine>,
     pub auth: Arc<Auth>,
+    /// The providers to sign in with, if any can be.
+    pub sign_ins: Option<Arc<SignIns>>,
     hooks: HashMap<String, (Signed, Reads)>,
     /// How many runs each account watches.
     pub watching: Mutex<HashMap<String, usize>>,
@@ -81,6 +84,7 @@ impl IntoResponse for Fault {
 pub(super) fn router(
     engine: Arc<Engine>,
     auth: Arc<Auth>,
+    sign_ins: Option<Arc<SignIns>>,
     hooks: HashMap<String, (Signed, Reads)>,
     own: Router,
 ) -> Router {
@@ -89,7 +93,7 @@ pub(super) fn router(
         .merge(routes(&engine.spec).router)
         .route("/api/{*rest}", axum::routing::any(|| async { Fault::new(404, "there is nothing here") }))
         .layer(DefaultBodyLimit::max(LARGEST_BODY))
-        .with_state(Arc::new(Api { engine, auth, hooks, watching: Mutex::default() }));
+        .with_state(Arc::new(Api { engine, auth, sign_ins, hooks, watching: Mutex::default() }));
     let router = match super::var("WEB_DIR") {
         Some(web) => {
             let page = ServeFile::new(format!("{web}/index.html"));
@@ -116,7 +120,7 @@ pub(super) fn routes(spec: &Spec) -> Routes {
         .add("GET", "/events", events)
         .add("POST", "/signals", signal)
         .add_large("POST", "/hooks/{name}", LARGEST_HOOK, hook);
-    routes = keys::routes(runs::routes(letters::routes(routes), orgs), orgs);
+    routes = keys::routes(runs::routes(sso::routes(letters::routes(routes)), orgs), orgs);
     if orgs {
         routes = orgs::routes(routes);
     }

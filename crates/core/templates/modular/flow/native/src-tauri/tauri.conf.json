@@ -15,6 +15,12 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' ipc: http://ipc.localhost http: https:; object-src 'none'"
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["{{app_identifier}}"] },
+      "mobile": [{ "scheme": ["{{app_identifier}}"], "appLink": false }]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

@@ -24,6 +24,7 @@ mod run;
 #[cfg(feature = "server")]
 mod server;
 mod spec;
+mod sso;
 mod steps;
 mod store;
 mod tx;
@@ -35,6 +36,7 @@ pub use engine::{Engine, Fault};
 pub use letter::Letter;
 pub use mail::{Mail, Mailer};
 pub use serde_json::{Value, json};
+pub use sso::Sso;
 pub use store::{Memory, Store};
 
 #[cfg(feature = "server")]

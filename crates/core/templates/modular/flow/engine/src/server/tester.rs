@@ -16,8 +16,10 @@ use tower::ServiceExt;
 use super::auth::{Account, Auth, IN_ORG};
 use super::http;
 use super::letters::{self, Letters};
+use super::oidc::Identity;
 use super::postgres::Postgres;
 use super::signer::Signer;
+use super::sso::SignIns;
 use crate::app::{App, Signal, WebhookEvent};
 use crate::engine::Engine;
 use crate::mail::{Mail, Mailer};
@@ -83,11 +85,13 @@ impl Tester {
         let signer = Signer::new(b"only for tests");
         let letters = Letters { signer: signer.clone(), url: TEST_URL.to_owned(), words: app.words() };
         let app = letters::with(app, letters);
+        let sign_ins = SignIns::new(&app, TEST_URL, |_| Ok(Some(("test".to_owned(), "a secret".to_owned()))));
+        let sign_ins = sign_ins.unwrap_or_else(|problem| panic!("{problem}")).map(Arc::new);
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).unwrap_or_else(|problems| panic!("{}", super::told(problems)));
         engine.hurried.store(true, Ordering::SeqCst);
         let auth = Arc::new(Auth::new(Arc::clone(&engine), signer, true));
-        let router = http::router(Arc::clone(&engine), Arc::clone(&auth), hooks, Router::new());
+        let router = http::router(Arc::clone(&engine), Arc::clone(&auth), sign_ins, hooks, Router::new());
         Self { engine, auth, router, mails }
     }
 
@@ -106,6 +110,16 @@ impl Tester {
         let account = Account { confirmed: true, ..Account::new(email, String::new(), role) };
         let opened = self.auth.open_as(&account, false).await;
         let id = opened.unwrap_or_else(|fault| panic!("{}", fault.message));
+        self.signed_in(&id, &account)
+    }
+
+    /// Whoever signs in with a provider that says that `email` is theirs. Panics if they may not.
+    pub async fn sso(&self, email: &str) -> Client {
+        let (issuer, subject) = ("https://sso.test".to_owned(), email.to_owned());
+        let found = self.auth.account_of(&Identity { issuer, subject, email: Some(email.to_owned()) }).await;
+        let found = found.unwrap_or_else(|fault| panic!("{}", fault.message));
+        let (id, account) = found.unwrap_or_else(|refused| panic!("{email}: {refused:?}"));
+        self.engine.quiet().await;
         self.signed_in(&id, &account)
     }
 

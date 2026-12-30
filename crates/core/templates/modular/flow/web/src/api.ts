@@ -1,5 +1,6 @@
 // The app's API, typed by schema.ts. AGENTS.md says how to use it.
-import { isTauri } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen as hear } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { routes, type Flows, type Records, type Role } from './schema'
@@ -17,6 +18,11 @@ export interface Account {
   blocked: boolean
   /** Whether they showed that mail to `email` reaches them. */
   confirmed: boolean
+}
+
+export interface Provider {
+  name: string
+  label: string
 }
 
 export interface Org {
@@ -106,11 +112,11 @@ interface Session {
 const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
 
 /**
- * What a link in a mail brought, such as `#reset=...`. It is taken out of the address, which people share, and
- * used once.
+ * What a link in a mail or a provider brought, such as `#reset=...`. It is taken out of the address, which people
+ * share, and used once.
  */
 const brought = new URLSearchParams(location.hash.slice(1))
-const LINKS = ['reset', 'confirm', 'invite'] as const
+const LINKS = ['reset', 'confirm', 'invite', 'sso', 'sso-error'] as const
 type Link = (typeof LINKS)[number]
 const links = new Map(LINKS.flatMap((name) => (brought.get(name) ? [[name, brought.get(name)!] as const] : [])))
 if (links.size > 0) history.replaceState(history.state, '', location.pathname + location.search)
@@ -132,6 +138,39 @@ async function confirmLinked() {
   links.delete('confirm')
   const account = await call<Account>('POST', '/me/confirm', { token }).catch(() => null)
   if (account && session?.account.id === account.id) setSession({ ...session, account })
+}
+
+/** What the server gave when signing in with a provider began. Without it, what comes back is of no use. */
+const SSO_SECRET = 'sso'
+
+/** Signs in with what the browser came back with from a provider. */
+async function finishSso() {
+  const [token, secret] = [links.get('sso'), localStorage.getItem(SSO_SECRET)]
+  if (!token) return
+  links.delete('sso')
+  try {
+    // Someone else's link signs nobody in, and does not end a sign-in that goes on.
+    if (!secret) return
+    signedIn(await call('POST', '/sso', { token, secret }))
+    localStorage.removeItem(SSO_SECRET)
+  } catch {
+    links.set('sso-error', 'failed')
+    tell()
+  }
+}
+
+/** Takes the addresses that open an installed app: `com.example.app://sso?sso=...` or `https://example.com/open#sso=...`. */
+async function takeAppLinks() {
+  const take = (addresses: string[] | null) => {
+    for (const address of addresses ?? []) {
+      const given = new URLSearchParams(address.split(/[?#]/).pop())
+      for (const name of ['sso', 'sso-error'] as const) if (given.get(name)) links.set(name, given.get(name)!)
+    }
+    tell()
+    void finishSso()
+  }
+  await hear<string[]>('deep-link://new-url', ({ payload }) => take(payload))
+  take(await invoke<string[] | null>('plugin:deep-link|get_current'))
 }
 
 function signedIn({ device, ...next }: Session & { device: string }) {
@@ -230,6 +269,15 @@ export const api = {
   newPassword: async (old: string, password: string) =>
     signedIn(await call('POST', '/password', { old, new: password })),
 
+  /** The providers to sign in with, such as Google. */
+  providers: () => call<{ items: Provider[] }>('GET', '/sso'),
+  /** Goes to the page of a provider. The app is signed in when the browser comes back. */
+  signInWith: async (provider: string) => {
+    const { url, secret } = await call<{ url: string; secret: string }>('POST', `/sso/${provider}`, { app: isTauri() })
+    localStorage.setItem(SSO_SECRET, secret)
+    await openPage(url)
+  },
+
   /** Mails a link that sets a new password, if the email has an account. */
   forgotPassword: (email: string) => call<void>('POST', '/password/forgot', { email }),
   /** Sets one with the token of that link, and signs in. */
@@ -313,6 +361,9 @@ export const api = {
 }
 
 void confirmLinked()
+void finishSso()
+// An app made before there were such links does not take them.
+if (isTauri()) void takeAppLinks().catch(() => undefined)
 
 /** Goes to a web page outside the app, such as one to pay at: in the browser if this is a desktop or mobile app. */
 export async function openPage(url: string) {

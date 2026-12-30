@@ -16,7 +16,7 @@ pub(crate) const CALL_TIMEOUT_MS: i64 = 60_000;
 /// How many times a `call` step is tried again unless it says otherwise.
 const CALL_RETRIES: u32 = 3;
 /// Names the API keeps for itself under `/api`.
-const TAKEN: [&str; 13] = [
+const TAKEN: [&str; 14] = [
     "accounts",
     "api-keys",
     "events",
@@ -29,6 +29,7 @@ const TAKEN: [&str; 13] = [
     "runs",
     "signals",
     "signup",
+    "sso",
     "tasks",
 ];
 /// How a step that waits comes out when nobody answers in time.

@@ -310,6 +310,34 @@ pub(super) fn openapi(spec: &Spec) -> Value {
             names.iter().map(|name| ((*name).to_owned(), json!({"type": "string"}))).collect();
         json!({"type": "object", "required": names, "properties": fields})
     };
+    let page = json!({"type": "object", "required": ["url", "secret"], "properties": {
+        "url": {"type": "string", "description": "the page of the provider to open"},
+        "secret": {"type": "string", "description": "to be kept, and sent with the token that the browser comes back with"},
+    }});
+    let offered =
+        json!({"type": "object", "properties": {"items": {"type": "array", "items": of(&["name", "label"])}}});
+    let from = json!({"type": "object", "properties": {"app": {"type": "boolean", "description": "true from a desktop or mobile app"}}});
+    for (method, path, summary, input, answers) in [
+        ("get", "/sso", "List the providers to sign in with", None, answers("200", "the providers", offered)),
+        (
+            "post",
+            "/sso/{provider}",
+            "Begin to sign in with a provider",
+            Some(from),
+            answers("200", "where to go on", page),
+        ),
+        (
+            "post",
+            "/sso",
+            "Sign in with the token that the browser came back with",
+            Some(of(&["token", "secret"])),
+            answers("200", "signed in", named("SignedIn")),
+        ),
+    ] {
+        let mut operation = operation(summary, path, input, answers);
+        operation["security"] = json!([]);
+        add(method, path, operation);
+    }
     let mailed = "a link is on its way; for /password/forgot, if the email has an account";
     for (path, summary, input, answer, signed_in) in [
         (

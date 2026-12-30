@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # HTTP, sign-in, PostgreSQL and the tester. Handlers need none of it.
-server = ["dep:argon2", "dep:axum", "dep:base64", "dep:hmac", "dep:lettre", "dep:sha2", "dep:sqlx", "dep:tower", "dep:tower-http", "tokio/net", "tokio/signal"]
+server = ["dep:argon2", "dep:axum", "dep:base64", "dep:hmac", "dep:jsonwebtoken", "dep:lettre", "dep:reqwest", "dep:sha2", "dep:sqlx", "dep:tower", "dep:tower-http", "dep:url", "tokio/net", "tokio/signal"]
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -22,12 +22,16 @@ argon2 = { version = "0.6", optional = true }
 axum = { version = "0.8", optional = true }
 base64 = { version = "0.23", optional = true }
 hmac = { version = "0.13", optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
 lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "builder", "pool", "smtp-transport", "tokio1-rustls", "webpki-roots"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 sha2 = { version = "0.11", optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.7", features = ["cors", "fs"], optional = true }
+url = { version = "2", optional = true }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false }
 flow = { path = ".", features = ["server"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

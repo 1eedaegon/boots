@@ -25,9 +25,18 @@ Parameters:
     Type: String
     Default: ""
     Description: The address of the app, which links in mail begin with
+  GoogleClientId:
+    Type: String
+    Default: ""
+    Description: To sign in with Google, the id of the app there; it takes the secret as well
+  GoogleClientSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
 Conditions:
   HasAdmin: !Not [!Equals [!Ref Admin, ""]]
   HasMail: !Not [!Equals [!Ref SmtpUrl, ""]]
+  HasGoogle: !And [!Not [!Equals [!Ref GoogleClientId, ""]], !Not [!Equals [!Ref GoogleClientSecret, ""]]]
 Resources:
   TokenKey:
     Type: AWS::SecretsManager::Secret
@@ -51,6 +60,11 @@ Resources:
     Condition: HasMail
     Properties:
       SecretString: !Ref SmtpUrl
+  GoogleSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasGoogle
+    Properties:
+      SecretString: !Ref GoogleClientSecret
 
   ServerGroup:
     Type: AWS::EC2::SecurityGroup
@@ -108,6 +122,7 @@ Resources:
                   - !Ref DatabasePassword
                   - !If [HasAdmin, !Ref AdminLogin, !Ref AWS::NoValue]
                   - !If [HasMail, !Ref MailServer, !Ref AWS::NoValue]
+                  - !If [HasGoogle, !Ref GoogleSecret, !Ref AWS::NoValue]
   # What lets Express Mode make the load balancer, its certificate and the scaling.
   InfrastructureRole:
     Type: AWS::IAM::Role
@@ -141,11 +156,13 @@ Resources:
             Value: !Sub postgres://app@${Database.Endpoint.Address}:${Database.Endpoint.Port}/app?sslmode=require
           - !If [HasMail, { Name: MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
           - { Name: APP_URL, Value: !Ref AppUrl }
+          - !If [HasGoogle, { Name: SSO_GOOGLE_ID, Value: !Ref GoogleClientId }, !Ref AWS::NoValue]
         Secrets:
           - { Name: PGPASSWORD, ValueFrom: !Ref DatabasePassword }
           - { Name: APP_TOKEN_KEY, ValueFrom: !Ref TokenKey }
           - !If [HasAdmin, { Name: APP_ADMIN, ValueFrom: !Ref AdminLogin }, !Ref AWS::NoValue]
           - !If [HasMail, { Name: SMTP_URL, ValueFrom: !Ref MailServer }, !Ref AWS::NoValue]
+          - !If [HasGoogle, { Name: SSO_GOOGLE_SECRET, ValueFrom: !Ref GoogleSecret }, !Ref AWS::NoValue]
 Outputs:
   Address:
     Value: !GetAtt Server.Endpoint
