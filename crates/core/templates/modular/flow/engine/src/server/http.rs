@@ -18,6 +18,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use super::auth::{ACCOUNTS, Account, Auth, Change, Credentials, IN_ORG};
+use super::requests::{REQUEST_ID, Ready, has_ready, watched};
 use super::routes::{Given, Routes};
 use super::sso::SignIns;
 use super::{keys, letters, orgs, records, runs, schema, sso};
@@ -43,6 +44,7 @@ pub(super) struct Api {
     hooks: HashMap<String, (Signed, Reads)>,
     /// How many runs each account watches.
     pub watching: Mutex<HashMap<String, usize>>,
+    ready: Ready,
 }
 
 pub(super) type Shared = State<Arc<Api>>;
@@ -74,7 +76,7 @@ impl IntoResponse for Fault {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if self.status == 500 {
-            eprintln!("{}", self.message);
+            tracing::error!(error = self.message, "something went wrong");
             return (status, Json(json!({"error": "something went wrong"}))).into_response();
         }
         (status, Json(json!({"error": self.message}))).into_response()
@@ -88,12 +90,22 @@ pub(super) fn router(
     hooks: HashMap<String, (Signed, Reads)>,
     own: Router,
 ) -> Router {
-    let router = Router::new()
+    let watching = Arc::clone(&engine);
+    let ready = async |State(api): Shared| api.ready.answer(&api.engine).await;
+    let router = if has_ready(&own) { Router::new() } else { Router::new().route("/ready", get(ready)) };
+    let router = router
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .merge(routes(&engine.spec).router)
         .route("/api/{*rest}", axum::routing::any(|| async { Fault::new(404, "there is nothing here") }))
         .layer(DefaultBodyLimit::max(LARGEST_BODY))
-        .with_state(Arc::new(Api { engine, auth, sign_ins, hooks, watching: Mutex::default() }));
+        .with_state(Arc::new(Api {
+            engine,
+            auth,
+            sign_ins,
+            hooks,
+            watching: Mutex::default(),
+            ready: Ready::default(),
+        }));
     let router = match super::var("WEB_DIR") {
         Some(web) => {
             let page = ServeFile::new(format!("{web}/index.html"));
@@ -101,7 +113,8 @@ pub(super) fn router(
         }
         None => router,
     };
-    router.merge(own).layer(axum::middleware::map_response(guarded)).layer(cors())
+    let router = router.merge(own).layer(axum::middleware::map_response(guarded)).layer(cors());
+    router.layer(axum::middleware::from_fn_with_state(watching, watched))
 }
 
 /// Every route under `/api`.
@@ -163,6 +176,7 @@ fn cors() -> CorsLayer {
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static(IN_ORG),
         ])
+        .expose_headers([HeaderName::from_static(REQUEST_ID)])
         .max_age(Duration::from_secs(3_600))
 }
 
@@ -308,7 +322,7 @@ async fn hook(State(api): Shared, headers: HeaderMap, Path(name): Path<String>, 
 pub(super) async fn receive(engine: &Arc<Engine>, hook: &str, event: &WebhookEvent) -> Fallible<()> {
     let on = Trigger::Event(event.name.clone());
     if !engine.spec.flows.values().any(|flow| flow.on == on) {
-        eprintln!("webhook {hook}: no flow is on `{}`", event.name);
+        tracing::warn!(hook, event = event.name, "no flow is on the event of a webhook");
         return Err(Fault::new(404, format!("no flow is on `{}`", event.name)));
     }
     if event.about.is_empty() {

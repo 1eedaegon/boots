@@ -15,7 +15,8 @@ use crate::tx::{Author, Tx};
 
 /// Notes that nobody knows how `step` stands, which a person must see to.
 pub(crate) fn stuck(run_id: &str, run: &mut Run, step: &Step, tx: &mut Tx) {
-    eprintln!("run {run_id}: `{}` needs a person to look at it", step.name);
+    let (flow, org) = (&run.flow, run.org());
+    tracing::error!(run = run_id, flow, step = step.name, org, "needs a person to look at it");
     let author = run.author(run_id);
     let data = json!({"flow": run.flow, "step": step.name});
     tx.tell("run.stuck".to_owned(), &Key::new("run", run_id), data, &author);
@@ -217,7 +218,8 @@ pub(crate) fn end(run: &mut Run, step: &Step, reply: Reply) {
 /// `run` with `step` failed, and what was done before it to be undone.
 pub(crate) fn fail(run_id: &str, mut run: Run, step: &Step, error: Error, tx: &mut Tx) -> Run {
     if !error.refused {
-        eprintln!("flow {}: `{}` failed: {}", run.flow, step.name, error.message);
+        let (flow, org) = (&run.flow, run.org());
+        tracing::error!(run = run_id, flow, step = step.name, org, error = error.message, "a step failed");
     }
     if let Some(at) = run.steps.get_mut(&step.name) {
         *at = StepRun { state: StepState::Failed, attempt: at.attempt, ..StepRun::default() };

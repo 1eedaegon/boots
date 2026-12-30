@@ -10,12 +10,16 @@ mod connections_tests;
 mod http;
 mod keys;
 mod letters;
+mod logs;
 mod oidc;
 mod orgs;
 mod postgres;
 #[cfg(test)]
 mod race_tests;
 mod records;
+mod requests;
+#[cfg(test)]
+mod requests_tests;
 mod routes;
 mod runs;
 mod schema;
@@ -151,6 +155,10 @@ fn write(file: &[&str], text: String) -> Outcome<()> {
     std::fs::write(file, text).map_err(|error| format!("{file}: {error}"))
 }
 
+fn address_in(name: &str, text: &str) -> Outcome<SocketAddr> {
+    text.parse().map_err(|_| format!("{name}: `{text}` is not an address such as 0.0.0.0:8080"))
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
@@ -158,9 +166,9 @@ fn var(name: &str) -> Option<String> {
 fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Outcome<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async {
+        let logs = logs::start(&app.name())?;
         let address = var("BIND_ADDRESS").unwrap_or_else(|| "127.0.0.1:8080".to_owned());
-        let address: SocketAddr =
-            address.parse().map_err(|_| format!("BIND_ADDRESS: `{address}` is not an address such as 0.0.0.0:8080"))?;
+        let address = address_in("BIND_ADDRESS", &address)?;
         if !works && !var("DATABASE_URL").is_some_and(|url| url.starts_with("postgres")) {
             return Err("`answer` leaves the work to a process that runs `serve` over the same PostgreSQL: \
                         set DATABASE_URL to it"
@@ -187,7 +195,14 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
         let own = routes(Server(Arc::clone(&auth)));
         let router = http::router(Arc::clone(&engine), auth, sign_ins, hooks, own);
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address}: {error}"))?;
-        eprintln!("listening on http://{address}");
+        tracing::info!("listening on http://{address}");
+        if let Some(address) = var("METRICS_ADDRESS") {
+            let address = address_in("METRICS_ADDRESS", &address)?;
+            let listener =
+                tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address}: {error}"))?;
+            tracing::info!("metrics on http://{address}/metrics");
+            tokio::spawn(axum::serve(listener, requests::metrics(Arc::clone(&engine))).into_future());
+        }
         if works {
             tokio::spawn(look_after(Arc::clone(&engine), file.clone()));
         }
@@ -208,6 +223,7 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
             engine.quiet().await;
         };
         let _ = tokio::time::timeout(LAST_WORDS, last).await;
+        logs.end();
         file.map_or(Ok(()), |file| file.save())
     })
 }
@@ -217,7 +233,7 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
 fn with_letters(app: App, signer: &Signer, url: Option<String>) -> (App, bool) {
     let Some(url) = url else {
         if app.mailer.is_some() {
-            eprintln!("APP_URL is not set: no mail is sent to reset passwords, confirm addresses or invite");
+            tracing::warn!("APP_URL is not set: no mail is sent to reset passwords, confirm addresses or invite");
         }
         return (app, false);
     };
@@ -254,10 +270,10 @@ async fn look_after(engine: Arc<Engine>, file: Option<Kept>) {
     loop {
         tokio::time::sleep(SWEEP).await;
         if let Err(fault) = engine.sweep().await {
-            eprintln!("the due runs were not looked at: {}", fault.message);
+            tracing::error!(error = fault.message, "the due runs were not looked at");
         }
         if let Some(Err(error)) = file.as_ref().map(Kept::save) {
-            eprintln!("{error}");
+            tracing::error!(error, "the file was not written");
         }
     }
 }
@@ -295,7 +311,7 @@ impl Kept {
 /// The store that `DATABASE_URL` names.
 async fn store() -> Outcome<(Arc<dyn Store>, Option<Kept>)> {
     let Some(url) = var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL is not set: everything is kept in memory, and gone when this stops");
+        tracing::warn!("DATABASE_URL is not set: everything is kept in memory, and gone when this stops");
         return Ok((Arc::new(Memory::default()), None));
     };
     if let Some(path) = url.strip_prefix("file:") {

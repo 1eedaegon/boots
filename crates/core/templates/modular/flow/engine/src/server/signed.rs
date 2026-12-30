@@ -33,7 +33,7 @@ impl Signed {
     /// may be several, separated by spaces, while one takes over from another.
     pub(super) fn check(&self, headers: &HeaderMap, body: &[u8], now_ms: i64) -> Fallible<()> {
         let secrets = super::var(self.variable()).ok_or_else(|| {
-            eprintln!("{} is not set, so nothing signed with it is taken", self.variable());
+            tracing::error!("{} is not set, so nothing signed with it is taken", self.variable());
             Fault::new(503, "this is not set up")
         })?;
         self.check_with(&secrets, headers, body, now_ms)

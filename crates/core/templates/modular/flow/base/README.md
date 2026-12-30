@@ -35,6 +35,10 @@ and the new version changes it too, nothing is written; `--force` replaces it an
 | `SSO_GOOGLE_ID`, `SSO_GOOGLE_SECRET` | to sign in with Google: the client id and secret of a web application made in the Google Cloud console, with `<APP_URL>/api/sso/google/callback` as its redirect URI |
 | `DATABASE_CONNECTIONS` | how many connections to PostgreSQL a server opens at most: 10 |
 | `BIND_ADDRESS` | `127.0.0.1:8080` |
+| `RUST_LOG` | what is logged: `info`, or such as `warn,flow=debug`. `debug` and `trace` of a library may show what was sent |
+| `LOG_FORMAT` | `json` for one object a line; `text` if unset |
+| `METRICS_ADDRESS` | serves `/metrics` for Prometheus there, such as `0.0.0.0:9090`. Anyone who reaches it can read it, so keep it from the internet. Not served if unset |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | sends traces to an OpenTelemetry collector over HTTP. The server has to be built for it: see `AGENTS.md` |
 | `WEB_DIR` | serves a web build next to the API; the image sets it |
 
 `boots dev` reads them from `.env.local`.
@@ -51,6 +55,9 @@ and the new version changes it too, nothing is written; `--force` replaces it an
 
 When a step is left half done and nobody can tell how it stands, the event `run.stuck` says so: look for it at
 `/api/events`, or start a flow `on: run.stuck`.
+
+`/health` answers as long as the server runs, `/ready` only while its database answers (503 if not). Restart by the first, send
+requests by the second.
 
 Many servers may run over one database. Put them behind a proxy that ends TLS and limits requests by address.
 

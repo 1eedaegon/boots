@@ -42,6 +42,9 @@ impl Engine {
         if !current(&run, &launch) {
             return Ok(());
         }
+        if launch.attempt > 1 {
+            self.meter.retries.with_label_values(&[&run.flow, &step.name]).inc();
+        }
         let tx = Arc::new(Mutex::new(tx));
         let timeout = Duration::from_millis(u64::try_from(step.timeout_ms.unwrap_or_default()).unwrap_or(0));
         let work = self.handle(&launch.run_id, &run, &step, launch.undo, launch.attempt, &tx, false);
@@ -51,7 +54,8 @@ impl Engine {
         };
         let answer = answer.unwrap_or_else(|_| Err(Error { message: "it took too long".to_owned(), refused: false }));
         if let Err(error) = &answer {
-            eprintln!("run {}: `{}` attempt {}: {}", launch.run_id, step.name, launch.attempt, error.message);
+            let (run_id, flow, org, attempt) = (&launch.run_id, &run.flow, run.org(), launch.attempt);
+            tracing::warn!(run = run_id, flow, step = step.name, org, attempt, error = error.message, "a call failed");
         }
         self.answered(&launch, &step, answer).await
     }
@@ -62,7 +66,7 @@ impl Engine {
         loop {
             tokio::time::sleep(HOLD_AGAIN).await;
             if let Err(fault) = self.held(launch).await {
-                eprintln!("run {}: `{}` was not held: {}", launch.run_id, launch.step, fault.message);
+                tracing::warn!(run = launch.run_id, step = launch.step, error = fault.message, "a call was not held");
             }
         }
     }
@@ -134,10 +138,8 @@ impl Engine {
             let met = tx.get(&place.key).await?.body.unwrap_or_default();
             if let Some(before) = met.get("told") {
                 if before["outcome"] != told["outcome"] {
-                    eprintln!(
-                        "signal {signal} about {reference}: ignored `{}`, it already came as `{}`",
-                        told["outcome"], before["outcome"]
-                    );
+                    let (came, now) = (before["outcome"].as_str(), told["outcome"].as_str());
+                    tracing::warn!(signal, reference, came, now, "ignored a signal that came before, otherwise");
                 }
                 return Ok(());
             }

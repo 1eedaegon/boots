@@ -200,7 +200,7 @@ impl Auth {
         let (nonce, verifier) = self.kept_back(&said);
         let asked = Asked { back: &sign_ins.back(name), nonce: &nonce, verifier: &verifier };
         let page = found.oidc.page(&found.provider, &state, &asked).await.map_err(|error| {
-            eprintln!("sign-in with {name}: {error}");
+            tracing::warn!(provider = name, error, "a sign-in did not begin");
             Fault::new(502, "the provider cannot be reached; try again later")
         })?;
         Ok(json!({"url": page, "secret": secret}))
@@ -251,7 +251,7 @@ impl Auth {
         let (nonce, verifier) = self.kept_back(said);
         let asked = Asked { back: &sign_ins.back(began.provider), nonce: &nonce, verifier: &verifier };
         found.oidc.identity(&found.provider, code, &asked).await.map_err(|error| {
-            eprintln!("sign-in with {}: {error}", began.provider);
+            tracing::warn!(provider = began.provider, error, "a sign-in failed");
             Refused::Failed
         })
     }
