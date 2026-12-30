@@ -72,7 +72,7 @@ pub fn dev(root: &Path, config: &Workspace, clients: Clients) -> Result<()> {
     Ok(())
 }
 
-fn ensure_flow(config: &Workspace, command: &str) -> Result<()> {
+pub(super) fn ensure_flow(config: &Workspace, command: &str) -> Result<()> {
     ensure!(
         config.flow,
         "boots {command} is for workspaces made with boots app or --server flow"
@@ -326,6 +326,13 @@ pub fn check(root: &Path, config: &Workspace) -> Result<()> {
     tested?;
     println!("ok ({:.1} s)", began.elapsed().as_secs_f32());
     Ok(())
+}
+
+/// Runs the engine's own tests, which `check` leaves out.
+pub(super) fn test_engine(root: &Path) -> Result<()> {
+    let mut command = Command::new("cargo");
+    command.args(["test", "-q", "-p", "flow"]).current_dir(root);
+    quiet("cargo test -p flow", command)
 }
 
 fn check_web(root: &Path) -> Result<()> {

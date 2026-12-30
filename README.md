@@ -46,6 +46,7 @@ cargo run -p my-app-api
 | --- | --- |
 | `boots dev --desktop` | Server, web and desktop app, rebuilt as files change |
 | `boots check` | What is wrong with a workspace of flows, if anything |
+| `boots upgrade` | Replaces the engine with the one in the installed boots, then runs `boots check` and the engine tests |
 | `boots doctor` | Disk usage by directory |
 | `boots status` | Targets and available build tools |
 | `boots plan --component api` | API build plan |

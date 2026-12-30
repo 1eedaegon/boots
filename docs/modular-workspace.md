@@ -29,7 +29,7 @@ The API binds to port 8080 by default. HTTP uses `/health` and `/publish`. The o
 | --- | --- |
 | `crates/core/app.yaml` | Records, roles and flows |
 | `crates/core/src/lib.rs` | A handler for each step |
-| `crates/flow` | The engine, owned by the project |
+| `crates/flow` | The engine, copied into the project. `boots upgrade` replaces it |
 | `apps/client/web` | The UI, which the desktop and mobile apps show too |
 | `AGENTS.md` | How to write all of this |
 

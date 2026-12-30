@@ -4,12 +4,14 @@ mod execute;
 mod flow;
 mod generate;
 mod plan;
+mod upgrade;
 
 pub use deploy::{Backend, Deployment, POSTGRES_VERSIONS, deploy};
 pub use dev::{Clients, check, dev};
 pub use execute::{build, test};
 pub use generate::generate;
 pub use plan::{Executor, Output, Profile, Request, show_plan, status};
+pub use upgrade::{Upgrade, upgrade};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

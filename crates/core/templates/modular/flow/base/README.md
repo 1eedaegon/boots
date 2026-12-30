@@ -8,6 +8,18 @@ boots check               # everything a change must pass, printing only what is
 
 What the app is stands in `crates/core/app.yaml`; `AGENTS.md` says how to write it.
 
+## Upgrading the engine
+
+```sh
+cargo install --locked boots
+boots upgrade --dry-run   # list the changes
+boots upgrade             # replace the engine, then run boots check and the engine tests
+```
+
+This replaces `crates/flow`, `AGENTS.md`, `api.ts` and `SignIn.tsx`. Commit your work first. If you edited one of these files
+and the new version changes it too, nothing is written; `--force` replaces it and keeps yours as `FILE.orig`. With `--no-test`, run
+`boots check && cargo test -p flow` yourself before you deploy.
+
 ## Settings
 
 | Variable | |
