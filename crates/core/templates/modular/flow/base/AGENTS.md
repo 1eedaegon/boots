@@ -216,8 +216,13 @@ With mail set up (`SMTP_URL`, `MAIL_FROM`, `APP_URL`), the app sends links on it
 - *Confirm the address*: sent at sign-up and by `api.sendConfirm()`. It works for whoever is signed in to that account, for a
   day. `account.confirmed` tells; nothing is closed to others unless you do it. An address of an account that is not
   confirmed may belong to someone else, so do not give access by it.
-- *Invitation*: `api.orgs.invite(org, grade, email)`, or `email` in `POST /api/orgs/{org}/invites`.
-- An address gets at most 3 of a kind in an hour, and an account mails at most 50 invitations in a day.
+- *Invitation*: `api.orgs.invite(org, grade, email)`, or `email` in `POST /api/orgs/{org}/invites`. Who invites by mail has to
+  confirm their own address first.
+- An address gets at most 3 of a kind in an hour, of invitations 3 per organization and 20 in a day; an account mails at most
+  50 invitations in a day.
+- A new password by mail also confirms the address. If it was not confirmed before, whoever signed up may be someone else, so
+  the API keys and invitations of the account end as well. That goes for accounts from before the app sent mail, too. The
+  organizations they are in stay: tell the person to look at who else is a member.
 - Words of your own: `App::new(..).letters(|to, letter, link| match letter { Letter::Reset => Mail::new(to, "...", format!("{link}")), .. })`.
 - Tests: `tester.link("ann@example.com", "reset")` is the token of the newest link, also of `"confirm"` and `"invite"`.
 
@@ -233,7 +238,7 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 - It is refused from the moment it is revoked or runs out, or whoever made it leaves the organization, may not manage it any more,
   is blocked or gets another role: they may still have a copy. It does not work again if that is undone; make a new one.
   Runs it started before go on.
-- A new password does not end keys. If someone else had the account, look through its keys and revoke them.
+- A new password does not end keys, except the first by mail for an address that was not confirmed (see "Accounts"). If someone else had the account, look through its keys and revoke them.
 - In the events, `by` is `key:<id>`. In a flow, `cx.by()` is who made it and `cx.api_key()` its id. For an `ask` of a role or
   grade, who made it does not count as someone else; an `ask: starter` is theirs to answer.
 - Tests: `ann.with_key(made.body["key"].as_str().unwrap())`.

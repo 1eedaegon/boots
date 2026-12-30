@@ -40,7 +40,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
         ("POST", "/signup" | "/login" | "/password/reset") => anyone(400),
         ("POST", "/password/forgot") => anyone(204),
         ("POST", "/me/confirm") => all(400),
-        ("POST", "/me/confirm/send") => all(204),
+        ("POST", "/me/confirm/send") => all(409),
         ("POST", "/logout") => all(204),
         ("POST", "/password") => all(403),
         ("GET", "/accounts" | "/events") | ("PATCH", "/accounts/{id}") => admin(200),

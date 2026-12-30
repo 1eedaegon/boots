@@ -9,6 +9,8 @@ mod keys;
 mod letters;
 mod orgs;
 mod postgres;
+#[cfg(test)]
+mod race_tests;
 mod records;
 mod routes;
 mod runs;

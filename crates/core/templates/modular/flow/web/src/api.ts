@@ -312,8 +312,6 @@ export const api = {
     call<Run>('POST', `/runs/${task.run}/${task.step}`, { outcome, data }),
 }
 
-// Whoever follows a link to set a new password does not need who was signed in here.
-if (links.has('reset')) setSession(null)
 void confirmLinked()
 
 /** Goes to a web page outside the app, such as one to pay at: in the browser if this is a desktop or mobile app. */
@@ -325,9 +323,9 @@ export async function openPage(url: string) {
   else location.assign(href)
 }
 
-/** The account signed in, or null. */
+/** The account signed in, or null. Also null while a link to set a new password was followed: `<SignIn />` has the form. */
 export function useAccount(): Account | null {
-  return useSyncExternalStore(listen, () => session)?.account ?? null
+  return useSyncExternalStore(listen, () => (links.has('reset') ? null : session?.account)) ?? null
 }
 
 /** The id of the organization that requests are for, or null. */

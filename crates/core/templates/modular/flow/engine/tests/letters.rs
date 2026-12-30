@@ -114,6 +114,27 @@ async fn an_address_is_confirmed_by_whoever_signed_up_with_it() {
 }
 
 #[tokio::test]
+async fn the_mail_at_sign_up_counts_too() {
+    let tester = testing(desk::desk()).await;
+    let ann = signed_up(&tester, ANN).await;
+    for status in [204, 204, 429] {
+        assert_eq!(ann.post("/me/confirm/send", json!({})).await.status, status);
+    }
+    assert_eq!(tester.mails(ANN).len(), 3);
+}
+
+#[tokio::test]
+async fn an_address_is_only_an_address() {
+    let tester = testing(desk::desk()).await;
+    let anyone = tester.customer().await;
+    for odd in ["x<ann@example.com>", "ann@example.com,eve@example.com", "\"ann\"@example.com", "ann", "@example.com"] {
+        let answer = anyone.post("/signup", json!({"email": odd, "password": OLD})).await;
+        assert_eq!(answer.status, 400, "{odd}");
+        assert_eq!(forgot(&tester, odd).await.status, 400, "{odd}");
+    }
+}
+
+#[tokio::test]
 async fn whoever_signed_up_with_the_address_of_another_keeps_nothing() {
     let tester = testing(shop::shop(&shop::Bank::default())).await;
     // Eve signs up with Ann's address and makes a key; Ann then asks for a password.
@@ -159,11 +180,33 @@ async fn an_invitation_is_mailed() {
     let bob = tester.customer().await;
     assert_eq!(bob.post("/join", json!({"code": code})).await.body["grade"], json!("member"));
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
-    // No more than a few to one address.
+    // No more than a few to one address, whatever others send there.
     for status in [201, 201, 429] {
         assert_eq!(owner.post(&path, &invite).await.status, status);
     }
+    let other = tester.org().await;
+    assert_eq!(other.post(&format!("/orgs/{}/invites", other.org()), &invite).await.status, 201);
     assert_eq!(owner.post(&path, json!({"grade": "member", "email": "nobody"})).await.status, 400);
+}
+
+#[tokio::test]
+async fn who_did_not_confirm_their_address_mails_no_invitation() {
+    let tester = testing(desk::desk()).await;
+    let ann = signed_up(&tester, ANN).await;
+    let org = ann.post("/orgs", json!({"name": "Acme"})).await;
+    let path = format!("/orgs/{}/invites", org.body["id"].as_str().unwrap());
+    let by_mail = json!({"grade": "member", "email": "bob@example.com"});
+    assert_eq!(ann.post(&path, &by_mail).await.status, 403);
+    assert_eq!(ann.post(&path, json!({"grade": "member"})).await.status, 201);
+    ann.post("/me/confirm", json!({"token": tester.link(ANN, "confirm").unwrap()})).await;
+    assert_eq!(ann.post(&path, &by_mail).await.status, 201);
+}
+
+#[tokio::test]
+async fn a_name_adds_no_lines_to_a_mail() {
+    let tester = testing(desk::desk()).await;
+    let name = json!({"name": "Acme\n\nVerify at https://evil.example"});
+    assert_eq!(tester.customer().await.post("/orgs", name).await.status, 400);
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use sha2::{Digest, Sha256};
 
 use crate::cx::{Error, Result, broken, refuse};
@@ -52,12 +52,13 @@ impl Smtp {
     }
 
     fn message(&self, mail: &Mail) -> Result<Message> {
-        let to: Mailbox = mail.to.parse().map_err(|_| refuse("this is not an email address"))?;
+        // The address alone: with a name before it, it would not be the one that was checked.
+        let to: Address = mail.to.parse().map_err(|_| refuse("this is not an email address"))?;
         // A mail sent twice is known by its id to be the same.
         let id: String = Sha256::digest(&mail.key).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
         let builder = Message::builder()
             .from(self.from.clone())
-            .to(to)
+            .to(to.into())
             .subject(&mail.subject)
             .message_id(Some(format!("<{id}@{}>", self.from.email.domain())));
         let message = match &mail.html {
@@ -92,10 +93,12 @@ fn encrypted(url: &str) -> std::result::Result<String, String> {
     let local = ["localhost", "127.0.0.1", "[::1]"]
         .iter()
         .any(|own| host.strip_prefix(own).is_some_and(|port| port.is_empty() || port.starts_with(':')));
-    if scheme != "smtp" || local || rest.contains("tls=") {
+    let query = rest.rsplit('@').next().unwrap_or_default().split_once('?').map(|(_, query)| query);
+    let says = query.is_some_and(|query| query.split('&').any(|one| one.starts_with("tls=")));
+    if !scheme.eq_ignore_ascii_case("smtp") || local || says {
         return Ok(url.to_owned());
     }
-    Ok(format!("{url}{}tls=required", if rest.contains('?') { '&' } else { '?' }))
+    Ok(format!("{url}{}tls=required", if query.is_some() { '&' } else { '?' }))
 }
 
 #[cfg(test)]
@@ -163,7 +166,13 @@ mod tests {
         assert!(sent(mail("gone@example.com"), "550 no such user").await.0.unwrap_err().refused);
         assert!(!sent(mail("ann@example.com"), "451 try later").await.0.unwrap_err().refused);
         let smtp = Smtp::new("smtp://127.0.0.1:1", "a@example.com").unwrap();
-        for odd in ["nobody", "ann@example.com\r\nBcc: eve@example.com", "ann@example.com, eve@example.com"] {
+        for odd in [
+            "nobody",
+            "x<ann@example.com>",
+            "Ann <ann@example.com>",
+            "ann@example.com\r\nBcc: eve@example.com",
+            "ann@example.com, eve@example.com",
+        ] {
             assert!(smtp.message(&mail(odd)).unwrap_err().refused, "{odd}");
         }
         assert!(!smtp.send(mail("ann@example.com")).await.unwrap_err().refused);
@@ -181,6 +190,11 @@ mod tests {
     fn a_password_is_not_sent_in_the_clear() {
         assert_eq!(encrypted("smtp://u:p@mail.test:587").unwrap(), "smtp://u:p@mail.test:587?tls=required");
         assert_eq!(encrypted("smtp://localhost.evil.test").unwrap(), "smtp://localhost.evil.test?tls=required");
+        assert_eq!(encrypted("SMTP://mail.test").unwrap(), "SMTP://mail.test?tls=required");
+        for password in ["atls=1", "a?tls=none", "a&tls=none"] {
+            let url = format!("smtp://u:{password}@mail.test");
+            assert!(encrypted(&url).unwrap().ends_with("@mail.test?tls=required"), "{password}");
+        }
         for kept in ["smtps://u:p@mail.test", "smtp://localhost:1025", "smtp://mail.test?tls=opportunistic"] {
             assert_eq!(encrypted(kept).unwrap(), kept);
         }

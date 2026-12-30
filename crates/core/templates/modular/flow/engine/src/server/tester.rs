@@ -103,8 +103,9 @@ impl Tester {
     /// Someone new with this role.
     pub async fn someone(&self, role: &str) -> Client {
         let email = format!("{}@test.example", crate::engine::new_id(self.engine.now()));
-        let opened = self.auth.open_hashed(email, String::new(), role, false).await;
-        let (id, account) = opened.unwrap_or_else(|fault| panic!("{}", fault.message));
+        let account = Account { confirmed: true, ..Account::new(email, String::new(), role) };
+        let opened = self.auth.open_as(&account, false).await;
+        let id = opened.unwrap_or_else(|fault| panic!("{}", fault.message));
         self.signed_in(&id, &account)
     }
 

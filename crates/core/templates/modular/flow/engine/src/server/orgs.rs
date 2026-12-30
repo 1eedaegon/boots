@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::auth::{ACCOUNTS, DAY_MS, sound_email};
+use super::auth::{ACCOUNTS, Account, DAY_MS, sound_email};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::letters::{Due, count, count_to, tell_due};
 use super::routes::{Given, Routes, place};
@@ -38,6 +38,8 @@ const CODE: &str = "inv_";
 const LONGEST_NAME: usize = 80;
 /// How many invitations an account may have mailed in a day.
 const MOST_MAILED: u64 = 50;
+/// How many an address gets in a day from all organizations together.
+const MOST_TO_ONE: u64 = 20;
 
 /// An organization as it is kept.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -123,6 +125,10 @@ pub(super) fn sound_name(name: &str) -> Fallible<String> {
     if name.is_empty() || name.chars().count() > LONGEST_NAME {
         return Err(Fault::new(400, format!("a name has 1 to {LONGEST_NAME} characters")));
     }
+    // It is written in mail, where a new line could pass for words of the app.
+    if name.contains(char::is_control) {
+        return Err(Fault::new(400, "a name is one line of text"));
+    }
     Ok(name.to_owned())
 }
 
@@ -140,6 +146,7 @@ impl Api {
     /// Turns away who does not manage the organization.
     /// Says since when others do, as `manages`.
     pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Since> {
+        caller.still_signed_in(tx).await?;
         self.member_of(tx, caller, org).await?;
         let since = manages(tx, self.top(), org, &caller.account).await?;
         since.ok_or_else(|| Fault::new(403, format!("this is for: {}", self.top())))
@@ -230,6 +237,7 @@ async fn create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answere
     let id = new_id(api.engine.now());
     let (api, caller, id, name) = (&*api, &caller, &id, &name);
     let work = |mut tx: Tx| async move {
+        caller.still_signed_in(&mut tx).await?;
         put_org(&mut tx, id, &Org { name: name.clone(), ..Org::default() }).await?;
         api.set_grade(&mut tx, id, &caller.account, Some(api.top())).await?;
         tell(&mut tx, "created", id, json!({"name": name}), caller);
@@ -354,9 +362,15 @@ async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Byt
         let email = email.map(|email| sound_email(&email)).transpose()?;
         if let Some(email) = &email {
             api.auth.sends_links()?;
-            count_to(&mut tx, "invite", email).await?;
+            let sender = Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?;
+            if !sender.confirmed {
+                return Err(Fault::new(403, "confirm your own address before you invite by mail"));
+            }
+            // By organization, so that one does not use up what another may send.
+            count_to(&mut tx, &format!("invite {org}"), email).await?;
+            count(&mut tx, &format!("invites to {email}"), MOST_TO_ONE, DAY_MS).await?;
             count(&mut tx, &format!("invites by {}", caller.account), MOST_MAILED, DAY_MS).await?;
-            tell_due(&mut tx, &Due::Invite { invite: id.clone() }, &caller.account);
+            tell_due(&mut tx, Due::Invite { invite: id.clone() }, &caller.account);
         }
         let seed = email.as_ref().map(|_| seed.clone());
         let until = tx.now + INVITE_DAYS * DAY_MS;
@@ -401,6 +415,7 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     let key = Key::new(INVITES, &hash(&body::<Code>(&bytes)?.code));
     let (api, caller, key) = (&*api, &caller, &key);
     let work = |mut tx: Tx| async move {
+        caller.still_signed_in(&mut tx).await?;
         // The same for one that never was, is used up, ran out or was made by who may not any more.
         let gone = || Fault::new(404, "this invitation does not hold; ask for a new one");
         let kept = tx.get(key).await?;

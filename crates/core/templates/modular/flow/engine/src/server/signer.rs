@@ -36,3 +36,18 @@ impl Signer {
         mac(&self.0, &[what.as_bytes(), b":", said.as_bytes()])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Signer;
+
+    #[test]
+    fn what_is_signed_as_one_thing_is_not_taken_as_another() {
+        let signer = Signer::new(b"key");
+        let token = format!("ann.1.{}", signer.signature("reset", "ann.1"));
+        assert_eq!(signer.signed("reset", &token), Some("ann.1"));
+        assert_eq!(signer.signed("confirm", &token), None);
+        assert_eq!(Signer::new(b"other").signed("reset", &token), None);
+        assert_eq!(signer.signed("reset", &token.replace("ann.1", "ann.2")), None);
+    }
+}

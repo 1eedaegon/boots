@@ -50,14 +50,23 @@ pub(super) enum Due {
     /// To whoever has an account with this email, if anyone does.
     Reset {
         email: String,
+        /// Until when the link holds. Set here, so that it is the same link if it is sent again.
+        until: i64,
     },
     Confirm {
         account: String,
+        until: i64,
     },
     /// By its id.
     Invite {
         invite: String,
     },
+}
+
+impl Due {
+    pub fn confirm(account: &str, now: i64) -> Self {
+        Self::Confirm { account: account.to_owned(), until: now + CONFIRM_MS }
+    }
 }
 
 /// What letters are made with.
@@ -97,7 +106,7 @@ pub(super) fn with(app: App, letters: Letters) -> App {
 }
 
 /// Has a letter be sent once `tx` is committed.
-pub(super) fn tell_due(tx: &mut Tx, due: &Due, by: &str) {
+pub(super) fn tell_due(tx: &mut Tx, due: Due, by: &str) {
     let data = serde_json::to_value(due).unwrap_or_default();
     let author = Author { by: by.to_owned(), ..Author::default() };
     tx.tell(DUE.to_owned(), &Key::new(FLOW, ""), data, &author);
@@ -135,20 +144,19 @@ impl Letters {
 
     /// To whom a letter goes, and its link; none if there is nobody to write to by now.
     async fn addressed(&self, tx: &mut Tx, due: Due) -> Fallible<Option<(String, Letter, String)>> {
-        let now = tx.now;
         match due {
-            Due::Reset { email } => {
+            Due::Reset { email, until } => {
                 let kept = tx.get(&Key::new(EMAILS, &email)).await?.body.unwrap_or_default();
                 let id = kept["account"].as_str().unwrap_or_default();
                 let account = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?).ok();
-                Ok(account.filter(|account| !account.blocked).map(|account| {
-                    (email, Letter::Reset, format!("reset={}", self.signer.reset(id, &account, now + RESET_MS)))
-                }))
+                Ok(account
+                    .filter(|account| !account.blocked)
+                    .map(|account| (email, Letter::Reset, format!("reset={}", self.signer.reset(id, &account, until)))))
             }
-            Due::Confirm { account: id } => {
+            Due::Confirm { account: id, until } => {
                 let account = Account::read(&tx.get(&Key::new(ACCOUNTS, &id)).await?).ok();
                 Ok(account.filter(|account| !account.blocked && !account.confirmed).map(|account| {
-                    let link = format!("confirm={}", self.signer.confirm(&id, &account.email, now + CONFIRM_MS));
+                    let link = format!("confirm={}", self.signer.confirm(&id, &account.email, until));
                     (account.email, Letter::Confirm, link)
                 }))
             }
@@ -199,7 +207,8 @@ impl Auth {
         let email = &sound_email(email)?;
         let work = |mut tx: Tx| async move {
             count_to(&mut tx, "reset", email).await?;
-            tell_due(&mut tx, &Due::Reset { email: email.clone() }, "");
+            let due = Due::Reset { email: email.clone(), until: tx.now + RESET_MS };
+            tell_due(&mut tx, due, "");
             Ok((tx, ()))
         };
         self.engine.committed(work).await
@@ -251,7 +260,8 @@ impl Auth {
                 return Err(Fault::new(409, "this address is confirmed already"));
             }
             count_to(&mut tx, "confirm", &account.email).await?;
-            tell_due(&mut tx, &Due::Confirm { account: id.clone() }, id);
+            let due = Due::confirm(id, tx.now);
+            tell_due(&mut tx, due, id);
             Ok((tx, ()))
         };
         self.engine.committed(work).await

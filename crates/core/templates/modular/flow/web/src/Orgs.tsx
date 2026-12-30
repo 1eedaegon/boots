@@ -126,12 +126,19 @@ function Members({ org }: { org: string }) {
 function Invites({ detail, attempt }: { detail: OrgDetail; attempt: (work: () => Promise<unknown>) => Promise<void> }) {
   const { data } = useQuery(() => api.orgs.invites(detail.id), ['invites', detail.id])
   const [code, setCode] = useState('')
+  const [asked, setAsked] = useState(false)
+  const confirmed = useAccount()?.confirmed
+
+  async function confirm() {
+    await api.sendConfirm()
+    setAsked(true)
+  }
 
   function invite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = event.currentTarget
     const given = new FormData(form)
-    const [grade, email] = [String(given.get('grade')), String(given.get('email'))]
+    const [grade, email] = [String(given.get('grade')), String(given.get('email') ?? '')]
     void attempt(async () => {
       const made = await api.orgs.invite(detail.id, grade, email || undefined)
       setCode(made.code)
@@ -150,12 +157,26 @@ function Invites({ detail, attempt }: { detail: OrgDetail; attempt: (work: () =>
             ))}
           </select>
         </label>
-        <label>
-          Mail it to (optional)
-          <input name="email" type="email" />
-        </label>
+        {confirmed && (
+          <label>
+            Mail it to (optional)
+            <input name="email" type="email" />
+          </label>
+        )}
         <button>Invite</button>
       </form>
+      {!confirmed && (
+        <p className="quiet">
+          To invite by mail, confirm your address first.{' '}
+          {asked ? (
+            'A link is on its way.'
+          ) : (
+            <button className="link" onClick={() => attempt(confirm)}>
+              Mail me a link
+            </button>
+          )}
+        </p>
+      )}
       {code && (
         <p>
           Send this code to one person. It is not shown again: <code>{code}</code>
