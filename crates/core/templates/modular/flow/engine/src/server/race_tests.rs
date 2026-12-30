@@ -1,8 +1,8 @@
 //! Someone who signed up with the address of another, and is quick.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -65,15 +65,20 @@ async fn answered_across_a_reset(yaml: &str, path: &str, body: Value) -> u16 {
     let path = path.replace("{org}", eve.org());
     // The first read finds that Eve is signed in; Ann comes before the second.
     store.nth.store(2, Ordering::SeqCst);
-    let ann = async {
-        // If what is asked does not look again, it is over by now and nothing is held.
-        let _ = tokio::time::timeout(Duration::from_secs(2), store.held.notified()).await;
-        let reset = anyone.asked("POST", "/password/reset", &link, None).await.status();
-        store.go.notify_one();
-        reset
+    let mut asks = pin!(eve.asked("POST", &path, &body, None));
+    let over = tokio::select! {
+        () = store.held.notified() => None,
+        // It did not look again.
+        answer = &mut asks => Some(answer),
     };
-    let (answer, reset) = tokio::join!(eve.asked("POST", &path, &body, None), ann);
+    store.nth.store(0, Ordering::SeqCst);
+    let reset = anyone.asked("POST", "/password/reset", &link, None).await.status();
     assert_eq!(reset, 200, "{path}");
+    store.go.notify_one();
+    let answer = match over {
+        Some(answer) => answer,
+        None => asks.await,
+    };
     signs_in(&anyone, "a password of Ann").await;
     answer.status().as_u16()
 }
