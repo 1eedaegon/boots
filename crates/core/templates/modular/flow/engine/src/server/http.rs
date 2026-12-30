@@ -19,7 +19,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use super::auth::{ACCOUNTS, Account, Auth, Change, Credentials, IN_ORG};
 use super::routes::{Given, Routes};
-use super::{keys, orgs, records, runs, schema};
+use super::{keys, letters, orgs, records, runs, schema};
 use crate::access::Caller;
 use crate::app::{Incoming, Reads, Signal, Signed, WebhookEvent};
 use crate::engine::{Engine, Fallible, Fault, NO_ORG};
@@ -116,7 +116,7 @@ pub(super) fn routes(spec: &Spec) -> Routes {
         .add("GET", "/events", events)
         .add("POST", "/signals", signal)
         .add_large("POST", "/hooks/{name}", LARGEST_HOOK, hook);
-    routes = keys::routes(runs::routes(routes, orgs), orgs);
+    routes = keys::routes(runs::routes(letters::routes(routes), orgs), orgs);
     if orgs {
         routes = orgs::routes(routes);
     }

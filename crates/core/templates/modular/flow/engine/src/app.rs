@@ -9,10 +9,14 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cx::{Cx, Result};
-use crate::mail::Mailer;
-use crate::spec::Spec;
+use crate::letter::{Letter, worded};
+use crate::mail::{Mail, Mailer};
+use crate::spec::{Flow, Spec};
 
 pub(crate) type Handler = Arc<dyn Fn(Cx) -> BoxFuture<'static, Result> + Send + Sync>;
+
+/// Words a letter, given to whom it goes and its link.
+pub(crate) type Words = Arc<dyn Fn(&str, &Letter, &str) -> Mail + Send + Sync>;
 
 pub(crate) type Reads = Arc<dyn Fn(Value) -> Option<Incoming> + Send + Sync>;
 
@@ -102,11 +106,21 @@ pub struct App {
     handlers: HashMap<String, Handler>,
     pub(crate) hooks: HashMap<String, (Signed, Reads)>,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
+    words: Option<Words>,
+    /// Flows of the engine's own, which are not in app.yaml.
+    built_in: Vec<(String, Flow, String, Handler)>,
 }
 
 impl App {
     pub fn new(yaml: &str) -> Self {
-        Self { yaml: yaml.to_owned(), handlers: HashMap::new(), hooks: HashMap::new(), mailer: None }
+        Self {
+            yaml: yaml.to_owned(),
+            handlers: HashMap::new(),
+            hooks: HashMap::new(),
+            mailer: None,
+            words: None,
+            built_in: Vec::new(),
+        }
     }
 
     /// Does the step `step` (`<flow>.<step>`, or `<flow>.<step>.undo`) with `handler`,
@@ -135,6 +149,42 @@ impl App {
     /// Sends mail with `mailer` rather than over SMTP, such as through a service's API.
     pub fn mailer(self, mailer: impl Mailer) -> Self {
         Self { mailer: Some(Arc::new(mailer)), ..self }
+    }
+
+    /// Words the mail that the app sends of its own accord: `words` is given the
+    /// address, what the mail is for and the link to put in it.
+    pub fn letters(self, words: impl Fn(&str, &Letter, &str) -> Mail + Send + Sync + 'static) -> Self {
+        Self { words: Some(Arc::new(words)), ..self }
+    }
+
+    /// The words of the app, or those of the engine with the app's name in them.
+    pub(crate) fn words(&self) -> Words {
+        self.words.clone().unwrap_or_else(|| {
+            let name = Spec::parse(&self.yaml).map(|spec| spec.name).unwrap_or_default();
+            Arc::new(move |to, letter, link| worded(&name, to, letter, link))
+        })
+    }
+
+    /// Adds a flow of the engine's own with one step.
+    pub(crate) fn built_in<F, Fut>(mut self, name: &str, flow: Flow, step: &str, handler: F) -> Self
+    where
+        F: Fn(Cx) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result> + Send + 'static,
+    {
+        let handler: Handler = Arc::new(move |cx| Box::pin(handler(cx)));
+        self.built_in.push((name.to_owned(), flow, format!("{name}.{step}"), handler));
+        self
+    }
+
+    /// What is ready to run, with the engine's own flows.
+    pub(crate) fn ready(mut self) -> std::result::Result<(Spec, HashMap<String, Handler>), Vec<String>> {
+        let built_in = std::mem::take(&mut self.built_in);
+        let (mut spec, mut handlers) = self.checked()?;
+        for (name, flow, step, handler) in built_in {
+            spec.flows.insert(name, flow);
+            handlers.insert(step, handler);
+        }
+        Ok((spec, handlers))
     }
 
     /// The app checked: every problem of `app.yaml`, every step without a handler

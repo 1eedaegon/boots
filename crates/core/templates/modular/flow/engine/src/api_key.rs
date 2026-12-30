@@ -48,7 +48,7 @@ impl ApiKey {
             let maker = tx.get(&Key::new(ACCOUNTS, &self.by)).await?.body.unwrap_or_default();
             let standing = maker["standing"].as_i64().unwrap_or(0);
             let same = !maker.is_null() && maker["blocked"] != true && (standing, 0) == self.since;
-            let caller = Caller { account: self.by.clone(), role: self.grade.clone(), member: None, key };
+            let caller = Caller { account: self.by.clone(), role: self.grade.clone(), member: None, key, epoch: None };
             return Ok(same.then_some(caller));
         };
         let Some(top) = spec.grades.first() else {
@@ -57,6 +57,6 @@ impl ApiKey {
         let holds = manages(tx, top, org, &self.by).await? == Some(self.since);
         let member = Some(Member { org: org.clone(), grade: self.grade.clone() });
         // It has no role, so it gets at nothing that is of an account.
-        Ok(holds.then(|| Caller { account: self.by.clone(), role: String::new(), member, key }))
+        Ok(holds.then(|| Caller { account: self.by.clone(), role: String::new(), member, key, epoch: None }))
     }
 }

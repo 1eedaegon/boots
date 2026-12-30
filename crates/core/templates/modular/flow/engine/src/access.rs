@@ -30,6 +30,8 @@ pub struct Caller {
     pub member: Option<Member>,
     /// The id of the API key that asks, which `account` made. None if a person does.
     pub key: Option<String>,
+    /// The epoch of the token a person asks with. A new password raises that of the account.
+    pub(crate) epoch: Option<i64>,
 }
 
 /// An organization and what someone is in it.
@@ -42,7 +44,16 @@ pub struct Member {
 impl Caller {
     /// The app itself, for what no person started.
     pub(crate) fn system() -> Self {
-        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None }
+        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None, epoch: None }
+    }
+
+    /// Turns the request away if, since it came, the account got a new password or was
+    /// blocked. `tx` then fails if that happens before it commits. What would outlast
+    /// the session, such as a key, is only made after this.
+    pub(crate) async fn still_signed_in(&self, tx: &mut Tx) -> Fallible<()> {
+        let account = tx.get(&Key::new(ACCOUNTS, &self.account)).await?.body.unwrap_or_default();
+        let ended = self.epoch.is_some_and(|epoch| account["epoch"] != epoch) || account["blocked"] == true;
+        if ended { Err(Fault::new(401, "sign in again")) } else { Ok(()) }
     }
 
     pub fn is_admin(&self) -> bool {

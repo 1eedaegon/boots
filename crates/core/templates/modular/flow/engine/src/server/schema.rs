@@ -164,7 +164,7 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     );
     schemas.insert(
         "Org_Invite".to_owned(),
-        of(json!({"id": text, "grade": grade, "until": {"type": "integer"}, "code": text})),
+        of(json!({"id": text, "grade": grade, "until": {"type": "integer"}, "email": {"type": ["string", "null"]}, "code": text})),
     );
     let page = |name: &str| {
         of(json!({"items": {"type": "array", "items": named(name)}, "next": {"type": ["string", "null"]}}))
@@ -172,6 +172,8 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     let (name, graded, code) = (needs("name", &text), needs("grade", &grade), needs("code", &text));
     let (org, members, invites) = ("/orgs/{org}", "/orgs/{org}/members", "/orgs/{org}/invites");
     let (member, invite) = ("/orgs/{org}/members/{id}", "/orgs/{org}/invites/{id}");
+    let mut invited = graded.clone();
+    invited["properties"]["email"] = json!({"type": "string", "description": "where to mail it as well"});
     let all = [
         ("get", "/orgs", "List my organizations", None, "200", page("Org")),
         ("post", "/orgs", "Make an organization", Some(&name), "201", named("Org")),
@@ -181,7 +183,7 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         ("patch", member, "Change the grade of a member", Some(&graded), "200", named("Org_Member")),
         ("delete", member, "Take a member out, or leave", None, "204", Value::Null),
         ("get", invites, "List its invitations", None, "200", page("Org_Invite")),
-        ("post", invites, "Make an invitation, whose `code` is told once", Some(&graded), "201", named("Org_Invite")),
+        ("post", invites, "Make an invitation, whose `code` is told once", Some(&invited), "201", named("Org_Invite")),
         ("delete", invite, "Take an invitation back", None, "204", Value::Null),
         ("post", "/join", "Join with the code of an invitation", Some(&code), "201", named("Org")),
     ];
@@ -303,6 +305,49 @@ pub(super) fn openapi(spec: &Spec) -> Value {
     if spec.signup {
         open("/signup", "Sign up", "201");
     }
+    let of = |names: &[&str]| {
+        let fields: Map<String, Value> =
+            names.iter().map(|name| ((*name).to_owned(), json!({"type": "string"}))).collect();
+        json!({"type": "object", "required": names, "properties": fields})
+    };
+    let mailed = "a link is on its way; for /password/forgot, if the email has an account";
+    for (path, summary, input, answer, signed_in) in [
+        (
+            "/password/forgot",
+            "Mail a link that sets a new password",
+            Some(of(&["email"])),
+            answers("204", mailed, Value::Null),
+            false,
+        ),
+        (
+            "/password/reset",
+            "Set a new password with the token of that link",
+            Some(of(&["token", "password"])),
+            answers("200", "signed in", named("SignedIn")),
+            false,
+        ),
+        (
+            "/password",
+            "Change my password",
+            Some(of(&["old", "new"])),
+            answers("200", "signed in", named("SignedIn")),
+            true,
+        ),
+        ("/me/confirm/send", "Mail a link that confirms my address", None, answers("204", mailed, Value::Null), true),
+        (
+            "/me/confirm",
+            "Confirm my address with the token of that link",
+            Some(of(&["token"])),
+            answers("200", "the account", named("Account")),
+            true,
+        ),
+    ] {
+        let mut operation = operation(summary, path, input, answer);
+        if !signed_in {
+            operation["security"] = json!([]);
+        }
+        add("post", path, operation);
+    }
     add(
         "post",
         "/logout",
@@ -322,7 +367,7 @@ pub(super) fn openapi(spec: &Spec) -> Value {
         org_paths(&mut add, spec, &mut schemas);
     }
     let text = json!({"type": "string"});
-    let account = json!({"type": "object", "properties": {"id": text, "email": text, "role": {"enum": spec.roles}, "blocked": {"type": "boolean"}}});
+    let account = json!({"type": "object", "properties": {"id": text, "email": text, "role": {"enum": spec.roles}, "blocked": {"type": "boolean"}, "confirmed": {"type": "boolean"}}});
     schemas.insert(
         "SignedIn".to_owned(),
         json!({"type": "object", "properties": {"token": text, "device": text, "account": account}}),

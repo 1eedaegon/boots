@@ -10,16 +10,13 @@ use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::http::HeaderMap;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 use super::keys::PREFIX;
-use super::signed::mac;
+use super::letters::{Due, count_to, tell_due};
+use super::signer::Signer;
 use crate::access::Caller;
 pub(super) use crate::cx::ACCOUNTS;
 use crate::engine::{Engine, Fallible, Fault, RACES, lost, new_id};
@@ -28,7 +25,7 @@ use crate::store::{Doc, Key};
 use crate::tx::Tx;
 
 /// Which account an email belongs to, so that none has two.
-const EMAILS: &str = "_email";
+pub(super) const EMAILS: &str = "_email";
 /// How often signing in with an email has failed lately.
 const FAILURES: &str = "_failures";
 /// The header that names the organization a request is for.
@@ -54,9 +51,9 @@ const HASHES_WAITING: usize = 64;
 pub(super) struct Account {
     pub email: String,
     pub role: String,
-    password: String,
+    pub password: String,
     /// Tokens of an earlier epoch do not count any more.
-    epoch: i64,
+    pub epoch: i64,
     #[serde(default)]
     pub blocked: bool,
     /// Goes up when the role changes or an admin blocks the account, which ends
@@ -65,7 +62,10 @@ pub(super) struct Account {
     pub standing: i64,
     /// The tokens signed out before their time, and until when they would hold.
     #[serde(default)]
-    signed_out: Vec<(String, i64)>,
+    pub signed_out: Vec<(String, i64)>,
+    /// Whether they showed that they get the mail sent to `email`.
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// What a token says.
@@ -104,14 +104,29 @@ pub(super) struct NewPassword {
 
 pub(super) struct Auth {
     pub(super) engine: Arc<Engine>,
-    key: Vec<u8>,
+    pub(super) signer: Signer,
+    /// Whether links can be sent by mail.
+    pub(super) links: bool,
     hashing: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
 }
 
 impl Account {
+    pub fn new(email: String, password: String, role: &str) -> Self {
+        Self {
+            email,
+            role: role.to_owned(),
+            password,
+            epoch: 0,
+            blocked: false,
+            standing: 0,
+            signed_out: Vec::new(),
+            confirmed: false,
+        }
+    }
+
     pub fn seen(&self, id: &str) -> Value {
-        json!({"id": id, "email": self.email, "role": self.role, "blocked": self.blocked})
+        json!({"id": id, "email": self.email, "role": self.role, "blocked": self.blocked, "confirmed": self.confirmed})
     }
 
     pub fn read(doc: &Doc) -> Fallible<Self> {
@@ -131,10 +146,11 @@ fn device_of(said: &str, account: &Account) -> String {
 }
 
 impl Auth {
-    pub fn new(engine: Arc<Engine>, key: Vec<u8>) -> Self {
+    pub fn new(engine: Arc<Engine>, signer: Signer, links: bool) -> Self {
         Self {
             engine,
-            key,
+            signer,
+            links,
             hashing: Arc::new(Semaphore::new(HASHED_AT_ONCE)),
             waiting: Arc::new(Semaphore::new(HASHED_AT_ONCE + HASHES_WAITING)),
         }
@@ -145,7 +161,10 @@ impl Auth {
             return Err(Fault::new(403, "ask an admin for an account"));
         }
         let role = self.engine.spec.roles[0].clone();
-        let (id, account) = self.open(given, &role).await?;
+        let email = sound_email(&given.email)?;
+        let password = self.hashed(given.password).await?;
+        let account = Account::new(email, password, &role);
+        let id = self.open_as(&account, self.links).await?;
         Ok(self.signed_in(&id, &account))
     }
 
@@ -154,39 +173,34 @@ impl Auth {
         let email = sound_email(&given.email)?;
         self.known_role(role)?;
         let password = self.hashed(given.password).await?;
-        self.open_hashed(email, password, role).await
+        let account = Account::new(email, password, role);
+        Ok((self.open_as(&account, false).await?, account))
     }
 
-    pub(super) async fn open_hashed(&self, email: String, password: String, role: &str) -> Fallible<(String, Account)> {
-        let account = Account {
-            email,
-            role: role.to_owned(),
-            password,
-            epoch: 0,
-            blocked: false,
-            standing: 0,
-            signed_out: Vec::new(),
-        };
-        let id = new_id(self.engine.now());
-        for race in 0..RACES {
-            let mut tx = self.engine.tx();
+    /// If `confirms`, a mail asks them to confirm the address.
+    pub(super) async fn open_as(&self, account: &Account, confirms: bool) -> Fallible<String> {
+        let id = &new_id(self.engine.now());
+        let work = |mut tx: Tx| async move {
             let key = Key::new(EMAILS, &account.email);
             if tx.get(&key).await?.body.is_some() {
                 return Err(Fault::new(409, "this email has an account already"));
             }
-            tx.put(key, &id, Some(json!({"account": id})), None).await?;
-            put(&mut tx, &id, &account).await?;
-            if tx.commit().await? {
-                return Ok((id, account));
+            tx.put(key, id, Some(json!({"account": id})), None).await?;
+            put(&mut tx, id, account).await?;
+            if confirms {
+                count_to(&mut tx, "confirm", &account.email).await?;
+                let due = Due::confirm(id, tx.now);
+                tell_due(&mut tx, due, id);
             }
-            lost(race).await;
-        }
-        Err(Fault::raced())
+            Ok((tx, ()))
+        };
+        self.engine.committed(work).await?;
+        Ok(id.clone())
     }
 
     pub async fn sign_in(&self, given: Credentials) -> Fallible<Value> {
         let wrong = || Fault::new(401, "the email or the password is not right");
-        let email = sound_email(&given.email).map_err(|_| wrong())?;
+        let email = plain_email(&given.email).ok_or_else(wrong)?;
         let mut tx = self.engine.tx();
         let id = tx.get(&Key::new(EMAILS, &email)).await?;
         let id = id.body.as_ref().and_then(|body| body["account"].as_str()).unwrap_or("").to_owned();
@@ -206,7 +220,7 @@ impl Auth {
         Ok(self.signed_in(&id, &account))
     }
 
-    async fn clear_tries(&self, whose: &str) -> Fallible<()> {
+    pub(super) async fn clear_tries(&self, whose: &str) -> Fallible<()> {
         let mut tx = self.engine.tx();
         tx.put(Key::new(FAILURES, whose), "", None, None).await?;
         // If someone tried meanwhile, that try still counts.
@@ -251,7 +265,7 @@ impl Auth {
         self.clear_tries(&tries).await?;
         let password = self.hashed(given.new).await?;
         let change = Change { role: None, password: None, blocked: None };
-        let account = self.changed(&token.account, change, Some(password)).await?;
+        let account = self.changed(&token.account, change, Some(password), Some(token.epoch)).await?;
         Ok(self.signed_in(&token.account, &account))
     }
 
@@ -264,13 +278,24 @@ impl Auth {
             Some(password) => Some(self.hashed(password).await?),
             None => None,
         };
-        self.changed(id, change, password).await
+        self.changed(id, change, password, None).await
     }
 
-    async fn changed(&self, id: &str, change: Change, password: Option<String>) -> Fallible<Account> {
+    /// If they change it themselves, `epoch` is that of their token, which has to hold
+    /// still: whoever set a password meanwhile has signed them out.
+    async fn changed(
+        &self,
+        id: &str,
+        change: Change,
+        password: Option<String>,
+        epoch: Option<i64>,
+    ) -> Fallible<Account> {
         for race in 0..RACES {
             let mut tx = self.engine.tx();
             let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
+            if epoch.is_some_and(|epoch| epoch != was.epoch || was.blocked) {
+                return Err(Fault::new(401, "sign in again"));
+            }
             let other_role = change.role.as_ref().is_some_and(|role| *role != was.role);
             let now_blocked = change.blocked == Some(true) && !was.blocked;
             let account = Account {
@@ -281,6 +306,7 @@ impl Auth {
                 password: password.clone().unwrap_or(was.password),
                 email: was.email,
                 signed_out: was.signed_out,
+                confirmed: was.confirmed,
             };
             put(&mut tx, id, &account).await?;
             if tx.commit().await? {
@@ -308,14 +334,14 @@ impl Auth {
         }
         let password = Some(self.hashed(password.to_owned()).await?);
         let change = Change { role: Some(ADMIN.to_owned()), password: None, blocked: Some(false) };
-        self.changed(id, change, password).await.map(|_| ())
+        self.changed(id, change, password, None).await.map(|_| ())
     }
 
     /// The person who sends a request with `headers`. An API key is refused:
     /// `caller_or_key` is for what programs may do too.
     pub async fn caller(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let (token, found) = self.token_of(headers).await?;
-        Ok(Caller { account: token.account, role: found.role, member: None, key: None })
+        Ok(Caller { account: token.account, role: found.role, member: None, key: None, epoch: Some(token.epoch) })
     }
 
     /// The same within an organization: `org` or else the one `x-org` names, if
@@ -383,12 +409,12 @@ impl Auth {
         let now = self.engine.now();
         // Two of one moment differ, so that one can be signed out alone.
         let said = format!("{account}.{epoch}.{}.{}", now + TOKEN_DAYS * DAY_MS, new_id(now));
-        format!("{said}.{}", self.signature("token", &said))
+        format!("{said}.{}", self.signer.signature("token", &said))
     }
 
     /// The account and epoch of a token this app signed that still holds.
     fn opened(&self, token: &str) -> Option<Token> {
-        let said = self.signed("token", token)?;
+        let said = self.signer.signed("token", token)?;
         let mut parts = said.split('.');
         let (account, epoch, until) = (parts.next()?.to_owned(), parts.next()?.parse().ok()?, parts.next()?);
         let token = Token { account, epoch, until: until.parse().ok()?, id: parts.next()?.to_owned() };
@@ -400,7 +426,7 @@ impl Auth {
     fn device(&self, account: &Account) -> String {
         let now = self.engine.now();
         let said = format!("{}.{}", now + DEVICE_DAYS * DAY_MS, new_id(now));
-        format!("{said}.{}", self.signature("device", &device_of(&said, account)))
+        format!("{said}.{}", self.signer.signature("device", &device_of(&said, account)))
     }
 
     fn knows(&self, device: &str, account: &Account) -> bool {
@@ -409,25 +435,7 @@ impl Auth {
         };
         let until = said.split_once('.').and_then(|(until, _)| until.parse::<i64>().ok());
         until.is_some_and(|until| until > self.engine.now())
-            && self.is_signature("device", &device_of(said, account), signature)
-    }
-
-    fn signature(&self, what: &str, said: &str) -> String {
-        super::base64url(&self.mac(what, said).finalize().into_bytes())
-    }
-
-    fn is_signature(&self, what: &str, said: &str, signature: &str) -> bool {
-        URL_SAFE_NO_PAD.decode(signature).is_ok_and(|given| self.mac(what, said).verify_slice(&given).is_ok())
-    }
-
-    /// What `token` says before its signature, if that is ours.
-    fn signed<'a>(&self, what: &str, token: &'a str) -> Option<&'a str> {
-        let (said, signature) = token.rsplit_once('.')?;
-        self.is_signature(what, said, signature).then_some(said)
-    }
-
-    fn mac(&self, what: &str, said: &str) -> Hmac<Sha256> {
-        mac(&self.key, &[what.as_bytes(), b":", said.as_bytes()])
+            && self.signer.is_signature("device", &device_of(said, account), signature)
     }
 
     fn known_role(&self, role: &str) -> Fallible<()> {
@@ -438,7 +446,7 @@ impl Auth {
         Err(Fault::new(400, format!("no role `{role}` (there is: {})", roles.join(", "))))
     }
 
-    async fn hashed(&self, password: String) -> Fallible<String> {
+    pub(super) async fn hashed(&self, password: String) -> Fallible<String> {
         let length = password.chars().count();
         if !(SHORTEST_PASSWORD..=LONGEST_PASSWORD).contains(&length) {
             return Err(Fault::new(
@@ -475,7 +483,7 @@ impl Auth {
     }
 }
 
-async fn put(tx: &mut Tx, id: &str, account: &Account) -> Fallible<()> {
+pub(super) async fn put(tx: &mut Tx, id: &str, account: &Account) -> Fallible<()> {
     let body = serde_json::to_value(account).map_err(|error| Fault::new(500, error.to_string()))?;
     Ok(tx.put(Key::new(ACCOUNTS, id), id, Some(body), None).await?)
 }
@@ -492,12 +500,19 @@ fn nobodys() -> &'static str {
     HASH.get_or_init(|| hash(&new_id(0)).unwrap_or_default())
 }
 
-fn sound_email(email: &str) -> Fallible<String> {
+/// `email` as accounts are found by.
+fn plain_email(email: &str) -> Option<String> {
     let email = email.trim().to_lowercase();
-    let sound = email.len() <= LONGEST_EMAIL
-        && !email.contains(|c: char| c.is_whitespace() || c.is_control())
-        && email
-            .split_once('@')
-            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'));
-    if sound { Ok(email) } else { Err(Fault::new(400, "this is not an email address")) }
+    (email.len() <= LONGEST_EMAIL).then_some(email)
+}
+
+/// The same for an account to be opened and for mail: nothing but the address itself.
+/// `x<ann@example.com>` would be another account whose mail Ann gets.
+pub(super) fn sound_email(email: &str) -> Fallible<String> {
+    const MARKS: &str = "<>()[],;:\\\"";
+    let sound = |email: &String| {
+        !email.contains(|c: char| c.is_whitespace() || c.is_control() || MARKS.contains(c))
+            && email.parse::<lettre::Address>().is_ok()
+    };
+    plain_email(email).filter(sound).ok_or_else(|| Fault::new(400, "this is not an email address"))
 }

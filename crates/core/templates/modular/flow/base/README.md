@@ -31,6 +31,7 @@ and the new version changes it too, nothing is written; `--force` replaces it an
 | `APP_SIGNAL_SECRET` | `whsec_…` that signs `POST /api/signals` (Standard Webhooks) |
 | `SMTP_URL` | the server that sends mail: `smtps://USER:PASSWORD@HOST:465`, or `smtp://…:587` for STARTTLS. Percent-encode special characters in the password |
 | `MAIL_FROM` | the address mail is from: `My app <no-reply@example.com>` |
+| `APP_URL` | the address of the web app, which links in mail begin with: `https://app.example.com`. Without it no such mail is sent |
 | `DATABASE_CONNECTIONS` | how many connections to PostgreSQL a server opens at most: 10 |
 | `BIND_ADDRESS` | `127.0.0.1:8080` |
 | `WEB_DIR` | serves a web build next to the API; the image sets it |

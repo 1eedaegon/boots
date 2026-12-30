@@ -102,6 +102,7 @@ async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fa
     match org {
         Some(org) => api.manager_of(tx, caller, org).await.map(|since| (org.to_owned(), since)),
         None => {
+            caller.still_signed_in(tx).await?;
             let account = Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?;
             Ok((caller.account.clone(), (account.standing, 0)))
         }
