@@ -160,7 +160,7 @@ impl Asked {
     }
 }
 
-/// Counts what an account or a key watches, until it is dropped.
+/// Counts what an account and its keys watch, until it is dropped.
 struct Watching(Arc<Api>, String);
 
 impl Watching {
@@ -260,7 +260,7 @@ async fn watch(
 ) -> Result<Sse<impl Stream<Item = Result<Sent, Infallible>>>, Fault> {
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;
-    let watching = Watching::new(&api, &caller.who())?;
+    let watching = Watching::new(&api, &caller.account)?;
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         // It ends with the run, when nobody listens, or when its time is up.

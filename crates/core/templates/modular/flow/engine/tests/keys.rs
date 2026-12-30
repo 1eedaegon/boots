@@ -83,8 +83,35 @@ async fn a_key_stops_with_who_made_it() {
     admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": true})).await;
     assert_eq!(ci.get("/project").await.status, 401);
     admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": false})).await;
+    assert_eq!(ci.get("/project").await.status, 401, "nor after the account is opened again");
+    let (_, ci) = key(&bob, "member").await;
+    assert_eq!(ci.get("/project").await.status, 200);
     ann.delete(&path(&bob.id)).await;
     assert_eq!(ci.get("/project").await.status, 401);
+}
+
+#[tokio::test]
+async fn an_admins_key_ends_with_the_admin() {
+    let tester = tester().await;
+    let (ann, admin, other) = (tester.org().await, tester.admin().await, tester.admin().await);
+    let (_, ci) = key(&admin.within(ann.org()), "member").await;
+    assert_eq!(ci.get("/project").await.status, 200);
+    for role in ["customer", "admin"] {
+        other.patch(&format!("/accounts/{}", admin.id), json!({"role": role})).await;
+        assert_eq!(ci.get("/project").await.status, 401, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn there_are_only_so_many_keys() {
+    let tester = tester().await;
+    let ann = tester.org().await;
+    for _ in 0..100 {
+        key(&ann, "viewer").await;
+    }
+    let path = format!("/orgs/{}/api-keys", ann.org());
+    let more = ann.post(&path, json!({"name": "ci", "grade": "viewer"})).await;
+    assert_eq!(more.status, 409);
 }
 
 #[tokio::test]
@@ -169,5 +196,12 @@ async fn without_organizations_a_key_has_the_role_of_its_maker() {
     admin.patch(&format!("/accounts/{}", ann.id), json!({"role": "admin"})).await;
     assert_eq!(ci.get("/note").await.status, 401);
     admin.patch(&format!("/accounts/{}", ann.id), json!({"role": "customer"})).await;
+    assert_eq!(ci.get("/note").await.status, 401);
+    let made = ann.post("/api-keys", json!({"name": "ci"})).await;
+    let ci = ann.with_key(made.body["key"].as_str().unwrap());
     assert_eq!(ci.get("/note").await.status, 200);
+    for blocked in [true, false] {
+        admin.patch(&format!("/accounts/{}", ann.id), json!({"blocked": blocked})).await;
+        assert_eq!(ci.get("/note").await.status, 401);
+    }
 }

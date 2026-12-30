@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use super::auth::{ACCOUNTS, DAY_MS};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::routes::{Given, Routes, place};
-use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, grade_of, manages, membership};
+use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, Since, grade_of, manages, membership};
 use crate::engine::{Fallible, Fault, new_id};
 use crate::spec::{ORG, no_such};
 use crate::store::{Doc, Key};
@@ -49,7 +49,7 @@ struct Invite {
     /// Who made it, and since when they managed the organization. It holds until
     /// they do not, and not again if they do later.
     by: String,
-    since: i64,
+    since: Since,
     until: i64,
 }
 
@@ -111,7 +111,7 @@ impl Api {
 
     /// Turns away who does not manage the organization.
     /// Says since when others do, as `manages`.
-    pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<i64> {
+    pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Since> {
         self.member_of(tx, caller, org).await?;
         let since = manages(tx, self.top(), org, &caller.account).await?;
         since.ok_or_else(|| Fault::new(403, format!("this is for: {}", self.top())))

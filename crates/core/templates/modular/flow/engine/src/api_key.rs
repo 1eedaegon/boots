@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::access::{Caller, Member, manages};
+use crate::access::{Caller, Member, Since, manages};
 use crate::cx::ACCOUNTS;
 use crate::spec::Spec;
 use crate::store::{Key, StoreError};
@@ -20,10 +20,10 @@ pub(crate) struct ApiKey {
     /// The organization, if it is for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
-    /// Since when `by` managed the organization, as `manages` says. The key ends
-    /// when that does, and does not hold again if they come back.
-    #[serde(default)]
-    pub since: i64,
+    /// Since when `by` managed the organization, as `manages` says, or else the
+    /// `standing` of their account. The key ends when that changes, and does not
+    /// hold again if it is changed back.
+    pub since: Since,
     /// The grade there, or the role of the account.
     pub grade: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,8 +46,8 @@ impl ApiKey {
         let key = Some(id.to_owned());
         let Some(org) = &self.org else {
             let maker = tx.get(&Key::new(ACCOUNTS, &self.by)).await?.body.unwrap_or_default();
-            // One who got another role since makes a new one.
-            let same = maker["role"] == self.grade.as_str() && maker["blocked"] != true;
+            let standing = maker["standing"].as_i64().unwrap_or(0);
+            let same = !maker.is_null() && maker["blocked"] != true && (standing, 0) == self.since;
             let caller = Caller { account: self.by.clone(), role: self.grade.clone(), member: None, key };
             return Ok(same.then_some(caller));
         };

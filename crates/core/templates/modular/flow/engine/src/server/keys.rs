@@ -14,19 +14,21 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::auth::{Auth, DAY_MS, IN_ORG, bearer};
+use super::auth::{ACCOUNTS, Account, Auth, DAY_MS, IN_ORG, bearer};
 use super::http::{Answered, Api, Page, Shared, body, missing};
 use super::orgs::{hash, secret, sound_name};
 use super::routes::{Given, Routes, place};
-use crate::access::{Caller, KEY_ENDED};
+use crate::access::{Caller, KEY_ENDED, Since};
 use crate::api_key::{API_KEYS, ApiKey};
 use crate::engine::{Fallible, Fault};
-use crate::store::Key;
+use crate::store::{Key, Listed};
 use crate::tx::{Author, Tx};
 
 /// What each begins with, so that tools that look for leaked secrets know one.
 pub(super) const PREFIX: &str = "boots_key_";
 const MOST_DAYS: i64 = 3_650;
+/// How many an organization or an account may have.
+const MOST_KEYS: i64 = 100;
 
 pub(super) fn routes(routes: Routes, orgs: bool) -> Routes {
     let all = if orgs { "/orgs/{org}/api-keys" } else { "/api-keys" };
@@ -40,10 +42,12 @@ fn seen(key: &ApiKey, id: &str) -> Value {
 impl Auth {
     /// Who sends a request, be it a person or a program with an API key.
     pub async fn caller_or_key(&self, headers: &HeaderMap) -> Fallible<Caller> {
-        match bearer(headers).filter(|given| given.starts_with(PREFIX)) {
-            Some(key) => self.key_caller(key).await,
-            None => self.caller(headers).await,
-        }
+        let Some(key) = bearer(headers).filter(|given| given.starts_with(PREFIX)) else {
+            return self.caller(headers).await;
+        };
+        let caller = self.key_caller(key).await?;
+        its_own(&caller, headers, None)?;
+        Ok(caller)
     }
 
     /// The same for what is of an organization, or of an account if not `of_org`.
@@ -56,9 +60,8 @@ impl Auth {
         if caller.member.is_some() != of_org {
             return Err(Fault::new(403, "this key does not get at that: it is bound to an organization or an account"));
         }
-        let named = org.or_else(|| headers.get(IN_ORG).map(|named| named.to_str().unwrap_or_default()));
-        if of_org && named.is_some() && named != caller.org() {
-            return Err(missing("organization"));
+        if of_org {
+            its_own(&caller, headers, org)?;
         }
         Ok(Some(caller))
     }
@@ -82,16 +85,26 @@ impl Auth {
     }
 }
 
+/// Turns a key away if the request names, by its path or `x-org`, another
+/// organization than that of the key.
+fn its_own(caller: &Caller, headers: &HeaderMap, org: Option<&str>) -> Fallible<()> {
+    let named = org.or_else(|| headers.get(IN_ORG).map(|named| named.to_str().unwrap_or_default()));
+    if named.is_some() && named != caller.org() { Err(missing("organization")) } else { Ok(()) }
+}
+
 fn text(key: &ApiKey) -> Fallible<Value> {
     serde_json::to_value(key).map_err(|error| Fault::new(500, error.to_string()))
 }
 
 /// Whose keys a request is about: those of the organization in the path or of the
-/// caller. For an organization also since when they manage it.
-async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<(String, i64)> {
+/// caller, and since when they may make them.
+async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<(String, Since)> {
     match org {
         Some(org) => api.manager_of(tx, caller, org).await.map(|since| (org.to_owned(), since)),
-        None => Ok((caller.account.clone(), 0)),
+        None => {
+            let account = Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?;
+            Ok((caller.account.clone(), (account.standing, 0)))
+        }
     }
 }
 
@@ -130,6 +143,10 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
         };
         if days.is_some_and(|days| !(1..=MOST_DAYS).contains(&days)) {
             return Err(Fault::new(400, format!("`days` is from 1 to {MOST_DAYS}")));
+        }
+        let there = Listed { kind: API_KEYS, owner: Some(&owner), limit: MOST_KEYS, ..Listed::default() };
+        if i64::try_from(api.engine.store.list(there).await?.len()).is_ok_and(|count| count >= MOST_KEYS) {
+            return Err(Fault::new(409, format!("there are {MOST_KEYS} keys already; revoke one first")));
         }
         let made = ApiKey {
             name: sound_name(&name)?,
