@@ -16,8 +16,9 @@ const CALL_TIMEOUT_MS: i64 = 60_000;
 /// How many times a `call` step is tried again unless it says otherwise.
 const CALL_RETRIES: u32 = 3;
 /// Names the API keeps for itself under `/api`.
-const TAKEN: [&str; 12] = [
+const TAKEN: [&str; 13] = [
     "accounts",
+    "api-keys",
     "events",
     "hooks",
     "login",

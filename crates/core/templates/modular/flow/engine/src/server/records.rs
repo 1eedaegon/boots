@@ -78,7 +78,12 @@ impl Api {
         owner: &str,
         change: impl Fn(&Doc) -> Fallible<Option<Value>>,
     ) -> Fallible<Value> {
-        let author = &Author { by: caller.account.clone(), run: None, org: caller.org().map(str::to_owned) };
+        let author = &Author {
+            by: caller.account.clone(),
+            key: caller.key.clone(),
+            run: None,
+            org: caller.org().map(str::to_owned),
+        };
         let change = &change;
         let work = |mut tx: Tx| async move {
             let body = change(&tx.get(key).await?)?;

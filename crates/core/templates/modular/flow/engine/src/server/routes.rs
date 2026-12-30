@@ -10,10 +10,21 @@ use axum::handler::Handler;
 use axum::http::Method;
 use axum::routing::{MethodFilter, on};
 
+use serde::Deserialize;
+
 use super::http::Api;
 
 /// What stands in the places of a route: `org`, and `p1`, `p2` and so on.
-pub(super) type Given = Path<HashMap<String, String>>;
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Places(HashMap<String, String>);
+pub(super) type Given = Path<Places>;
+
+impl Places {
+    pub fn org(&self) -> Option<&str> {
+        self.0.get("org").map(String::as_str)
+    }
+}
 
 pub(super) struct Routes {
     pub router: Router<Arc<Api>>,
@@ -77,5 +88,5 @@ impl Routes {
 
 /// What the route has in the place called `name`.
 pub(super) fn place<'a>(given: &'a Given, name: &str) -> &'a str {
-    given.0.get(name).map_or("", String::as_str)
+    given.0.0.get(name).map_or("", String::as_str)
 }

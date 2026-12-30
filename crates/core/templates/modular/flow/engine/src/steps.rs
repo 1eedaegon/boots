@@ -30,6 +30,7 @@ pub(crate) fn new_run(flow: &str, steps: &[Step], caller: &Caller, now: i64) -> 
         by: caller.account.clone(),
         role: caller.role.clone(),
         member: caller.member.clone(),
+        key: caller.key.clone(),
         about: String::new(),
         params: IndexMap::new(),
         input: Value::Null,
@@ -125,13 +126,17 @@ pub(crate) async fn close(tx: &mut Tx, run_id: &str, run: &Run, step: &Step) -> 
 
 /// Whether `caller` may see `run`: they started it, it waits for their answer,
 /// they gave one, or they are an admin. If it runs for an organization, they
-/// also have to be a member by now: `caller` is given within that one.
+/// also have to be a member by now: `caller` is given within that one. An API
+/// key sees only the runs it started.
 pub(crate) fn visible(run: &Run, caller: &Caller) -> bool {
     if caller.is_admin() {
         return true;
     }
     if caller.org() != run.org() {
         return false;
+    }
+    if caller.key.is_some() {
+        return caller.key == run.key;
     }
     let name = caller.member.as_ref().map_or(&caller.role, |member| &member.grade);
     let asked = |step: &Step| {

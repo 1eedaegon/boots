@@ -162,6 +162,11 @@ impl Client {
         }
     }
 
+    /// Requests with an API key: the `key` that `/api-keys` answered.
+    pub fn with_key(&self, key: &str) -> Self {
+        Self { token: key.to_owned(), ..self.within("") }
+    }
+
     /// The same person, asking for the organization `org` or, if empty, for none.
     pub fn within(&self, org: &str) -> Self {
         Self {

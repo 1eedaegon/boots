@@ -143,12 +143,12 @@ struct Asked {
 
 impl Asked {
     fn new(headers: HeaderMap, given: &Given) -> Self {
-        Self { headers, id: place(given, "p1").to_owned(), org: given.0.get("org").cloned() }
+        Self { headers, id: place(given, "p1").to_owned(), org: given.org().map(str::to_owned) }
     }
 
     /// Who asks and the run, if they may see it by now.
     async fn run(&self, api: &Api) -> Fallible<(Caller, Run)> {
-        let caller = api.auth.caller(&self.headers).await?;
+        let caller = api.auth.caller_or_key(&self.headers).await?;
         let mut tx = api.engine.tx();
         let run = load(&mut tx, &self.id).await?.ok_or_else(|| missing("run"))?;
         let caller = caller.within(&mut tx, run.org()).await?;
@@ -160,7 +160,7 @@ impl Asked {
     }
 }
 
-/// Counts what an account watches, until it is dropped.
+/// Counts what an account or a key watches, until it is dropped.
 struct Watching(Arc<Api>, String);
 
 impl Watching {
@@ -260,7 +260,7 @@ async fn watch(
 ) -> Result<Sse<impl Stream<Item = Result<Sent, Infallible>>>, Fault> {
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;
-    let watching = Watching::new(&api, &caller.account)?;
+    let watching = Watching::new(&api, &caller.who())?;
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         // It ends with the run, when nobody listens, or when its time is up.
@@ -278,7 +278,7 @@ async fn watch(
 /// started it. If an organization is named: what waits in it, for someone of
 /// their grade.
 async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
-    let caller = api.auth.caller_in(&headers, given.0.get("org").map(String::as_str)).await?;
+    let caller = api.auth.caller_in(&headers, given.org()).await?;
     let store = &api.engine.store;
     let owners = match &caller.member {
         None if caller.is_admin() => {
@@ -320,6 +320,8 @@ struct Said {
 }
 
 async fn answer(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
+    // A step asks a person, not a program.
+    api.auth.caller(&headers).await?;
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;
     let said: Said = body(&bytes)?;

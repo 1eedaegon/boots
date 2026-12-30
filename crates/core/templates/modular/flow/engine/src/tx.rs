@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::access::who;
 use crate::store::{Batch, Doc, Event, Key, Store, StoreError, fits};
 
 pub(crate) struct Tx {
@@ -24,18 +25,22 @@ pub(crate) struct Tx {
 /// What a piece of work was to write at some moment, to go back to.
 pub(crate) struct Mark(HashMap<Key, Doc>, Vec<Told>);
 
-/// An event, and the organization that whoever told of it worked for.
+/// An event, and who told of it.
 #[derive(Clone)]
 pub(crate) struct Told {
     pub event: Event,
-    pub org: Option<String>,
+    pub author: Author,
 }
 
 /// Who writes, for the events that tell of it.
 #[derive(Clone, Default)]
 pub(crate) struct Author {
+    /// The account.
     pub by: String,
+    /// The API key, if it was one of that account.
+    pub key: Option<String>,
     pub run: Option<String>,
+    /// The organization it is done for.
     pub org: Option<String>,
 }
 
@@ -103,11 +108,11 @@ impl Tx {
             name,
             kind: about.kind.clone(),
             id: about.id.clone(),
-            by: author.by.clone(),
+            by: who(&author.by, author.key.as_deref()),
             run: author.run.clone(),
             data,
         };
-        self.events.push(Told { event, org: author.org.clone() });
+        self.events.push(Told { event, author: author.clone() });
     }
 
     pub fn events(&self) -> &[Told] {

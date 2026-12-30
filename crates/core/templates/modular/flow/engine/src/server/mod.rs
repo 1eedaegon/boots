@@ -5,6 +5,7 @@
 mod access_tests;
 mod auth;
 mod http;
+mod keys;
 mod orgs;
 mod postgres;
 mod records;
@@ -65,6 +66,12 @@ impl Server {
     /// `x-org` names an organization, `caller.member` is what they are in it.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
         self.0.caller_in(headers, None).await
+    }
+
+    /// The same, or the API key it was sent with: then `caller.key` is its id.
+    pub async fn caller_or_key(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
+        let caller = self.0.caller_or_key(headers).await?;
+        if caller.key.is_some() { Ok(caller) } else { self.0.caller_in(headers, None).await }
     }
 }
 

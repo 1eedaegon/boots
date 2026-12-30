@@ -23,6 +23,8 @@ pub struct Caller {
     pub role: String,
     /// The organization the request is for, if it is for one.
     pub member: Option<Member>,
+    /// The id of the API key that asks, which `account` made. None if a person does.
+    pub key: Option<String>,
 }
 
 /// An organization and what someone is in it.
@@ -35,7 +37,7 @@ pub struct Member {
 impl Caller {
     /// The app itself, for what no person started.
     pub(crate) fn system() -> Self {
-        Self { account: String::new(), role: ADMIN.to_owned(), member: None }
+        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None }
     }
 
     pub fn is_admin(&self) -> bool {
@@ -44,6 +46,11 @@ impl Caller {
 
     pub fn org(&self) -> Option<&str> {
         self.member.as_ref().map(|member| member.org.as_str())
+    }
+
+    /// The account or, apart from it, the key: `key:<id>`.
+    pub(crate) fn who(&self) -> String {
+        who(&self.account, self.key.as_deref())
     }
 
     /// Whether what belongs to the account `owner` is theirs, or they are an admin.
@@ -87,7 +94,12 @@ impl Caller {
 
     /// The same person within `org`, without a membership if they have none. An
     /// admin is in every organization there is.
+    /// A key is in its own and in no other, whatever its maker is in.
     pub(crate) async fn within(&self, tx: &mut Tx, org: Option<&str>) -> Result<Self, StoreError> {
+        if self.key.is_some() {
+            let member = self.member.clone().filter(|member| Some(member.org.as_str()) == org);
+            return Ok(Self { member, ..self.clone() });
+        }
         let grade = match org {
             Some(org) if self.is_admin() => {
                 tx.get(&Key::new(ORGS, org)).await?.body.is_some().then(|| ADMIN.to_owned())
@@ -98,6 +110,11 @@ impl Caller {
         let member = org.zip(grade).map(|(org, grade)| Member { org: org.to_owned(), grade });
         Ok(Self { member, ..self.clone() })
     }
+}
+
+/// How events name who did something.
+pub(crate) fn who(account: &str, key: Option<&str>) -> String {
+    key.map_or_else(|| account.to_owned(), |key| format!("key:{key}"))
 }
 
 /// The grade `account` has in `org`, if it is a member.

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::Semaphore;
 
+use super::keys::PREFIX;
 use super::signed::mac;
 use crate::access::Caller;
 pub(super) use crate::cx::ACCOUNTS;
@@ -34,7 +35,7 @@ const FAILURES: &str = "_failures";
 pub(super) const IN_ORG: &str = "x-org";
 const TOKEN_DAYS: i64 = 30;
 const DEVICE_DAYS: i64 = 180;
-const DAY_MS: i64 = 86_400_000;
+pub(super) const DAY_MS: i64 = 86_400_000;
 const SHORTEST_PASSWORD: usize = 10;
 const LONGEST_PASSWORD: usize = 200;
 const LONGEST_EMAIL: usize = 254;
@@ -98,7 +99,7 @@ pub(super) struct NewPassword {
 }
 
 pub(super) struct Auth {
-    engine: Arc<Engine>,
+    pub(super) engine: Arc<Engine>,
     key: Vec<u8>,
     hashing: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
@@ -113,6 +114,11 @@ impl Account {
         let body = doc.body.clone().ok_or_else(|| Fault::new(404, "there is no such account"))?;
         serde_json::from_value(body).map_err(|error| Fault::new(500, format!("an account does not read: {error}")))
     }
+}
+
+/// What stands for the sender in `headers`: a token or an API key.
+pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// What the signature of a device is of.
@@ -291,10 +297,11 @@ impl Auth {
         self.changed(id, change, password).await.map(|_| ())
     }
 
-    /// Who sends a request with `headers`.
+    /// The person who sends a request with `headers`. An API key is refused:
+    /// `caller_or_key` is for what programs may do too.
     pub async fn caller(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let (token, found) = self.token_of(headers).await?;
-        Ok(Caller { account: token.account, role: found.role, member: None })
+        Ok(Caller { account: token.account, role: found.role, member: None, key: None })
     }
 
     /// The same within an organization: `org` or else the one `x-org` names, if
@@ -313,9 +320,11 @@ impl Auth {
     }
 
     async fn token_of(&self, headers: &HeaderMap) -> Fallible<(Token, Account)> {
-        let given = headers.get("authorization").and_then(|value| value.to_str().ok());
-        let given =
-            given.and_then(|value| value.strip_prefix("Bearer ")).ok_or_else(|| Fault::new(401, "sign in first"))?;
+        let given = bearer(headers).ok_or_else(|| Fault::new(401, "sign in first"))?;
+        if given.starts_with(PREFIX) {
+            self.key_caller(given).await?;
+            return Err(Fault::new(403, "this is for a person to do, not for an API key"));
+        }
         let again = || Fault::new(401, "sign in again");
         let token = self.opened(given).ok_or_else(again)?;
         let doc = self.engine.tx().get(&Key::new(ACCOUNTS, &token.account)).await?;
