@@ -63,3 +63,12 @@ async fn an_app_without_organizations_keeps_the_same_as_before() {
     let fields = |run: Value| run.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(fields(run_of(&now, "raise").await.1), fields(run_of(&before, "raise").await.1));
 }
+
+#[tokio::test]
+async fn what_was_written_before_it_was_dated_counts_from_now_on() {
+    let store = Memory::of(STORED).unwrap();
+    let (_, run) = run_of(&store, "buy").await;
+    let key = Key::new(ACCOUNTS, run["by"].as_str().unwrap());
+    let doc = store.get(&[key]).await.unwrap().remove(0);
+    assert!(doc.at > run["started_at"].as_i64().unwrap(), "{doc:?}");
+}

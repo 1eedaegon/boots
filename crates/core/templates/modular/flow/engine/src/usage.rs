@@ -172,7 +172,7 @@ pub(crate) fn left(metric: &str, used: i64, limit: i64) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Stored, Told};
+    use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Old, Stored, Told};
 
     #[tokio::test]
     async fn what_makes_no_sense_is_not_recorded() {
@@ -227,6 +227,9 @@ mod tests {
         }
         fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
             self.1.events(told)
+        }
+        fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64> {
+            self.1.remove(old)
         }
         fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64> {
             self.1.add_up(now, limit)

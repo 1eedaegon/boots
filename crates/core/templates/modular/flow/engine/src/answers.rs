@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -15,13 +16,13 @@ use crate::engine::{After, Engine, Fallible, Fault, HELD_MS, Launch, RACES, curr
 use crate::run::{RUNS, Run, StepRun, StepState};
 use crate::spec::{Kind, STARTER, Step};
 use crate::steps::{
-    Place, answered_wait, asked, fail, finish, late, set, stuck, task_key, told_reply, visible, waits_at,
+    Place, Whose, answered_wait, asked, fail, finish, late, set, stuck, task_key, told_reply, visible, waits_at,
 };
 use crate::store::Key;
 use crate::tx::Author;
 
 /// Webhook deliveries that were processed, by hook and delivery id.
-const HOOKS: &str = "_hook";
+pub(crate) const HOOKS: &str = "_hook";
 /// How often a call shows that it is under way: a few times before it is given up on.
 const HOLD_AGAIN: Duration = Duration::from_millis(HELD_MS.unsigned_abs() / 4);
 
@@ -140,8 +141,9 @@ impl Engine {
                 }
                 return Ok(());
             }
-            let waits = &met["waits"];
-            let kept = if waits.is_null() { json!({"told": told}) } else { json!({"told": told, "waits": waits}) };
+            let (waits, of) = (&met["waits"], &met["of"]);
+            let kept =
+                if waits.is_null() { json!({"told": told}) } else { json!({"told": told, "waits": waits, "of": of}) };
             tx.put(place.key.clone(), "", Some(kept), None).await?;
             let (run_id, step) = (waits["run"].as_str().unwrap_or(""), waits["step"].as_str().unwrap_or(""));
             let run = if run_id.is_empty() { None } else { load(&mut tx, run_id).await? };
@@ -150,14 +152,17 @@ impl Engine {
                     let run = answered_wait(run, step, told_reply(&told))?;
                     self.settled(run_id, run, tx).await?.is_some()
                 }
-                Some(run) => {
-                    late(run_id, &run, step, &place, &told, &mut tx);
-                    let started = self.start_told(&mut tx, run.depth).await?;
+                None if run_id.is_empty() => tx.commit().await?,
+                // It ended without this, and may be removed by now.
+                run => {
+                    let kept = || Whose::deserialize(of).unwrap_or_default();
+                    let of = run.as_ref().map_or_else(kept, Whose::from);
+                    late(run_id, &of, step, &place, &told, &mut tx);
+                    let started = self.start_told(&mut tx, of.depth).await?;
                     let committed = tx.commit().await?;
                     self.take_up(if committed { started } else { Vec::new() });
                     committed
                 }
-                None => tx.commit().await?,
             };
             if committed {
                 return Ok(());

@@ -27,7 +27,7 @@ use crate::tx::Tx;
 /// Which account an email belongs to, so that none has two.
 pub(super) const EMAILS: &str = "_email";
 /// How often signing in with an email has failed lately.
-const FAILURES: &str = "_failures";
+pub(crate) const FAILURES: &str = "_failures";
 /// The header that names the organization a request is for.
 pub(super) const IN_ORG: &str = "x-org";
 /// What someone is told whom an organization let in, at what is not of it.

@@ -6,11 +6,14 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::engine::SIGNALS;
+use crate::run::RUNS;
 use crate::usage::{HOUR_MS, Usage, UsageHour};
 
 /// How long an id may be, in bytes, so that a store can have an index of them.
@@ -77,6 +80,33 @@ pub struct Doc {
     pub body: Option<Value>,
     /// When a run is to be looked at again, in milliseconds since the epoch.
     pub due_at: Option<i64>,
+    /// When it was written last.
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// What is removed because it is not kept any longer.
+#[derive(Debug, Clone)]
+pub struct Old<'a> {
+    pub what: What<'a>,
+    /// Only what was written before then.
+    pub before: i64,
+    pub now: i64,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum What<'a> {
+    /// The documents of a kind, except runs of these flows. Of runs only those that ended, and
+    /// of signals only those that a run got. That they were there is still known.
+    Docs(&'a str, Vec<&'a str>),
+    /// The same for runs of this flow only.
+    RunsOf(&'a str),
+    /// Whatever is known of documents of these kinds that are not there any more.
+    Removed(Vec<&'a str>),
+    Events,
+    /// Records of usage that were added to their hour.
+    Usage,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +165,9 @@ pub trait Store: Send + Sync {
     fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>>;
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>>;
 
+    /// Removes up to `limit` of what is old, and says how much it was.
+    fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64>;
+
     /// Keeps `usages`, each with its time, and says of each whether its key is new to its owner.
     fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>>;
     /// Adds up to `limit` of the records to the hours they are of, at `now`, and says how many it was.
@@ -156,6 +189,66 @@ struct Kept {
     metered: Metered,
     /// Whether it changed since it was last told whole.
     changed: bool,
+}
+
+/// Whether nobody needs it any more: it is a run that ended, a signal that a run got, or
+/// neither.
+fn is_over(kind: &str, body: &Value) -> bool {
+    match kind {
+        RUNS => body["state"] == "done" || body["state"] == "failed",
+        SIGNALS => body.get("told").is_some() && body.get("waits").is_some(),
+        _ => true,
+    }
+}
+
+impl Kept {
+    fn remove(&mut self, old: &Old<'_>) -> i64 {
+        let limit = usize::try_from(old.limit).unwrap_or(0);
+        let count = match &old.what {
+            What::Docs(kind, except) => self
+                .empty(old, limit, |key, body| key.kind == *kind && !except.iter().any(|flow| body["flow"] == *flow)),
+            What::RunsOf(flow) => self.empty(old, limit, |key, body| key.kind == RUNS && body["flow"] == *flow),
+            What::Removed(kinds) => {
+                let gone = |(key, doc): &(&Key, &Doc)| {
+                    doc.body.is_none() && doc.at < old.before && kinds.contains(&key.kind.as_str())
+                };
+                let gone: Vec<Key> = self.docs.iter().filter(gone).take(limit).map(|(key, _)| key.clone()).collect();
+                self.docs.retain(|key, _| !gone.contains(key));
+                gone.len()
+            }
+            What::Events => {
+                // The last one stays, as the next is numbered after it.
+                let most = limit.min(self.events.len().saturating_sub(1));
+                let count = self.events.iter().take(most).take_while(|event| event.at < old.before).count();
+                self.events.drain(..count);
+                count
+            }
+            What::Usage => {
+                let records = &mut self.metered.records;
+                let was = records.len();
+                let mut left = limit;
+                records.retain(|record| {
+                    let stays = left == 0 || record.added_at.is_none_or(|at| at >= old.before);
+                    left -= usize::from(!stays);
+                    stays
+                });
+                was - records.len()
+            }
+        };
+        i64::try_from(count).unwrap_or(i64::MAX)
+    }
+
+    /// Deletes the documents that are old, over and among `of`.
+    fn empty(&mut self, old: &Old<'_>, limit: usize, of: impl Fn(&Key, &Value) -> bool) -> usize {
+        let is_old = |(key, doc): &(&Key, &mut Doc)| {
+            let body = doc.body.as_ref();
+            doc.at < old.before && body.is_some_and(|body| of(key, body) && is_over(&key.kind, body))
+        };
+        let emptied = self.docs.iter_mut().filter(is_old).take(limit).map(|(_, doc)| {
+            *doc = Doc { version: doc.version + 1, owner: doc.owner.clone(), at: old.now, ..Doc::default() };
+        });
+        emptied.count()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -230,7 +323,11 @@ impl Memory {
             Whole::Metered(docs, events, metered) => (docs, events, metered),
             Whole::Before(docs, events) => (docs, events, Metered::default()),
         };
-        Ok(Self(Mutex::new(Kept { docs: docs.into_iter().collect(), events, metered, changed: false })))
+        // Those of before `at` count from now on, as in PostgreSQL.
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now = i64::try_from(since.as_millis()).unwrap_or(i64::MAX);
+        let dated = |(key, doc): (Key, Doc)| (key, Doc { at: if doc.at == 0 { now } else { doc.at }, ..doc });
+        Ok(Self(Mutex::new(Kept { docs: docs.into_iter().map(dated).collect(), events, metered, changed: false })))
     }
 
     /// Tells all it keeps, if that changed since it was last told.
@@ -268,7 +365,7 @@ impl Store for Memory {
                 kept.changed = true;
                 kept.docs.extend(batch.put);
                 for event in batch.events {
-                    let seq = kept.events.len() as i64 + 1;
+                    let seq = kept.events.last().map_or(0, |event| event.seq) + 1;
                     kept.events.push(Event { seq, ..event });
                 }
             }
@@ -323,6 +420,15 @@ impl Store for Memory {
                 .collect()
         });
         Box::pin(async { found })
+    }
+
+    fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64> {
+        let count = self.with(|kept| {
+            let count = kept.remove(&old);
+            kept.changed |= count > 0;
+            count
+        });
+        Box::pin(async { count })
     }
 
     fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {

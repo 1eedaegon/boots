@@ -9,7 +9,8 @@ use sqlx::{AssertSqlSafe, Connection, QueryBuilder, Row, raw_sql};
 use serde_json::Value;
 
 use crate::engine::new_id;
-use crate::store::{Batch, Doc, Event, Key, Listed, Store, StoreError, Stored, Told};
+use crate::run::RUNS;
+use crate::store::{Batch, Doc, Event, Key, Listed, Old, Store, StoreError, Stored, Told, What};
 use crate::usage::{HOUR_MS, Usage, UsageHour};
 
 /// Any number that says "these tables", so that two processes that start
@@ -27,6 +28,22 @@ pub(super) const CONNECTIONS: u32 = 10;
 /// process was stopped, as it is between requests in some places.
 const ALIVE: Duration = Duration::from_secs(1);
 
+/// What PostgreSQL says when a lock was not to be had in time, and how often it is tried again.
+const LOCKED: &str = "55P03";
+const MAKING_TRIES: u32 = 15;
+
+/// Gives the documents of a version before the time at which this runs, without writing them. Nobody
+/// gets at the table meanwhile, so this is committed before the indexes are made.
+const DATED: &str = r"
+do $$ begin
+    if to_regclass('flow_docs') is not null
+        and not exists (select from pg_attribute where attrelid = to_regclass('flow_docs') and attname = 'at') then
+        alter table flow_docs add column at bigint not null default (extract(epoch from now()) * 1000)::bigint;
+    end if;
+end $$;
+";
+
+/// Making an index keeps others from writing, not from reading: about 2 s for a million documents.
 const TABLES: &str = r#"
 create table if not exists flow_docs (
     kind text collate "C" not null,
@@ -35,10 +52,16 @@ create table if not exists flow_docs (
     owner text not null,
     body jsonb,
     due_at bigint,
+    -- When it was written last. A server of before leaves it as it is.
+    at bigint not null default (extract(epoch from now()) * 1000)::bigint,
     primary key (kind, id)
 );
 create index if not exists flow_docs_owned on flow_docs (kind, owner, id) where body is not null;
 create index if not exists flow_docs_having on flow_docs using gin (body jsonb_path_ops) where left(kind, 1) <> '_';
+create index if not exists flow_docs_old on flow_docs (kind, at) where left(kind, 1) = '_' and body is not null
+    and (kind <> '_run' or body ->> 'state' in ('done', 'failed'))
+    and (kind <> '_signal' or (body -> 'told' is not null and body -> 'waits' is not null));
+create index if not exists flow_docs_removed on flow_docs (kind, at) where left(kind, 1) = '_' and body is null;
 create index if not exists flow_docs_due on flow_docs (due_at) where due_at is not null;
 create table if not exists flow_events (
     seq bigint generated always as identity primary key,
@@ -60,6 +83,7 @@ create table if not exists flow_usage (
     added_at bigint,
     primary key (owner, key)
 );
+create index if not exists flow_usage_added on flow_usage (added_at) where added_at is not null;
 create index if not exists flow_usage_new on flow_usage (owner, metric, at) where added_at is null;
 create sequence if not exists flow_usage_changes;
 create table if not exists flow_usage_hours (
@@ -101,13 +125,13 @@ with shared as materialized (
     select (select count(*) from shared) = cardinality($1::text[])
         and (select count(*) from taken) = cardinality($4::text[]) as ok
 ), put as (
-    insert into flow_docs (kind, id, version, owner, body, due_at)
-    select p.* from unnest($7::text[], $8::text[], $9::bigint[], $10::text[], $11::jsonb[], $12::bigint[])
-        as p(kind, id, version, owner, body, due_at), held
+    insert into flow_docs (kind, id, version, owner, body, due_at, at)
+    select p.* from unnest($7::text[], $8::text[], $9::bigint[], $10::text[], $11::jsonb[], $12::bigint[], $21::bigint[])
+        as p(kind, id, version, owner, body, due_at, at), held
     where held.ok
     order by p.kind, p.id
     on conflict (kind, id) do update set
-        version = excluded.version, owner = excluded.owner, body = excluded.body, due_at = excluded.due_at
+        version = excluded.version, owner = excluded.owner, body = excluded.body, due_at = excluded.due_at, at = excluded.at
     where flow_docs.version = greatest(excluded.version - 1, 0)
     returning 1
 ), telling as materialized (
@@ -121,6 +145,35 @@ with shared as materialized (
 )
 select held.ok and 1 / (case when (select count(*) from put) = cardinality($7::text[]) then 1 else 0 end) = 1
 from held";
+
+/// Deletes documents that are over, and keeps that they were there: version and all, as a request
+/// that read one meanwhile is not to take a new one for it. Of what others remove, it takes none.
+/// $5 is the flow if only its runs are meant.
+const REMOVE_DOCS: &str = r"
+update flow_docs d set body = null, due_at = null, version = d.version + 1, at = $4
+from (
+    select kind, id from flow_docs where kind = $1 and at < $2 and left(kind, 1) = '_' and body is not null
+        and (kind <> '_run' or body ->> 'state' in ('done', 'failed'))
+        and (kind <> '_signal' or (body -> 'told' is not null and body -> 'waits' is not null))
+        and ($5::text is null or body ->> 'flow' = $5) and (body ->> 'flow' = any($6::text[])) is not true
+    order by at limit $3 for update skip locked
+) old where d.kind = old.kind and d.id = old.id";
+
+const REMOVE_REMOVED: &str = r"
+delete from flow_docs d using (
+    select kind, id from flow_docs where kind = any($1::text[]) and at < $2 and left(kind, 1) = '_' and body is null
+    limit $3 for update skip locked
+) old where d.kind = old.kind and d.id = old.id";
+
+/// Only looks at the first ones, as they are told in the order of time.
+const REMOVE_EVENTS: &str = r"
+delete from flow_events e using (select seq, at from flow_events order by seq limit $2) old
+where e.seq = old.seq and old.at < $1";
+
+const REMOVE_USAGE: &str = r"
+delete from flow_usage u using (
+    select owner, key from flow_usage where added_at < $1 limit $2 for update skip locked
+) old where u.owner = old.owner and u.key = old.key";
 
 /// In the order of their keys, so that two servers that write the same ones do not wait for each other.
 const RECORD: &str = r"
@@ -200,12 +253,29 @@ impl Postgres {
             })
             .connect_with(to)
             .await?;
-        let mut making = pool.begin().await?;
-        sqlx::query("select pg_advisory_xact_lock($1)").bind(MAKING).execute(&mut *making).await?;
-        raw_sql(TABLES).execute(&mut *making).await?;
-        making.commit().await?;
+        for sql in [DATED, TABLES] {
+            let mut tries = 1;
+            while let Err(error) = make(&pool, sql).await {
+                let busy = error.as_database_error().and_then(|error| error.code()).is_some_and(|code| code == LOCKED);
+                if !busy || tries == MAKING_TRIES {
+                    return Err(error.into());
+                }
+                tries += 1;
+            }
+        }
         Ok(Self(pool))
     }
+}
+
+/// Runs `sql` while no other server does, however long it takes. It does not wait long for a
+/// table, as all others at the table would wait behind it.
+async fn make(pool: &PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
+    let mut making = pool.begin().await?;
+    raw_sql("set local statement_timeout = 0").execute(&mut *making).await?;
+    sqlx::query("select pg_advisory_xact_lock($1)").bind(MAKING).execute(&mut *making).await?;
+    raw_sql("set local lock_timeout = '2s'").execute(&mut *making).await?;
+    raw_sql(sql).execute(&mut *making).await?;
+    making.commit().await
 }
 
 /// The kinds, ids and versions of `expected`, each on its own.
@@ -219,6 +289,7 @@ fn doc(row: &PgRow) -> Result<Doc, sqlx::Error> {
         owner: row.try_get("owner")?,
         body: row.try_get("body")?,
         due_at: row.try_get("due_at")?,
+        at: row.try_get("at")?,
     })
 }
 
@@ -228,7 +299,8 @@ impl Store for Postgres {
             let kinds: Vec<&str> = keys.iter().map(|key| key.kind.as_str()).collect();
             let ids: Vec<&str> = keys.iter().map(|key| key.id.as_str()).collect();
             let rows = sqlx::query(
-                "select coalesce(d.version, 0) as version, coalesce(d.owner, '') as owner, d.body, d.due_at
+                "select coalesce(d.version, 0) as version, coalesce(d.owner, '') as owner, d.body, d.due_at,
+                     coalesce(d.at, 0) as at
                  from unnest($1::text[], $2::text[]) with ordinality as k(kind, id, nth)
                  left join flow_docs d on d.kind = k.kind and d.id = k.id order by k.nth",
             )
@@ -272,6 +344,7 @@ impl Store for Postgres {
                 .bind(events.iter().map(|event| event.run.clone()).collect::<Vec<_>>())
                 .bind(events.iter().map(|event| event.data.clone()).collect::<Vec<_>>())
                 .bind(TELLING)
+                .bind(docs.iter().map(|doc| doc.at).collect::<Vec<_>>())
                 .fetch_one(&self.0)
                 .await;
             match done {
@@ -285,7 +358,7 @@ impl Store for Postgres {
         Box::pin(async move {
             // Only what is asked for is in the statement, so that each is planned for the index it needs.
             let mut sql = QueryBuilder::new(
-                "select id, version, owner, body, due_at from flow_docs where body is not null and kind = ",
+                "select id, version, owner, body, due_at, at from flow_docs where body is not null and kind = ",
             );
             sql.push_bind(of.kind);
             if let Some(owner) = of.owner {
@@ -341,6 +414,23 @@ impl Store for Postgres {
                 })
             };
             Ok(rows.iter().map(event).collect::<Result<_, sqlx::Error>>()?)
+        })
+    }
+
+    fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64> {
+        Box::pin(async move {
+            let Old { what, before, now, limit } = old;
+            let docs = |kind: &'a str, only: Option<&'a str>, except: Vec<&'a str>| {
+                sqlx::query(REMOVE_DOCS).bind(kind).bind(before).bind(limit).bind(now).bind(only).bind(except)
+            };
+            let query = match what {
+                What::Docs(kind, except) => docs(kind, None, except),
+                What::RunsOf(flow) => docs(RUNS, Some(flow), Vec::new()),
+                What::Removed(kinds) => sqlx::query(REMOVE_REMOVED).bind(kinds).bind(before).bind(limit),
+                What::Events => sqlx::query(REMOVE_EVENTS).bind(before).bind(limit),
+                What::Usage => sqlx::query(REMOVE_USAGE).bind(before).bind(limit),
+            };
+            Ok(i64::try_from(query.execute(&self.0).await?.rows_affected()).unwrap_or(i64::MAX))
         })
     }
 
@@ -484,5 +574,60 @@ mod tests {
         assert_eq!(store.used("acme", "tokens", 3 * HOUR_MS).await.unwrap(), 800);
         // None is left to be added.
         assert_eq!(store.add_up(5, 100).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn servers_that_remove_at_once_remove_each_once_and_no_more_than_asked() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let store = Postgres::connect_apart(&url).await.unwrap();
+        let run = |nth: i64| {
+            let state = if nth % 2 == 0 { "done" } else { "waiting" };
+            let doc = Doc { version: 1, body: Some(json!({"state": state, "flow": "a"})), at: nth, ..Doc::default() };
+            (Key::new(RUNS, &format!("{nth:04}")), doc)
+        };
+        assert!(store.commit(Batch { put: (0..1_000).map(run).collect(), ..Batch::default() }).await.unwrap());
+        let old = |what: What<'static>, limit| Old { what, before: 800, now: 5_000, limit };
+        let docs = || What::Docs(RUNS, Vec::new());
+        assert_eq!(store.remove(old(docs(), 30)).await.unwrap(), 30);
+        let removing = async || {
+            let mut count = 0;
+            for _ in 0..20 {
+                count += store.remove(old(docs(), 50)).await.unwrap();
+            }
+            count
+        };
+        let (a, b, c) = tokio::join!(removing(), removing(), removing());
+        assert_eq!(a + b + c, 370);
+        let left = store.list(Listed { kind: RUNS, limit: 2_000, ..Listed::default() }).await.unwrap();
+        assert_eq!(left.len(), 600);
+        // Whoever read one before does not take a new one for it.
+        let (key, doc) = run(0);
+        let late = Batch { expect: vec![(key, 1)], put: vec![(Key::new("x", "y"), doc)], ..Batch::default() };
+        assert!(!store.commit(late).await.unwrap());
+        let gone = || Old { before: 6_000, ..old(What::Removed(vec![RUNS]), 300) };
+        assert_eq!((store.remove(gone()).await.unwrap(), store.remove(gone()).await.unwrap()), (300, 100));
+    }
+
+    #[tokio::test]
+    async fn the_tables_of_a_version_before_get_what_is_new() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let store = Postgres::connect_apart(&url).await.unwrap();
+        let before = "drop index flow_docs_old, flow_docs_removed; alter table flow_docs drop column at;
+            insert into flow_docs (kind, id, version, owner, body) values ('_run', 'r', 1, 'a', '{\"state\": \"done\"}')";
+        raw_sql(before).execute(&store.0).await.unwrap();
+        for sql in [DATED, TABLES] {
+            make(&store.0, sql).await.unwrap();
+        }
+        let doc = store.get(&[Key::new(RUNS, "r")]).await.unwrap().remove(0);
+        // As if it was written when the column came.
+        assert!((millis() - doc.at).abs() < 60_000, "{doc:?}");
+        for sql in [DATED, TABLES] {
+            make(&store.0, sql).await.unwrap();
+        }
+    }
+
+    fn millis() -> i64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        i64::try_from(now.as_millis()).unwrap()
     }
 }

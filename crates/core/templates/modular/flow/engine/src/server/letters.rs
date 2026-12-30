@@ -34,7 +34,7 @@ const STEP: &str = "send";
 /// What starts it.
 const DUE: &str = "_mail.due";
 /// How many letters of a kind went to an address lately.
-const SENT: &str = "_sent";
+pub(crate) const SENT: &str = "_sent";
 pub(super) const HOUR_MS: i64 = 3_600_000;
 /// How long a link holds that sets a password.
 const RESET_MS: i64 = HOUR_MS;

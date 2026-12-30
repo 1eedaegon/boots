@@ -15,6 +15,10 @@ pub const ADMIN: &str = "admin";
 pub(crate) const CALL_TIMEOUT_MS: i64 = 60_000;
 /// How many times a `call` step is tried again unless it says otherwise.
 const CALL_RETRIES: u32 = 3;
+const DAY_MS: i64 = 86_400_000;
+/// How long keys are kept at least. Stripe and Paddle send a webhook again for three days, and
+/// an invitation holds for a week.
+const SHORTEST_KEYS_MS: i64 = 7 * DAY_MS;
 /// Names the API keeps for itself under `/api`.
 const TAKEN: [&str; 14] = [
     "accounts",
@@ -57,6 +61,19 @@ pub struct Spec {
     pub grades: Vec<String>,
     pub records: IndexMap<String, Record>,
     pub flows: IndexMap<String, Flow>,
+    pub keep: Keep,
+}
+
+/// How long what piles up is kept, in milliseconds; for good if none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keep {
+    /// Runs, from when they ended.
+    pub runs: Option<i64>,
+    /// What keeps something from being done twice: idempotency keys, signals that a run got,
+    /// webhook deliveries, and records of usage that are in their hour.
+    pub keys: Option<i64>,
+    /// The events, which are also the history of records.
+    pub events: Option<i64>,
 }
 
 /// A kind of thing the app keeps.
@@ -162,6 +179,8 @@ struct RawSpec {
     records: IndexMap<String, RawRecord>,
     #[serde(default)]
     flows: IndexMap<String, RawFlow>,
+    #[serde(default)]
+    keep: RawKeep,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +194,14 @@ struct RawRecord {
     crud: Many,
     #[serde(default)]
     read: Many,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawKeep {
+    runs: Option<String>,
+    keys: Option<String>,
+    events: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -340,7 +367,29 @@ fn check(raw: RawSpec, problems: &mut Problems) -> Spec {
         let flow = check_flow(flow, &place, &names, &records, &mut taken, problems);
         flows.insert(name, flow);
     }
-    Spec { name: raw.name, roles, signup, grades, records, flows }
+    let keep = check_keep(&raw.keep, problems);
+    Spec { name: raw.name, roles, signup, grades, records, flows, keep }
+}
+
+fn check_keep(raw: &RawKeep, problems: &mut Problems) -> Keep {
+    let mut time = |name: &str, text: &Option<String>, shortest: i64| {
+        let place = format!("keep.{name}");
+        let text = text.as_ref()?;
+        let Some(ms) = duration_ms(text) else {
+            problems.add(&place, format!("`{text}` is not a time such as `30d` (s, m, h, d)"));
+            return None;
+        };
+        if ms < shortest {
+            problems
+                .add(&place, format!("keep them for {}d or more: what they stop may still come", shortest / DAY_MS));
+        }
+        Some(ms)
+    };
+    Keep {
+        runs: time("runs", &raw.runs, 0),
+        keys: time("keys", &raw.keys, SHORTEST_KEYS_MS),
+        events: time("events", &raw.events, 0),
+    }
 }
 
 /// Who may be named where.

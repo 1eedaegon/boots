@@ -86,7 +86,7 @@ impl Tx {
         body.as_ref().map_or(Ok(()), fits)?;
         self.get(&key).await?;
         let was = self.read.get(&key).map_or(0, |doc| doc.version);
-        self.written.insert(key, Doc { version: was + 1, owner: owner.to_owned(), body, due_at });
+        self.written.insert(key, Doc { version: was + 1, owner: owner.to_owned(), body, due_at, at: self.now });
         Ok(())
     }
 

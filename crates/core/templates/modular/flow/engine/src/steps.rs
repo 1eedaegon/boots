@@ -2,6 +2,7 @@
 //! go on, how one ends, and where it waits.
 
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::access::Caller;
@@ -10,7 +11,7 @@ use crate::engine::{Fallible, Fault, HIDDEN, SIGNALS, TASKS};
 use crate::run::{Run, State, StepRun, StepState};
 use crate::spec::{Kind, STARTER, Step, TIMEOUT};
 use crate::store::{Key, StoreError};
-use crate::tx::Tx;
+use crate::tx::{Author, Tx};
 
 /// Notes that nobody knows how `step` stands, which a person must see to.
 pub(crate) fn stuck(run_id: &str, run: &mut Run, step: &Step, tx: &mut Tx) {
@@ -91,25 +92,51 @@ pub(crate) enum Claim {
 }
 
 /// Has what comes to `place` be for `step` of this run and for no other.
-pub(crate) async fn claim(tx: &mut Tx, place: &Place, run_id: &str, step: &Step) -> Result<Claim, StoreError> {
+pub(crate) async fn claim(
+    tx: &mut Tx,
+    place: &Place,
+    run_id: &str,
+    run: &Run,
+    step: &Step,
+) -> Result<Claim, StoreError> {
     let met = tx.get(&place.key).await?.body.unwrap_or_default();
     let mine = json!({"run": run_id, "step": step.name});
+    // For `late`, if the run is removed by then.
+    let of = Whose::from(run);
     if met.get("waits").is_some_and(|waits| *waits != mine) {
         return Ok(Claim::Taken);
     }
     let told = met.get("told").cloned();
     let kept = match &told {
-        Some(told) => json!({"told": told, "waits": mine}),
-        None => json!({"waits": mine}),
+        Some(told) => json!({"told": told, "waits": mine, "of": of}),
+        None => json!({"waits": mine, "of": of}),
     };
     tx.put(place.key.clone(), "", Some(kept), None).await?;
     Ok(told.map_or(Claim::Mine, Claim::Told))
 }
 
+/// What there is to say of a run when what it waited for comes late.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Whose {
+    flow: String,
+    by: String,
+    key: Option<String>,
+    org: Option<String>,
+    pub depth: u32,
+}
+
+impl From<&Run> for Whose {
+    fn from(run: &Run) -> Self {
+        let org = run.org().map(str::to_owned);
+        Self { flow: run.flow.clone(), by: run.by.clone(), key: run.key.clone(), org, depth: run.depth }
+    }
+}
+
 /// Tells that what `step` waited for did come, but the run went on without it.
-pub(crate) fn late(run_id: &str, run: &Run, step: &str, place: &Place, told: &Value, tx: &mut Tx) {
-    let author = run.author(run_id);
-    let data = json!({"flow": run.flow, "step": step, "ref": place.reference, "told": told});
+pub(crate) fn late(run_id: &str, of: &Whose, step: &str, place: &Place, told: &Value, tx: &mut Tx) {
+    let author = Author { by: of.by.clone(), key: of.key.clone(), run: Some(run_id.to_owned()), org: of.org.clone() };
+    let data = json!({"flow": of.flow, "step": step, "ref": place.reference, "told": told});
     tx.tell("run.late".to_owned(), &Key::new("run", run_id), data, &author);
 }
 

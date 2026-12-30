@@ -14,7 +14,7 @@ use super::http;
 use super::schema;
 use super::tester::{Client, Tester};
 use crate::access::membership;
-use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Store, Stored, Told};
+use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Old, Store, Stored, Told};
 use crate::tx::Tx;
 use crate::usage::{Usage, UsageHour};
 
@@ -354,6 +354,9 @@ impl Store for PutsOut {
     }
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
         self.store.events(told)
+    }
+    fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64> {
+        self.store.remove(old)
     }
     fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
         self.store.record(usages)
