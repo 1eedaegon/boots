@@ -15,12 +15,17 @@ use tower::ServiceExt;
 
 use super::auth::{Account, Auth, IN_ORG};
 use super::http;
+use super::letters::{self, Letters};
 use super::postgres::Postgres;
+use super::signer::Signer;
 use crate::app::{App, Signal, WebhookEvent};
 use crate::engine::Engine;
 use crate::mail::{Mail, Mailer};
 use crate::spec::{ADMIN, duration_ms};
 use crate::store::{Memory, Store};
+
+/// What links in mail begin with.
+const TEST_URL: &str = "https://app.test";
 
 /// Runs an app as it is served, without a network or a database. Each call ends
 /// once nothing more is being done, so a test never waits or sleeps.
@@ -75,10 +80,13 @@ impl Tester {
     pub(super) fn with(app: App, store: Arc<dyn Store>) -> Self {
         let mails = Outbox::default();
         let app = app.mailer(mails.clone());
+        let signer = Signer::new(b"only for tests");
+        let letters = Letters { signer: signer.clone(), url: TEST_URL.to_owned(), words: app.words() };
+        let app = letters::with(app, letters);
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).unwrap_or_else(|problems| panic!("{}", super::told(problems)));
         engine.hurried.store(true, Ordering::SeqCst);
-        let auth = Arc::new(Auth::new(Arc::clone(&engine), b"only for tests".to_vec()));
+        let auth = Arc::new(Auth::new(Arc::clone(&engine), signer, true));
         let router = http::router(Arc::clone(&engine), Arc::clone(&auth), hooks, Router::new());
         Self { engine, auth, router, mails }
     }
@@ -95,7 +103,7 @@ impl Tester {
     /// Someone new with this role.
     pub async fn someone(&self, role: &str) -> Client {
         let email = format!("{}@test.example", crate::engine::new_id(self.engine.now()));
-        let opened = self.auth.open_hashed(email, String::new(), role).await;
+        let opened = self.auth.open_hashed(email, String::new(), role, false).await;
         let (id, account) = opened.unwrap_or_else(|fault| panic!("{}", fault.message));
         self.signed_in(&id, &account)
     }
@@ -156,6 +164,14 @@ impl Tester {
     pub fn mails(&self, address: &str) -> Vec<Mail> {
         let mails = self.mails.0.lock().unwrap_or_else(PoisonError::into_inner);
         mails.iter().filter(|mail| mail.to == address).cloned().collect()
+    }
+
+    /// The token of the newest link of this kind (`reset`, `confirm`, `invite`) that was mailed to `address`.
+    pub fn link(&self, address: &str, kind: &str) -> Option<String> {
+        let begins = format!("{TEST_URL}/#{kind}=");
+        let of =
+            |mail: &Mail| mail.text.split_whitespace().find_map(|word| Some(word.strip_prefix(&begins)?.to_owned()));
+        self.mails(address).iter().rev().find_map(of)
     }
 
     /// Lets time go by, such as `"3d"`: what ran out by then does.

@@ -17,6 +17,8 @@ const SETTINGS: &str = ".env.local";
 const DEV_STORE: &str = "file:target/dev-data.json";
 /// Has the server print mail instead of sending it.
 const PRINT_MAIL: &str = "print";
+/// Where the web app is, for the links in mail.
+const DEV_WEB: &str = "http://localhost:3000";
 const LOOK: Duration = Duration::from_millis(300);
 /// How much is printed of what one tool finds wrong.
 const MOST_LINES: usize = 60;
@@ -129,7 +131,11 @@ struct Server<'a> {
 impl<'a> Server<'a> {
     fn new(root: &'a Path, config: &'a Workspace) -> Result<Self> {
         let mut settings = settings(root)?;
-        for (name, value) in [("DATABASE_URL", DEV_STORE), ("SMTP_URL", PRINT_MAIL)] {
+        for (name, value) in [
+            ("DATABASE_URL", DEV_STORE),
+            ("SMTP_URL", PRINT_MAIL),
+            ("APP_URL", DEV_WEB),
+        ] {
             if !settings.iter().any(|(set, _)| set == name) {
                 settings.push((name.to_owned(), value.to_owned()));
             }

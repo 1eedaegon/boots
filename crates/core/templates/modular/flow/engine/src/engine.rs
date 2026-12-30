@@ -151,7 +151,7 @@ impl Drop for Busy {
 impl Engine {
     pub fn new(app: App, store: Arc<dyn Store>) -> Result<Arc<Self>, Vec<String>> {
         let mailer = app.mailer.clone();
-        let (spec, handlers) = app.checked()?;
+        let (spec, handlers) = app.ready()?;
         Ok(Arc::new(Self {
             spec: Arc::new(spec),
             handlers,

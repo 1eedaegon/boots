@@ -21,6 +21,10 @@ Parameters:
     Type: String
     Default: ""
     Description: The address mail is from
+  AppUrl:
+    Type: String
+    Default: ""
+    Description: The address of the app, which links in mail begin with
 Conditions:
   HasAdmin: !Not [!Equals [!Ref Admin, ""]]
   HasMail: !Not [!Equals [!Ref SmtpUrl, ""]]
@@ -136,6 +140,7 @@ Resources:
           - Name: DATABASE_URL
             Value: !Sub postgres://app@${Database.Endpoint.Address}:${Database.Endpoint.Port}/app?sslmode=require
           - !If [HasMail, { Name: MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
+          - { Name: APP_URL, Value: !Ref AppUrl }
         Secrets:
           - { Name: PGPASSWORD, ValueFrom: !Ref DatabasePassword }
           - { Name: APP_TOKEN_KEY, ValueFrom: !Ref TokenKey }

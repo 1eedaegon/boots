@@ -16,11 +16,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::auth::{ACCOUNTS, DAY_MS};
+use super::auth::{ACCOUNTS, DAY_MS, sound_email};
 use super::http::{Answered, Api, Page, Shared, body, missing};
+use super::letters::{Due, count, count_to, tell_due};
 use super::routes::{Given, Routes, place};
+use super::signer::Signer;
 use crate::access::{Caller, MEMBERSHIPS, Member, ORGS, Since, grade_of, manages, membership};
 use crate::engine::{Fallible, Fault, new_id};
+use crate::letter::Letter;
 use crate::spec::{ORG, no_such};
 use crate::store::{Doc, Key};
 use crate::tx::{Author, Tx};
@@ -33,6 +36,8 @@ const INVITE_DAYS: i64 = 7;
 /// What a code begins with, so that one found somewhere is known for what it is.
 const CODE: &str = "inv_";
 const LONGEST_NAME: usize = 80;
+/// How many invitations an account may have mailed in a day.
+const MOST_MAILED: u64 = 50;
 
 /// An organization as it is kept.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -51,6 +56,29 @@ struct Invite {
     by: String,
     since: Since,
     until: i64,
+    /// Where it is mailed, and what its code is made from with the key of the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<String>,
+}
+
+/// The code of an invitation made from `seed`.
+fn code_of(signer: &Signer, seed: &str) -> String {
+    format!("{CODE}{}", signer.signature("invite", seed))
+}
+
+/// Where the invitation `id` is mailed, and its link; none if it does not hold any more.
+pub(super) async fn invited(tx: &mut Tx, signer: &Signer, id: &str) -> Fallible<Option<(String, Letter, String)>> {
+    let kept = tx.get(&Key::new(INVITES, id)).await?;
+    let invite = kept.body.and_then(|body| serde_json::from_value::<Invite>(body).ok());
+    let Some(Invite { email: Some(email), seed: Some(seed), by, .. }) = invite.filter(|one| one.until > tx.now) else {
+        return Ok(None);
+    };
+    let org = org_doc(tx, &kept.owner).await?.name;
+    let by = tx.get(&Key::new(ACCOUNTS, &by)).await?.body.unwrap_or_default();
+    let by = by["email"].as_str().unwrap_or_default().to_owned();
+    Ok(Some((email, Letter::Invite { org, by }, format!("invite={}", code_of(signer, &seed)))))
 }
 
 pub(super) fn routes(routes: Routes) -> Routes {
@@ -301,20 +329,38 @@ async fn invites(State(api): Shared, headers: HeaderMap, given: Given, Query(pag
 
 fn seen_invite(id: &str, invite: Option<&Value>) -> Value {
     let field = |name: &str| invite.map_or(Value::Null, |invite| invite[name].clone());
-    json!({"id": id, "grade": field("grade"), "until": field("until")})
+    json!({"id": id, "grade": field("grade"), "until": field("until"), "email": field("email")})
 }
 
-/// Makes a code that one person joins with. It is told here and not kept.
+/// Makes a code that one person joins with. It is told here and not kept. With an
+/// `email`, it is mailed there as well.
 async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     let (caller, org) = (api.auth.caller(&headers).await?, place(&given, "org"));
-    let code = secret(CODE)?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct New {
+        grade: String,
+        /// Where to mail it, if it is to be mailed.
+        email: Option<String>,
+    }
+    let seed = secret("")?;
+    let code = code_of(&api.auth.signer, &seed);
     let id = hash(&code);
-    let (api, caller, bytes, id) = (&*api, &caller, &bytes, &id);
+    let (api, caller, bytes, id, seed) = (&*api, &caller, &bytes, &id, &seed);
     let work = |mut tx: Tx| async move {
         let since = api.manager_of(&mut tx, caller, org).await?;
-        let Graded { grade } = body(bytes)?;
+        let New { grade, email } = body(bytes)?;
         api.known_grade(&grade)?;
-        let invite = Invite { grade, by: caller.account.clone(), since, until: tx.now + INVITE_DAYS * DAY_MS };
+        let email = email.map(|email| sound_email(&email)).transpose()?;
+        if let Some(email) = &email {
+            api.auth.sends_links()?;
+            count_to(&mut tx, "invite", email).await?;
+            count(&mut tx, &format!("invites by {}", caller.account), MOST_MAILED, DAY_MS).await?;
+            tell_due(&mut tx, &Due::Invite { invite: id.clone() }, &caller.account);
+        }
+        let seed = email.as_ref().map(|_| seed.clone());
+        let until = tx.now + INVITE_DAYS * DAY_MS;
+        let invite = Invite { grade, by: caller.account.clone(), since, until, email, seed };
         let kept = serde_json::to_value(&invite).map_err(|error| Fault::new(500, error.to_string()))?;
         tx.put(Key::new(INVITES, id), org, Some(kept.clone()), None).await?;
         tell(&mut tx, "invited", org, json!({"grade": invite.grade}), caller);

@@ -15,6 +15,8 @@ export interface Account {
   email: string
   role: Role
   blocked: boolean
+  /** Whether they showed that mail to `email` reaches them. */
+  confirmed: boolean
 }
 
 export interface Org {
@@ -42,6 +44,8 @@ export interface Invite {
   grade: string
   /** When it runs out, in ms. */
   until: number
+  /** Where it was mailed. */
+  email: string | null
 }
 
 export interface ApiKey {
@@ -101,11 +105,41 @@ interface Session {
 /** What the server gives a device, so that others who guess do not lock it out. */
 const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
 
+/**
+ * What a link in a mail brought, such as `#reset=...`. It is taken out of the address, which people share, and
+ * used once.
+ */
+const brought = new URLSearchParams(location.hash.slice(1))
+const LINKS = ['reset', 'confirm', 'invite'] as const
+type Link = (typeof LINKS)[number]
+const links = new Map(LINKS.flatMap((name) => (brought.get(name) ? [[name, brought.get(name)!] as const] : [])))
+if (links.size > 0) history.replaceState(history.state, '', location.pathname + location.search)
+
+/** The token of a link that was followed here, until it is `done` with. */
+export function useLink(name: Link): [token: string | null, done: () => void] {
+  const token = useSyncExternalStore(listen, () => links.get(name) ?? null)
+  const done = useCallback(() => {
+    links.delete(name)
+    tell()
+  }, [name])
+  return [token, done]
+}
+
+/** Confirms the address if a link to do so was followed here. It takes being signed in. */
+async function confirmLinked() {
+  const token = links.get('confirm')
+  if (!token || !session) return
+  links.delete('confirm')
+  const account = await call<Account>('POST', '/me/confirm', { token }).catch(() => null)
+  if (account && session?.account.id === account.id) setSession({ ...session, account })
+}
+
 function signedIn({ device, ...next }: Session & { device: string }) {
   localStorage.setItem(deviceOf(next.account.email), device)
   // A new password does not leave the organization; another account does.
   const org = session?.account.id === next.account.id ? session.org : undefined
   setSession({ ...next, org })
+  void confirmLinked()
 }
 
 function kept(): Session | null {
@@ -196,6 +230,14 @@ export const api = {
   newPassword: async (old: string, password: string) =>
     signedIn(await call('POST', '/password', { old, new: password })),
 
+  /** Mails a link that sets a new password, if the email has an account. */
+  forgotPassword: (email: string) => call<void>('POST', '/password/forgot', { email }),
+  /** Sets one with the token of that link, and signs in. */
+  resetPassword: async (token: string, password: string) =>
+    signedIn(await call('POST', '/password/reset', { token, password })),
+  /** Mails a link that confirms the address of the account; `account.confirmed` says whether it was. */
+  sendConfirm: () => call<void>('POST', '/me/confirm/send'),
+
   list: <R extends Named>(record: R, { where, ...query }: Query<R> & { before?: string } = {}) => {
     const given = Object.entries({ ...where, ...query }).filter(([, value]) => value !== undefined)
     const search = new URLSearchParams(given.map(([name, value]) => [name, String(value)]))
@@ -251,8 +293,9 @@ export const api = {
     /** Takes out a member, or leaves if it is oneself. */
     remove: (id: string, member: string) => call<void>('DELETE', `/orgs/${id}/members/${member}`),
     invites: (id: string) => call<Page<Invite>>('GET', `/orgs/${id}/invites`),
-    /** The code is told this once. */
-    invite: (id: string, grade: string) => call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade }),
+    /** The code is told this once. With an `email`, it is mailed there too. */
+    invite: (id: string, grade: string, email?: string) =>
+      call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade, email }),
     revoke: (id: string, invite: string) => call<void>('DELETE', `/orgs/${id}/invites/${invite}`),
   },
   /** For programs. `org` is needed if app.yaml has `orgs`, and so is the grade. */
@@ -268,6 +311,10 @@ export const api = {
   answer: (task: Pick<Task, 'run' | 'step'>, outcome?: string, data?: unknown) =>
     call<Run>('POST', `/runs/${task.run}/${task.step}`, { outcome, data }),
 }
+
+// Whoever follows a link to set a new password does not need who was signed in here.
+if (links.has('reset')) setSession(null)
+void confirmLinked()
 
 /** Goes to a web page outside the app, such as one to pay at: in the browser if this is a desktop or mobile app. */
 export async function openPage(url: string) {

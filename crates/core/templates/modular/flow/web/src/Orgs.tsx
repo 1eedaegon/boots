@@ -1,11 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, useAccount, useOrg, useOrgs, useQuery, type OrgDetail } from './api'
+import { api, useAccount, useLink, useOrg, useOrgs, useQuery, type OrgDetail } from './api'
 
 /** Chooses the organization that the app works in, makes new ones and joins others. */
 export default function Orgs() {
   const org = useOrg()
   const { data, error } = useOrgs()
   const [failed, setFailed] = useState('')
+  const [invitation, joined] = useLink('invite')
   const items = data?.items
   // What was listed before the one chosen was made or joined.
   const [outdated, setOutdated] = useState<typeof data>()
@@ -30,6 +31,12 @@ export default function Orgs() {
     }
   }
 
+  async function join(code: string) {
+    const org = await api.orgs.join(code.trim())
+    joined()
+    return org
+  }
+
   return (
     <section className="card">
       {items && items.length > 0 && (
@@ -44,7 +51,7 @@ export default function Orgs() {
           </select>
         </label>
       )}
-      <details open={items?.length === 0}>
+      <details open={items?.length === 0 || invitation !== null}>
         <summary>New organization or invitation</summary>
         <form onSubmit={(event) => submit(event, api.orgs.create)}>
           <label>
@@ -53,10 +60,10 @@ export default function Orgs() {
           </label>
           <button>Create</button>
         </form>
-        <form onSubmit={(event) => submit(event, (code) => api.orgs.join(code.trim()))}>
+        <form onSubmit={(event) => submit(event, join)}>
           <label>
             Invitation code
-            <input name="text" autoComplete="off" required />
+            <input name="text" autoComplete="off" defaultValue={invitation ?? ''} required />
           </label>
           <button>Join</button>
         </form>
@@ -122,8 +129,14 @@ function Invites({ detail, attempt }: { detail: OrgDetail; attempt: (work: () =>
 
   function invite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const grade = String(new FormData(event.currentTarget).get('grade'))
-    void attempt(async () => setCode((await api.orgs.invite(detail.id, grade)).code))
+    const form = event.currentTarget
+    const given = new FormData(form)
+    const [grade, email] = [String(given.get('grade')), String(given.get('email'))]
+    void attempt(async () => {
+      const made = await api.orgs.invite(detail.id, grade, email || undefined)
+      setCode(made.code)
+      form.reset()
+    })
   }
 
   return (
@@ -137,7 +150,11 @@ function Invites({ detail, attempt }: { detail: OrgDetail; attempt: (work: () =>
             ))}
           </select>
         </label>
-        <button>Make a code</button>
+        <label>
+          Mail it to (optional)
+          <input name="email" type="email" />
+        </label>
+        <button>Invite</button>
       </form>
       {code && (
         <p>
@@ -147,6 +164,7 @@ function Invites({ detail, attempt }: { detail: OrgDetail; attempt: (work: () =>
       {data?.items.map((one) => (
         <footer key={one.id}>
           <span className="quiet">
+            {one.email && `${one.email}, `}
             {one.grade}, until {new Date(one.until).toLocaleDateString()}
           </span>
           <button className="link" onClick={() => attempt(() => api.orgs.revoke(detail.id, one.id))}>

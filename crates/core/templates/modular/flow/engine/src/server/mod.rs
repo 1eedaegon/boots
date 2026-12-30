@@ -6,6 +6,7 @@ mod access_tests;
 mod auth;
 mod http;
 mod keys;
+mod letters;
 mod orgs;
 mod postgres;
 mod records;
@@ -13,6 +14,7 @@ mod routes;
 mod runs;
 mod schema;
 mod signed;
+mod signer;
 mod smtp;
 #[cfg(test)]
 mod stored_tests;
@@ -37,7 +39,9 @@ use crate::engine::{Engine, Fault};
 use crate::store::{Key, Memory, Store, StoreError};
 use crate::tx::Tx;
 use auth::Auth;
+use letters::Letters;
 use postgres::Postgres;
+use signer::Signer;
 pub use tester::{Answer, Client, Tester};
 
 /// How often due runs are looked for: those a crash cut short, waits that ran
@@ -136,10 +140,12 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
         if app.mailer.is_none() {
             app.mailer = smtp::from_env()?;
         }
+        let signer = Signer::new(&key);
+        let (app, links) = with_letters(app, &signer)?;
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;
         engine.works.store(works, Ordering::SeqCst);
-        let auth = Arc::new(Auth::new(Arc::clone(&engine), key));
+        let auth = Arc::new(Auth::new(Arc::clone(&engine), signer, links));
         if let Some(admin) = var("APP_ADMIN") {
             let (email, password) = admin.split_once(':').ok_or("APP_ADMIN is written `email:password`")?;
             auth.ensure_admin(email, password).await.map_err(|fault| format!("APP_ADMIN: {}", fault.message))?;
@@ -170,6 +176,24 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
         let _ = tokio::time::timeout(LAST_WORDS, last).await;
         file.map_or(Ok(()), |file| file.save())
     })
+}
+
+/// `app` with the letters it can send, and whether it can: it needs something that
+/// sends mail and `APP_URL`, which the links begin with.
+fn with_letters(app: App, signer: &Signer) -> Outcome<(App, bool)> {
+    let Some(url) = var("APP_URL") else {
+        if app.mailer.is_some() {
+            eprintln!("APP_URL is not set: no mail is sent to reset passwords, confirm addresses or invite");
+        }
+        return Ok((app, false));
+    };
+    let url = url.trim_end_matches('/').to_owned();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("APP_URL: `{url}` is not the address of the web app, such as https://app.example.com"));
+    }
+    let (words, able) = (app.words(), app.mailer.is_some());
+    // Also if this process cannot send: runs that another left are then tried again, and fail as mail does.
+    Ok((letters::with(app, Letters { signer: signer.clone(), url, words }), able))
 }
 
 /// Looks for due runs, and writes down what a file is to hold, now and then.

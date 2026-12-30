@@ -12,7 +12,7 @@ use crate::fields::{Fields, parse_fields};
 /// The role that may do and see everything.
 pub const ADMIN: &str = "admin";
 /// How long a `call` step is waited for unless it says otherwise.
-const CALL_TIMEOUT_MS: i64 = 60_000;
+pub(crate) const CALL_TIMEOUT_MS: i64 = 60_000;
 /// How many times a `call` step is tried again unless it says otherwise.
 const CALL_RETRIES: u32 = 3;
 /// Names the API keeps for itself under `/api`.
