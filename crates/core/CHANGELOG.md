@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/1eedaegon/boots/compare/boots-core-v0.2.0...boots-core-v0.2.1) - 2026-12-28
+
+### Added
+
+- deploy to AWS, Vercel with Supabase, or Cloudflare
+- choose the PostgreSQL version and where the app runs
+- one command makes a backend and its web, desktop and mobile apps
+- deploy the API with Compose, Helm, Kustomize or systemd
+- bootstrap modular workspaces and shared API contracts
+
+### Other
+
+- trim boilerplate and document the actual sample routes
+- streamline docs and update build tooling
+
 ## [0.2.0](https://github.com/1eedaegon/boots/compare/boots-core-v0.1.4...boots-core-v0.2.0) - 2026-01-20
 
 ### Added
