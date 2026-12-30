@@ -164,10 +164,12 @@ impl Cx {
         self.tx.lock().await.now
     }
 
-    /// The email of `account`, such as `cx.by()` or the `owner` of a record.
+    /// The email of `account`, such as `cx.by()` or the `owner` of a record. None if the
+    /// provider of an organization let them in: it may name an address that is not theirs.
     pub async fn email(&self, account: &str) -> Result<Option<String>> {
         let doc = self.tx.lock().await.get(&Key::new(ACCOUNTS, account)).await?;
-        Ok(doc.body.and_then(|body| body["email"].as_str().map(str::to_owned)))
+        let body = doc.body.filter(|body| body["provider"].is_null());
+        Ok(body.and_then(|body| body["email"].as_str().map(str::to_owned)))
     }
 
     /// The record `id`, with its `id` and `owner`, whoever's it is. In a flow of an

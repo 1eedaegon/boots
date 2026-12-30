@@ -4,8 +4,9 @@
 //! 2. The provider signs the person in there and sends their browser back here.
 //! 3. The browser is sent on to the app with a token that holds for a moment.
 //! 4. The client that asked trades it for a session, with the secret from the start.
+//!    Only then is an account made or changed.
 //!
-//! So a link that someone else began or ended signs nobody in, and it works the same for
+//! So a link that someone else began or ended does nothing, and it works the same for
 //! a desktop or mobile app, whose browser is not its own. Nothing is stored on the way.
 
 use std::collections::HashMap;
@@ -16,13 +17,14 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::auth::{ACCOUNTS, Account, Auth, EMAILS, put, sound_email};
 use super::http::{Answered, Shared, body, missing};
 use super::oidc::{Asked, Identity, Oidc, Provider, sound_url};
 use super::routes::Routes;
+use crate::access::Via;
 use crate::app::App;
 use crate::engine::{Fallible, Fault, new_id};
 use crate::spec::ADMIN;
@@ -32,6 +34,8 @@ use crate::tx::Tx;
 
 /// Which account an identity at a provider belongs to.
 const IDENTITIES: &str = "_identity";
+/// What the names of the providers of organizations begin with, before the id of the organization.
+pub(super) const OF_ORG: &str = "org-";
 /// How long someone may take at the provider.
 const ASKED_MS: i64 = 10 * 60_000;
 /// How long the app has to trade the token that the browser came back with.
@@ -42,35 +46,28 @@ const MOST_USED: usize = 10_000;
 
 /// Why nobody was signed in, as the app is told.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Refused {
+enum Refused {
     /// They did not go through with it, or the provider did not let them.
     Cancelled,
-    /// The provider does not say that the email is theirs.
-    Unverified,
-    /// They have no account, and only an admin opens one.
-    Closed,
-    Blocked,
-    /// It is an admin's account, which no provider opens by its email alone.
-    Admin,
     Failed,
 }
 
-impl Refused {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Cancelled => "cancelled",
-            Self::Unverified => "unverified",
-            Self::Closed => "closed",
-            Self::Blocked => "blocked",
-            Self::Admin => "admin",
-            Self::Failed => "failed",
-        }
-    }
+/// Who signed in with a provider, on the way through the browser.
+#[derive(Serialize, Deserialize)]
+struct Vouched {
+    who: Identity,
+    /// The organization, if the provider is one's.
+    via: Option<Via>,
+    until: i64,
+    /// The digest of the secret that the client has.
+    secret: String,
 }
 
 /// The providers an app offers.
 pub(super) struct SignIns {
     oidc: Oidc,
+    /// For the providers of organizations.
+    pub of_orgs: Oidc,
     offered: Vec<(Sso, Provider)>,
     /// The address of the web app, which `/api` is under as well.
     url: String,
@@ -90,30 +87,36 @@ impl SignIns {
         let mut offered = Vec::new();
         for sso in &app.sso {
             let sound = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-            if sso.name.is_empty() || !sso.name.chars().all(sound) {
-                return Err(format!("`{}` is not a name for a provider: use a-z, 0-9 and `-`", sso.name));
+            if sso.name.is_empty() || !sso.name.chars().all(sound) || sso.name.starts_with(OF_ORG) {
+                return Err(format!(
+                    "`{}` is not a name for a provider: use a-z, 0-9 and `-`, and do not begin with `{OF_ORG}`",
+                    sso.name
+                ));
             }
             sound_url(&sso.issuer)?;
             if let Some((id, secret)) = client(sso)? {
                 offered.push((sso.clone(), Provider { issuer: sso.issuer.clone(), id, secret }));
             }
         }
-        if offered.is_empty() {
+        if offered.is_empty() && !app.has_orgs() {
             return Ok(None);
         }
+        // On a machine to develop on, that of an organization may run there too.
+        let here = sound_url(url).is_ok_and(|url| url.scheme() == "http");
+        let of_orgs = if here || cfg!(test) { Oidc::new()? } else { Oidc::guarded()? };
         let (url, link) = (url.to_owned(), app.link.clone());
-        Ok(Some(Self { oidc: Oidc::new()?, offered, url, link, used: Mutex::default() }))
-    }
-
-    fn provider(&self, name: &str) -> Fallible<&Provider> {
-        let found = self.offered.iter().find(|(sso, _)| sso.name == name);
-        found.map(|(_, provider)| provider).ok_or_else(|| missing("provider"))
+        Ok(Some(Self { oidc: Oidc::new()?, of_orgs, offered, url, link, used: Mutex::default() }))
     }
 
     /// Where the provider sends people back to. Each has its own, so that what one
     /// says is not taken for what another did.
-    fn back(&self, name: &str) -> String {
+    pub fn back(&self, name: &str) -> String {
         format!("{}/api/sso/{name}/callback", self.url)
+    }
+
+    /// The link to sign in to an organization by.
+    pub fn link(&self, org: &str) -> String {
+        format!("{}/#org={org}", self.url)
     }
 
     /// Whether the answer to the sign-in `id` is the first. Each goes to the provider with
@@ -127,6 +130,11 @@ impl SignIns {
             used.clear();
         }
         used.insert(id.to_owned(), until).is_none()
+    }
+
+    /// Whether the app itself offers one, by which an address can be confirmed.
+    pub fn offers(&self) -> bool {
+        !self.offered.is_empty()
     }
 
     /// Where the app goes on: the web app, or the one that is installed.
@@ -159,10 +167,28 @@ impl<'a> Began<'a> {
     }
 }
 
+/// A provider to sign in with, and whose it is.
+struct Found<'a> {
+    provider: Provider,
+    oidc: &'a Oidc,
+    /// The organization, if it is not one of the app.
+    via: Option<Via>,
+}
+
 impl Auth {
+    async fn provider<'a>(&self, sign_ins: &'a SignIns, name: &str) -> Fallible<Found<'a>> {
+        if let Some(org) = name.strip_prefix(OF_ORG) {
+            let (via, provider) = self.connected(org).await?.ok_or_else(|| missing("provider"))?;
+            return Ok(Found { provider, oidc: &sign_ins.of_orgs, via: Some(via) });
+        }
+        let found = sign_ins.offered.iter().find(|(sso, _)| sso.name == name);
+        let (_, provider) = found.ok_or_else(|| missing("provider"))?;
+        Ok(Found { provider: provider.clone(), oidc: &sign_ins.oidc, via: None })
+    }
+
     /// The page to sign in at, and the secret to trade the answer with.
     async fn begin(&self, sign_ins: &SignIns, name: &str, to_app: bool) -> Fallible<Value> {
-        let provider = sign_ins.provider(name)?;
+        let found = self.provider(sign_ins, name).await?;
         if to_app && sign_ins.link.is_none() {
             return Err(Fault::new(400, "this app has no `app_link`, so nothing leads back to it"));
         }
@@ -173,7 +199,7 @@ impl Auth {
         let state = format!("{said}.{}", self.signer.signature("sso", &said));
         let (nonce, verifier) = self.kept_back(&said);
         let asked = Asked { back: &sign_ins.back(name), nonce: &nonce, verifier: &verifier };
-        let page = sign_ins.oidc.page(provider, &state, &asked).await.map_err(|error| {
+        let page = found.oidc.page(&found.provider, &state, &asked).await.map_err(|error| {
             eprintln!("sign-in with {name}: {error}");
             Fault::new(502, "the provider cannot be reached; try again later")
         })?;
@@ -187,14 +213,18 @@ impl Auth {
 
     /// Where the browser goes on from the provider's answer.
     async fn came_back(&self, sign_ins: &SignIns, name: &str, answer: &FromProvider) -> Fallible<String> {
-        let provider = sign_ins.provider(name)?;
+        let found = self.provider(sign_ins, name).await?;
         let stale = || Fault::new(400, "this sign-in was not begun here; go back to the app and begin again");
         let said = self.signer.signed("sso", &answer.state).ok_or_else(stale)?;
         let began = Began::read(said).filter(|began| began.provider == name).ok_or_else(stale)?;
-        let signed_in = self.identified(sign_ins, provider, said, &began, answer).await;
-        let told = match signed_in {
-            Ok((id, account)) => format!("sso={}", self.handed(&id, &account, began.secret)),
-            Err(refused) => format!("sso-error={}", refused.code()),
+        let told = match self.identified(sign_ins, &found, said, &began, answer).await {
+            Ok(who) => {
+                let (until, secret) = (self.engine.now() + TRADED_MS, began.secret.to_owned());
+                let vouched = self.vouched(&Vouched { who, via: found.via, until, secret })?;
+                format!("sso={vouched}")
+            }
+            Err(Refused::Cancelled) => "sso-error=cancelled".to_owned(),
+            Err(Refused::Failed) => "sso-error=failed".to_owned(),
         };
         Ok(sign_ins.onward(began.to_app, &told))
     }
@@ -202,15 +232,15 @@ impl Auth {
     async fn identified(
         &self,
         sign_ins: &SignIns,
-        provider: &Provider,
+        found: &Found<'_>,
         said: &str,
         began: &Began<'_>,
         answer: &FromProvider,
-    ) -> Result<(String, Account), Refused> {
+    ) -> Result<Identity, Refused> {
         if answer.error.is_some() {
             return Err(Refused::Cancelled);
         }
-        let other = answer.iss.as_ref().is_some_and(|iss| *iss != provider.issuer);
+        let other = answer.iss.as_ref().is_some_and(|iss| *iss != found.provider.issuer);
         let now = self.engine.now();
         let Some(code) = answer.code.as_ref().filter(|_| !other && began.until > now) else {
             return Err(Refused::Failed);
@@ -220,61 +250,54 @@ impl Auth {
         }
         let (nonce, verifier) = self.kept_back(said);
         let asked = Asked { back: &sign_ins.back(began.provider), nonce: &nonce, verifier: &verifier };
-        let identity = sign_ins.oidc.identity(provider, code, &asked).await.map_err(|error| {
+        found.oidc.identity(&found.provider, code, &asked).await.map_err(|error| {
             eprintln!("sign-in with {}: {error}", began.provider);
             Refused::Failed
-        })?;
-        self.account_of(&identity).await.unwrap_or_else(|fault| {
-            eprintln!("sign-in with {}: {}", began.provider, fault.message);
-            Err(Refused::Failed)
         })
     }
 
     /// The account of an identity: the one it had before, the one with its email, or a new one.
-    pub(super) async fn account_of(&self, who: &Identity) -> Fallible<Result<(String, Account), Refused>> {
+    pub(super) async fn account_of(&self, who: &Identity) -> Fallible<(String, Account)> {
         let fresh = &new_id(self.engine.now());
         let work = |mut tx: Tx| async move {
             let place = Key::new(IDENTITIES, &format!("{} {}", who.issuer, who.subject));
             let known = tx.get(&place).await?.body.unwrap_or_default();
             if let Some(id) = known["account"].as_str() {
                 let account = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
-                let found = if account.blocked { Err(Refused::Blocked) } else { Ok((id.to_owned(), account)) };
-                return Ok((tx, found));
+                let found = if account.blocked { Err(blocked()) } else { Ok((tx, (id.to_owned(), account))) };
+                return found;
             }
-            let Some(email) = who.email.as_deref().and_then(|email| sound_email(email).ok()) else {
-                return Ok((tx, Err(Refused::Unverified)));
-            };
-            let found = self.by_email(&mut tx, email, fresh).await?;
-            if let Ok((id, account)) = &found {
-                put(&mut tx, id, account).await?;
-                tx.put(place, id, Some(json!({"account": id})), None).await?;
-            }
-            Ok((tx, found))
+            let email = who.email.as_deref().filter(|_| who.verified).and_then(|email| sound_email(email).ok());
+            let email = email.ok_or_else(|| Fault::new(403, "the provider does not say that this email is yours"))?;
+            let (id, account) = self.by_email(&mut tx, email, fresh).await?;
+            put(&mut tx, &id, &account).await?;
+            tx.put(place, &id, Some(json!({"account": id})), None).await?;
+            Ok((tx, (id, account)))
         };
         self.engine.committed(work).await
     }
 
     /// The account with `email`, which the provider says is theirs, or a new one called `fresh`.
-    async fn by_email(&self, tx: &mut Tx, email: String, fresh: &str) -> Fallible<Result<(String, Account), Refused>> {
+    async fn by_email(&self, tx: &mut Tx, email: String, fresh: &str) -> Fallible<(String, Account)> {
         let place = Key::new(EMAILS, &email);
         let known = tx.get(&place).await?.body.unwrap_or_default();
         let Some(id) = known["account"].as_str() else {
             if !self.engine.spec.signup {
-                return Ok(Err(Refused::Closed));
+                return Err(Fault::new(403, "there is no account with this email address; ask an admin for one"));
             }
             tx.put(place, fresh, Some(json!({"account": fresh})), None).await?;
             let account = Account::new(email, String::new(), &self.engine.spec.roles[0]);
-            return Ok(Ok((fresh.to_owned(), Account { confirmed: true, ..account })));
+            return Ok((fresh.to_owned(), Account { confirmed: true, ..account }));
         };
         let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
         if was.blocked {
-            return Ok(Err(Refused::Blocked));
+            return Err(blocked());
         }
         if was.role == ADMIN {
-            return Ok(Err(Refused::Admin));
+            return Err(Fault::new(403, "this is the account of an admin; sign in with its password"));
         }
         if was.confirmed {
-            return Ok(Ok((id.to_owned(), was)));
+            return Ok((id.to_owned(), was));
         }
         // Whoever signed up with an address that they did not show to be theirs keeps
         // neither the password nor a session nor an API key.
@@ -286,32 +309,32 @@ impl Auth {
             signed_out: Vec::new(),
             ..was
         };
-        Ok(Ok((id.to_owned(), account)))
+        Ok((id.to_owned(), account))
     }
 
-    /// What the browser takes to the app. It is worth nothing without the secret.
-    fn handed(&self, id: &str, account: &Account, secret: &str) -> String {
-        let said = format!("{id}.{}.{}.{secret}", account.epoch, self.engine.now() + TRADED_MS);
-        format!("{said}.{}", self.signer.signature("sso session", &said))
+    /// What the browser takes to the app. It is worth nothing without the secret, and is
+    /// sealed because it says who someone is.
+    fn vouched(&self, vouched: &Vouched) -> Fallible<String> {
+        let text = serde_json::to_string(vouched).map_err(|error| Fault::new(500, error.to_string()))?;
+        self.signer.sealed("vouched", &text).ok_or_else(|| Fault::new(500, "nothing could be sealed"))
     }
 
-    /// The session for what `handed` made.
-    async fn traded(&self, token: &str, secret: &str) -> Fallible<Value> {
-        let stale = || Fault::new(400, "this sign-in does not hold any more; begin again");
-        let said = self.signer.signed("sso session", token).ok_or_else(stale)?;
-        let mut parts = said.split('.');
-        let mut part = || parts.next().ok_or_else(stale);
-        let (id, epoch, until, digest) = (part()?, part()?, part()?, part()?);
-        let until = until.parse::<i64>().map_err(|_| stale())?;
-        if until <= self.engine.now() || super::digest(secret) != digest {
-            return Err(stale());
-        }
-        let account = Account::read(&self.engine.tx().get(&Key::new(ACCOUNTS, id)).await?).map_err(|_| stale())?;
-        if account.blocked || account.epoch.to_string() != epoch {
-            return Err(stale());
-        }
-        Ok(self.signed_in(id, &account))
+    /// What `vouched` sealed, if `secret` is that of the sign-in.
+    fn unsealed(&self, sealed: &str, secret: &str) -> Fallible<Vouched> {
+        let vouched = self.signer.unsealed("vouched", sealed);
+        let vouched = vouched.and_then(|text| serde_json::from_str::<Vouched>(&text).ok());
+        let now = self.engine.now();
+        vouched.filter(|one| one.until > now && super::digest(secret) == one.secret).ok_or_else(stale)
     }
+}
+
+/// For a sign-in that ran out, or that this client did not begin.
+pub(super) fn stale() -> Fault {
+    Fault::new(400, "this sign-in does not hold any more; begin again")
+}
+
+fn blocked() -> Fault {
+    Fault::new(403, "this account is blocked")
 }
 
 pub(super) fn routes(routes: Routes) -> Routes {
@@ -337,7 +360,7 @@ async fn begin(State(api): Shared, Path(name): Path<String>, bytes: Bytes) -> An
         app: bool,
     }
     let sign_ins = api.sign_ins.as_ref().ok_or_else(|| missing("provider"))?;
-    sign_ins.provider(&name)?;
+    api.auth.provider(sign_ins, &name).await?;
     let From { app } = body(&bytes)?;
     Ok(Json(api.auth.begin(sign_ins, &name, app).await?).into_response())
 }
@@ -367,5 +390,13 @@ async fn trade(State(api): Shared, bytes: Bytes) -> Answered {
         secret: String,
     }
     let Back { token, secret } = body(&bytes)?;
-    Ok(Json(api.auth.traded(&token, &secret).await?).into_response())
+    let Vouched { who, via, .. } = api.auth.unsealed(&token, &secret)?;
+    let signed_in = match via {
+        Some(via) => api.let_in(&via, &who).await?,
+        None => {
+            let (id, account) = api.auth.account_of(&who).await?;
+            api.auth.signed_in(&id, &account)
+        }
+    };
+    Ok(Json(signed_in).into_response())
 }

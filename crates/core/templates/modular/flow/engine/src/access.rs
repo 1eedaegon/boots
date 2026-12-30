@@ -19,6 +19,8 @@ pub(crate) const ORGS: &str = "_org";
 /// Memberships as `account:org`, owned by the account. This one is read to decide on access.
 pub(crate) const MEMBERSHIPS: &str = "_membership";
 
+/// What a member who signed in another way is told.
+pub(crate) const OWN_PROVIDER: &str = "this organization has its members sign in with its own provider";
 pub(crate) const KEY_ENDED: &str = "this API key does not hold; make a new one";
 
 /// Who asks.
@@ -32,7 +34,22 @@ pub struct Caller {
     pub key: Option<String>,
     /// The epoch of the token a person asks with. A new password raises that of the account.
     pub(crate) epoch: Option<i64>,
+    /// The provider of an organization, if that is who let them in. They then get at that
+    /// organization and at nothing else, not even at what is of their account: the
+    /// organization says who they are, and it may say so of anyone.
+    pub(crate) via: Option<Via>,
 }
+
+/// How an organization has its members sign in: its id, and that of the connection to
+/// its provider, which is another one if the provider changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Via {
+    pub org: String,
+    pub connection: String,
+}
+
+/// The connection of an organization to its own provider, by the id of the organization.
+pub(crate) const CONNECTIONS: &str = "_connection";
 
 /// An organization and what someone is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +61,7 @@ pub struct Member {
 impl Caller {
     /// The app itself, for what no person started.
     pub(crate) fn system() -> Self {
-        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None, epoch: None }
+        Self { account: String::new(), role: ADMIN.to_owned(), member: None, key: None, epoch: None, via: None }
     }
 
     /// Turns the request away if, since it came, the account got a new password or was
@@ -111,7 +128,7 @@ impl Caller {
     /// The same person within `org`, without a membership if they have none. An
     /// admin is in every organization there is.
     /// A key is in its own and in no other, whatever its maker is in.
-    pub(crate) async fn within(&self, tx: &mut Tx, org: Option<&str>) -> Result<Self, StoreError> {
+    pub(crate) async fn within(&self, tx: &mut Tx, org: Option<&str>) -> Fallible<Self> {
         if self.key.is_some() {
             let member = self.member.clone().filter(|member| Some(member.org.as_str()) == org);
             return Ok(Self { member, ..self.clone() });
@@ -120,11 +137,27 @@ impl Caller {
             Some(org) if self.is_admin() => {
                 tx.get(&Key::new(ORGS, org)).await?.body.is_some().then(|| ADMIN.to_owned())
             }
-            Some(org) => grade_of(tx, org, &self.account).await?,
+            Some(org) => self.grade_in(tx, org).await?,
             None => None,
         };
         let member = org.zip(grade).map(|(org, grade)| Member { org: org.to_owned(), grade });
         Ok(Self { member, ..self.clone() })
+    }
+
+    /// The grade they have in `org`, if they are a member and signed in as it asks.
+    async fn grade_in(&self, tx: &mut Tx, org: &str) -> Fallible<Option<String>> {
+        if self.via.as_ref().is_some_and(|via| via.org != org) {
+            return Ok(None);
+        }
+        let connection = Key::new(CONNECTIONS, org);
+        tx.look_at(&[membership(org, &self.account), connection.clone()]).await?;
+        let grade = grade_of(tx, org, &self.account).await?;
+        let kept = tx.get(&connection).await?.body.unwrap_or_default();
+        match &self.via {
+            Some(via) if kept["id"] != via.connection => Err(Fault::new(401, "sign in again")),
+            None if grade.is_some() && kept["enforced"] == true => Err(Fault::new(403, OWN_PROVIDER)),
+            _ => Ok(grade),
+        }
     }
 
     /// Turns the request away if, since it came, they were put out of the
@@ -158,6 +191,13 @@ pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) ->
     let found = tx.get(&Key::new(ACCOUNTS, account)).await?.body.unwrap_or_default();
     if found["blocked"] == true || found.is_null() {
         return Ok(None);
+    }
+    if let Some(provider) = found["provider"].as_str() {
+        // Whom a provider let in manages nothing any more once the organization left it.
+        let connection = tx.get(&Key::new(CONNECTIONS, org)).await?.body.unwrap_or_default();
+        if connection["origin"] != provider {
+            return Ok(None);
+        }
     }
     let standing = found["standing"].as_i64().unwrap_or(0);
     if found["role"] == ADMIN {

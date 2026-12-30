@@ -227,9 +227,11 @@ async fn new_password(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> A
 }
 
 async fn me(State(api): Shared, headers: HeaderMap) -> Answered {
-    let caller = api.auth.caller(&headers).await?;
+    let caller = api.auth.anyone(&headers).await?;
     let doc = api.engine.tx().get(&Key::new(ACCOUNTS, &caller.account)).await?;
-    Ok(Json(Account::read(&doc)?.seen(&caller.account)).into_response())
+    let mut seen = Account::read(&doc)?.seen(&caller.account);
+    seen["via"] = json!(caller.via.map(|via| via.org));
+    Ok(Json(seen).into_response())
 }
 
 async fn accounts(State(api): Shared, headers: HeaderMap, Query(page): Query<Page>) -> Answered {

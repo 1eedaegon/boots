@@ -18,6 +18,8 @@ export interface Account {
   blocked: boolean
   /** Whether they showed that mail to `email` reaches them. */
   confirmed: boolean
+  /** The organization whose provider signed them in. They then get at nothing else. */
+  via?: string | null
 }
 
 export interface Provider {
@@ -25,11 +27,36 @@ export interface Provider {
   label: string
 }
 
+export interface OrgProvider {
+  issuer: string | null
+  client_id: string | null
+  /** What someone new gets; none if only members may sign in. */
+  grade: string | null
+  /** Whether members get in no other way. */
+  enforced: boolean
+  /** What the provider asks for to send people back to. */
+  redirect_uri: string | null
+  /** Where members begin to sign in. */
+  link: string | null
+}
+
+export interface NewOrgProvider {
+  issuer: string
+  client_id: string
+  /** Left out to keep the one there is. */
+  client_secret?: string
+  /** What whoever signs in with it gets the first time. */
+  grade: string
+  enforced?: boolean
+}
+
 export interface Org {
   id: string
   name: string
   /** What the caller is in it. */
   grade: string
+  /** Whether members sign in with a provider of the organization, and have to. */
+  provider?: 'required' | 'offered' | null
 }
 
 export interface OrgDetail extends Org {
@@ -116,7 +143,7 @@ const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
  * share, and used once.
  */
 const brought = new URLSearchParams(location.hash.slice(1))
-const LINKS = ['reset', 'confirm', 'invite', 'sso', 'sso-error'] as const
+const LINKS = ['reset', 'confirm', 'invite', 'org', 'sso', 'sso-error'] as const
 type Link = (typeof LINKS)[number]
 const links = new Map(LINKS.flatMap((name) => (brought.get(name) ? [[name, brought.get(name)!] as const] : [])))
 if (links.size > 0) history.replaceState(history.state, '', location.pathname + location.search)
@@ -142,6 +169,21 @@ async function confirmLinked() {
 
 /** What the server gave when signing in with a provider began. Without it, what comes back is of no use. */
 const SSO_SECRET = 'sso'
+const NOT_SIGNED_IN = 'Signing in did not work. Try again.'
+
+/** Why a provider signed nobody in. */
+let refused: string | null =
+  links.get('sso-error') === 'cancelled' ? 'You were not signed in.' : links.has('sso-error') ? NOT_SIGNED_IN : null
+
+function refuse(why: string | null) {
+  refused = why
+  tell()
+}
+
+/** Why a provider signed nobody in, until it is `done` with. */
+export function useRefused(): [why: string | null, done: () => void] {
+  return [useSyncExternalStore(listen, () => refused), useCallback(() => refuse(null), [])]
+}
 
 /** Signs in with what the browser came back with from a provider. */
 async function finishSso() {
@@ -153,9 +195,8 @@ async function finishSso() {
     if (!secret) return
     signedIn(await call('POST', '/sso', { token, secret }))
     localStorage.removeItem(SSO_SECRET)
-  } catch {
-    links.set('sso-error', 'failed')
-    tell()
+  } catch (cause) {
+    refuse(cause instanceof ApiError ? cause.message : NOT_SIGNED_IN)
   }
 }
 
@@ -164,19 +205,20 @@ async function takeAppLinks() {
   const take = (addresses: string[] | null) => {
     for (const address of addresses ?? []) {
       const given = new URLSearchParams(address.split(/[?#]/).pop())
-      for (const name of ['sso', 'sso-error'] as const) if (given.get(name)) links.set(name, given.get(name)!)
+      if (given.get('sso')) links.set('sso', given.get('sso')!)
+      if (given.get('sso-error'))
+        refuse(given.get('sso-error') === 'cancelled' ? 'You were not signed in.' : NOT_SIGNED_IN)
     }
-    tell()
     void finishSso()
   }
   await hear<string[]>('deep-link://new-url', ({ payload }) => take(payload))
   take(await invoke<string[] | null>('plugin:deep-link|get_current'))
 }
 
-function signedIn({ device, ...next }: Session & { device: string }) {
-  localStorage.setItem(deviceOf(next.account.email), device)
+function signedIn({ device, ...next }: Session & { device?: string }) {
+  if (device) localStorage.setItem(deviceOf(next.account.email), device)
   // A new password does not leave the organization; another account does.
-  const org = session?.account.id === next.account.id ? session.org : undefined
+  const org = next.account.via ?? (session?.account.id === next.account.id ? session.org : undefined)
   setSession({ ...next, org })
   void confirmLinked()
 }
@@ -257,8 +299,7 @@ export interface Query<R extends Named> {
 }
 
 export const api = {
-  signUp: async (email: string, password: string) =>
-    signedIn(await call('POST', '/signup', { email, password })),
+  signUp: async (email: string, password: string) => signedIn(await call('POST', '/signup', { email, password })),
   signIn: async (email: string, password: string) =>
     signedIn(await call('POST', '/login', { email, password, device: localStorage.getItem(deviceOf(email)) })),
   signOut: () => {
@@ -297,8 +338,7 @@ export const api = {
     call<Records[R]['is']>('POST', `/${record}`, input),
   update: <R extends Named>(record: R, id: string, input: Partial<Records[R]['input']>) =>
     call<Records[R]['is']>('PATCH', `/${record}/${encodeURIComponent(id)}`, input),
-  remove: <R extends Named>(record: R, id: string) =>
-    call<void>('DELETE', `/${record}/${encodeURIComponent(id)}`),
+  remove: <R extends Named>(record: R, id: string) => call<void>('DELETE', `/${record}/${encodeURIComponent(id)}`),
 
   /** Starts a flow, once however often the line is cut. Throws if it fails. */
   start: async <F extends keyof Flows>(flow: F, input: Flows[F]['input'], params: Flows[F]['params']) => {
@@ -345,6 +385,12 @@ export const api = {
     invite: (id: string, grade: string, email?: string) =>
       call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade, email }),
     revoke: (id: string, invite: string) => call<void>('DELETE', `/orgs/${id}/invites/${invite}`),
+    /** The provider that members sign in with, for who manages the organization. */
+    provider: (id: string) => call<OrgProvider>('GET', `/orgs/${id}/provider`),
+    setProvider: (id: string, to: NewOrgProvider) => call<OrgProvider>('PUT', `/orgs/${id}/provider`, to),
+    removeProvider: (id: string) => call<void>('DELETE', `/orgs/${id}/provider`),
+    /** Goes to the page of that provider. */
+    signIn: (id: string) => api.signInWith(`org-${id}`),
   },
   /** For programs. `org` is needed if app.yaml has `orgs`, and so is the grade. */
   keys: {
@@ -436,7 +482,10 @@ export interface Watched<F extends keyof Flows = keyof Flows> {
 
 /** A run as it goes, until it ends; none while `id` is null. */
 export function useRun<F extends keyof Flows>(id: string | null): Watched<F> {
-  const [watched, setWatched] = useState<{ id: string | null; is: Watched<F> }>({ id: null, is: { run: null, sent: {} } })
+  const [watched, setWatched] = useState<{ id: string | null; is: Watched<F> }>({
+    id: null,
+    is: { run: null, sent: {} },
+  })
   useEffect(() => {
     if (!id) return
     const stop = new AbortController()

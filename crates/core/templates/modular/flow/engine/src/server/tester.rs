@@ -116,9 +116,9 @@ impl Tester {
     /// Whoever signs in with a provider that says that `email` is theirs. Panics if they may not.
     pub async fn sso(&self, email: &str) -> Client {
         let (issuer, subject) = ("https://sso.test".to_owned(), email.to_owned());
-        let found = self.auth.account_of(&Identity { issuer, subject, email: Some(email.to_owned()) }).await;
-        let found = found.unwrap_or_else(|fault| panic!("{}", fault.message));
-        let (id, account) = found.unwrap_or_else(|refused| panic!("{email}: {refused:?}"));
+        let who = Identity { issuer, subject, email: Some(email.to_owned()), verified: true };
+        let found = self.auth.account_of(&who).await;
+        let (id, account) = found.unwrap_or_else(|fault| panic!("{email}: {}", fault.message));
         self.engine.quiet().await;
         self.signed_in(&id, &account)
     }

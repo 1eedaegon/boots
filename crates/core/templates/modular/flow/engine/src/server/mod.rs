@@ -4,6 +4,9 @@
 #[cfg(test)]
 mod access_tests;
 mod auth;
+mod connections;
+#[cfg(test)]
+mod connections_tests;
 mod http;
 mod keys;
 mod letters;
@@ -77,7 +80,8 @@ pub struct Server(Arc<Auth>);
 
 impl Server {
     /// Who sent a request with `headers`, or an answer that turns it away. If
-    /// `x-org` names an organization, `caller.member` is what they are in it.
+    /// `x-org` names an organization, `caller.member` is what they are in it. Whoever was
+    /// let in by an organization is in that one, and has no role.
     pub async fn caller(&self, headers: &HeaderMap) -> Result<Caller, Fault> {
         self.0.caller_in(headers, None).await
     }

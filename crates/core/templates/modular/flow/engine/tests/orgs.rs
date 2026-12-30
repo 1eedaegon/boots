@@ -21,7 +21,10 @@ async fn whoever_makes_an_organization_has_the_first_grade() {
     let made = ann.post("/orgs", json!({"name": " Acme "})).await;
     assert_eq!((made.status, &made.body["name"], &made.body["grade"]), (201, &json!("Acme"), &json!("owner")));
     let listed = ann.get("/orgs").await;
-    assert_eq!(listed.body["items"], json!([{"id": made.body["id"], "name": "Acme", "grade": "owner"}]));
+    assert_eq!(
+        listed.body["items"],
+        json!([{"id": made.body["id"], "name": "Acme", "grade": "owner", "provider": null}])
+    );
     for name in ["", "  ", &"x".repeat(81)] {
         assert_eq!(ann.post("/orgs", json!({"name": name})).await.status, 400);
     }

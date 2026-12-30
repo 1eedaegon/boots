@@ -153,6 +153,7 @@ impl Asked {
         let run = load(&mut tx, &self.id).await?.ok_or_else(|| missing("run"))?;
         let caller = caller.within(&mut tx, run.org()).await?;
         let elsewhere = self.org.is_some() && self.org.as_deref() != run.org();
+        let elsewhere = elsewhere || caller.via.as_ref().is_some_and(|via| Some(via.org.as_str()) != run.org());
         if elsewhere || !visible(&run, &caller) {
             return Err(missing("run"));
         }
@@ -287,7 +288,7 @@ async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page)
     let (spec, all) = (&api.engine.spec, caller.is_admin());
     let mut own = Vec::new();
     let mut owners = Vec::new();
-    if given.org().is_none() {
+    if given.org().is_none() && caller.via.is_none() {
         owners.extend(if all { spec.roles.clone() } else { vec![caller.role.clone()] });
         own.push(caller.account.clone());
     }
@@ -325,7 +326,7 @@ struct Said {
 
 async fn answer(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     // A step asks a person, not a program.
-    api.auth.caller(&headers).await?;
+    api.auth.anyone(&headers).await?;
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;
     let said: Said = body(&bytes)?;

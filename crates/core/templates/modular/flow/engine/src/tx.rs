@@ -63,6 +63,18 @@ impl Tx {
         Ok(doc)
     }
 
+    /// Reads all of `keys` that were not read yet, in one trip to the store.
+    pub async fn look_at(&mut self, keys: &[Key]) -> Result<(), StoreError> {
+        let seen = |key: &&Key| self.written.contains_key(key) || self.read.contains_key(key) || !key.fits();
+        let new: Vec<Key> = keys.iter().filter(|key| !seen(key)).cloned().collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let found = self.store.get(&new).await.inspect_err(|_| self.broken = true)?;
+        self.read.extend(new.into_iter().zip(found));
+        Ok(())
+    }
+
     /// Writes `body` under `key`, whatever it held; none deletes it.
     pub async fn put(
         &mut self,

@@ -308,6 +308,7 @@ impl Engine {
                     member,
                     key: told.author.key.clone(),
                     epoch: None,
+                    via: None,
                 };
                 let run = Run {
                     about: event.id.clone(),

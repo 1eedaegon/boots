@@ -60,6 +60,10 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
         ("PATCH", "/orgs/{org}" | "/members/{p1}") | ("GET", "/invites" | "/api-keys") => owners(200),
         ("DELETE", "/members/{p1}" | "/invites/{p1}" | "/api-keys/{p1}") => owners(204),
         ("POST", "/invites" | "/api-keys") => owners(201),
+        ("GET", "/provider") => owners(200),
+        // Without an address of a provider, and with none there.
+        ("PUT", "/provider") => owners(400),
+        ("DELETE", "/provider") => owners(404),
         ("POST", "/join") => [409, 409, 409, 201, 201, 201, 201, 403],
 
         ("GET", "/project" | "/project/{p1}" | "/project/{p1}/history") => members(200),

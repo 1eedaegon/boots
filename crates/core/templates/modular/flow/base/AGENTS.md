@@ -10,7 +10,7 @@ One backend and one UI, shipped as web, desktop and mobile apps. Write only thes
 | `apps/client/web/src/App.tsx` | the UI of all three apps |
 
 Routes, sign-in, storage, retries, OpenAPI, TypeScript types and the API client follow
-from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx`, `Orgs.tsx`, `Keys.tsx` or `schema.ts`: this page says all
+from these. Do not read or change `crates/flow`, `api.ts`, `SignIn.tsx`, `Orgs.tsx`, `OrgProvider.tsx`, `Keys.tsx` or `schema.ts`: this page says all
 there is to know. Run `boots check` after each change; it prints only what is wrong.
 
 ## app.yaml
@@ -247,6 +247,26 @@ URI to enter there is `<APP_URL>/api/sso/<name>/callback`. `<SignIn />` shows a 
   that name the app (<https://v2.tauri.app/plugin/deep-linking/>). Desktop systems have nothing like it.
 - An app made by an older `boots` needs the plugins `deep-link` and `single-instance` in `src-tauri` for it; a new app shows how.
 - Tests: `tester.sso("ann@example.com")` is whoever signs in with a provider that vouches for this email.
+
+### The provider of an organization
+
+With `orgs` and `APP_URL`, who manages an organization can have its members sign in with its own provider of OpenID Connect, in
+`<Orgs />` or with `PUT /api/orgs/{org}/provider {"issuer", "client_id", "client_secret", "grade", "enforced"}`. `GET` also gives the
+`redirect_uri` to enter at the provider and the `link` at which members begin.
+
+- Such a session holds for a day and for that organization alone. The rest answers 403: records that are not `of: org`, other
+  organizations, the password. `account.via` in the UI is that organization, and `caller.role` is empty.
+- The first time, everyone gets a new account of its own for it, with `grade`, also who is a member already. No account of before is
+  linked, since whoever runs the provider could then sign in to it. The email that the provider names is not confirmed: it leads to
+  no account, and `cx.email` gives none.
+- `enforced: true`: a session by password or another provider gets 403 at the organization. It is set in a session by the
+  provider, of a member with the first grade: sign in with it, have the new account given that grade, and set it there. An `admin`
+  still gets in and can remove the provider with `DELETE`. API keys that members made before go on: revoke those you do not want.
+- A new secret ends the sessions by the provider and can only be set with `enforced: false`: sign in again, then enforce again. API
+  keys and invitations made by whom the provider let in hold until the organization leaves the provider.
+- Who is put out of the organization and still has access at the provider joins again. End it there first.
+- The provider has to be on the public internet, except if `APP_URL` is `http://localhost`. The secret is kept encrypted with
+  `APP_TOKEN_KEY`; after another key, it has to be entered again.
 
 ## API keys
 

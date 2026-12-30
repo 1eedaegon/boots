@@ -272,8 +272,14 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
     }
 
     async fn go(engine: &Arc<Engine>) {
-        let caller =
-            Caller { account: "ann".to_owned(), role: "customer".to_owned(), member: None, key: None, epoch: None };
+        let caller = Caller {
+            account: "ann".to_owned(),
+            role: "customer".to_owned(),
+            member: None,
+            key: None,
+            epoch: None,
+            via: None,
+        };
         let start = Start { flow: "go".to_owned(), caller, params: IndexMap::new(), input: json!({}), key: None };
         engine.start(start).await.map_err(|fault| fault.message).unwrap();
     }
