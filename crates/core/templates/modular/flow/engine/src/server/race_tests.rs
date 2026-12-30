@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 
 use super::tester::{Client, Tester};
 use crate::app::App;
-use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Store, Stored, Told};
+use crate::store::{Batch, Doc, Event, Key, Listed, Memory, Old, Store, Stored, Told};
 use crate::usage::{Usage, UsageHour};
 
 const ANN: &str = "ann@example.com";
@@ -47,6 +47,9 @@ impl Store for Held {
     }
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>> {
         self.memory.events(told)
+    }
+    fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64> {
+        self.memory.remove(old)
     }
     fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>> {
         self.memory.record(usages)

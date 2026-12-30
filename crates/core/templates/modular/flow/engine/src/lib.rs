@@ -27,6 +27,7 @@ mod spec;
 mod sso;
 mod steps;
 mod store;
+mod sweep;
 mod tx;
 mod usage;
 

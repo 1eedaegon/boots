@@ -26,8 +26,8 @@ use crate::mail::Mailer;
 use crate::run::{RUNS, Run, State, StepRun, StepState};
 use crate::spec::{About, After as Led, Kind, ORG, Spec, Step, TIMEOUT, Trigger};
 use crate::steps::{
-    Claim, asked, awaited, claim, close, end, fail, finish, late, new_run, ready, set, state_of, stuck, task_key,
-    told_reply,
+    Claim, Whose, asked, awaited, claim, close, end, fail, finish, late, new_run, ready, set, state_of, stuck,
+    task_key, told_reply,
 };
 use crate::store::{Key, Store, StoreError, fits};
 use crate::tx::{Author, Told, Tx};
@@ -38,7 +38,7 @@ pub(crate) const SIGNALS: &str = "_signal";
 /// Where the steps that wait for a person are listed, each owned by whom `steps::asked` names.
 pub(crate) const TASKS: &str = "_task";
 /// Where the idempotency keys of started runs are kept.
-const KEYS: &str = "_key";
+pub(crate) const KEYS: &str = "_key";
 /// How long whoever takes up a run has before others may take it to be dropped.
 const TAKEN_MS: i64 = 10_000;
 /// How long after a sign of life a call is taken to be cut short.
@@ -50,9 +50,6 @@ const FIRST_BACKOFF_MS: i64 = 500;
 const LONGEST_BACKOFF_MS: i64 = 60_000;
 /// How often work that lost a race is done over.
 pub(crate) const RACES: u32 = 200;
-/// How many records of what was used are added up together, and how often in one sweep.
-const ADDED_TOGETHER: i64 = 5_000;
-const MOST_ADDED: usize = 20;
 /// How many events may lead to one another before the chain is cut.
 const DEEPEST: u32 = 16;
 /// What a caller is told of an error that is not meant for them.
@@ -123,6 +120,8 @@ pub struct Engine {
     mailer: Option<Arc<dyn Mailer>>,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) recorder: Recorder,
+    /// When what is not kept any more is looked for next.
+    pub(crate) tidied: AtomicI64,
     /// How far ahead of the machine's clock the app's is; for tests.
     pub(crate) ahead: AtomicI64,
     /// Whether calls are tried again at once; for tests.
@@ -162,6 +161,7 @@ impl Engine {
             handlers,
             mailer,
             recorder: Recorder::new(Arc::clone(&store)),
+            tidied: AtomicI64::new(0),
             store,
             ahead: AtomicI64::new(0),
             hurried: AtomicBool::new(false),
@@ -244,7 +244,8 @@ impl Engine {
             return Err(Fault::new(409, "this idempotency key was used for another request"));
         }
         let run_id = kept["run"].as_str().unwrap_or_default();
-        let run = load(tx, run_id).await?.ok_or_else(|| Fault::new(404, "there is no such run"))?;
+        let run = load(tx, run_id).await?;
+        let run = run.ok_or_else(|| Fault::new(410, "this was done already, and its run is not kept any more"))?;
         Ok((run_id.to_owned(), run))
     }
 
@@ -526,7 +527,7 @@ impl Engine {
                 let Some(place) = awaited(run, step) else {
                     return Ok(Some(refuse(format!("there is no text for `{}` to wait by", step.name))));
                 };
-                match claim(&mut *tx.lock().await, &place, run_id, step).await? {
+                match claim(&mut *tx.lock().await, &place, run_id, run, step).await? {
                     Claim::Taken => {
                         // What comes about it would be taken for the wrong run's.
                         return Ok(Some(refuse(format!("another run has what `{}` waits by", step.name))));
@@ -562,8 +563,8 @@ impl Engine {
                 StepState::Todo => {
                     if let Some(place) = awaited(run, step) {
                         let mut tx = tx.lock().await;
-                        if let Claim::Told(told) = claim(&mut tx, &place, run_id, step).await? {
-                            late(run_id, run, &step.name, &place, &told, &mut tx);
+                        if let Claim::Told(told) = claim(&mut tx, &place, run_id, run, step).await? {
+                            late(run_id, &Whose::from(&*run), &step.name, &place, &told, &mut tx);
                         }
                         set(run, step, StepRun { state: StepState::Skipped, ..StepRun::default() });
                     }
@@ -707,36 +708,6 @@ impl Engine {
             work.await.unwrap_or_else(|_| Err(Error { message: format!("`{name}` panicked"), refused: false }))?;
         fits(&answer.out)?;
         Ok(answer)
-    }
-
-    /// Takes up what is due: runs a crash cut short, waits that ran out, and
-    /// flows that run `every` so often.
-    pub(crate) async fn sweep(self: &Arc<Self>) -> Fallible<()> {
-        let now = self.now();
-        self.take_up(self.store.due(now, 100).await?);
-        for (name, flow) in &self.spec.flows {
-            let Trigger::Every(period) = flow.on else {
-                continue;
-            };
-            // One id for each stretch of time, so that one process starts it.
-            let run_id = format!("every-{name}-{}", now / period);
-            let mut tx = self.tx();
-            if load(&mut tx, &run_id).await?.is_none() {
-                let run = Run { about: run_id.clone(), ..new_run(name, &flow.steps, &Caller::system(), now) };
-                self.settled(&run_id, run, tx).await?;
-            }
-        }
-        self.add_up().await
-    }
-
-    /// Adds up what was used since the last time, a part at a time.
-    async fn add_up(&self) -> Fallible<()> {
-        for _ in 0..MOST_ADDED {
-            if self.store.add_up(self.now(), ADDED_TOGETHER).await? < ADDED_TOGETHER {
-                break;
-            }
-        }
-        Ok(())
     }
 }
 

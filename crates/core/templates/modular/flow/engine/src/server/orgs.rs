@@ -32,7 +32,7 @@ use crate::tx::{Author, Tx};
 /// Memberships as `org:account`, owned by the organization.
 const MEMBERS: &str = "_member";
 /// Invitations by the hash of their code, owned by the organization.
-const INVITES: &str = "_invite";
+pub(crate) const INVITES: &str = "_invite";
 const INVITE_DAYS: i64 = 7;
 /// What a code begins with, so that one found somewhere is known for what it is.
 const CODE: &str = "inv_";

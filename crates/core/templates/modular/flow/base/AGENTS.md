@@ -49,6 +49,18 @@ flows:
       keep: { after: review.reject }
 ```
 
+- Runs, keys and events are kept for good, unless `app.yaml` says how long:
+
+  ```yaml
+  keep:
+    runs: 90d       # from when they ended; those that go on or wait stay
+    keys: 30d       # what stops something from being done twice: Idempotency-Key, processed signals and webhooks, single records of usage
+    events: 730d    # `GET /api/events` and the `/history` of records
+  ```
+
+  `keys` is 7 days or more, since a provider may send a webhook again for days. The same key after that is a new request. If the run is
+  gone and the key is not, the request answers 410. A run of `every 7d` stays until its next time, whatever `runs` says. The sweep removes up to 1,000 of each
+  a second for each server. PostgreSQL uses the space again but does not give it back to the disk. Records are never removed, nor hourly sums of usage.
 - What grows without end, such as the messages of a conversation, is a record each with the id of what it belongs to
   (`message: { fields: { conversation: text!, ... } }`), not a `list` in one record: each change keeps a copy.
 - Types: `text`, `text(80)`, `int`, `int(1..)`, `int(1..100)`, `num`, `bool`, `list`, `map`, `any`, `a|b|c`. `!` required, ` ro` only handlers write it.
@@ -62,7 +74,7 @@ flows:
   Work that blocks its thread goes in `tokio::task::spawn_blocking`.
 - `wait` needs `of: step.field`, the reference the signal comes with. It is one made for this run (the id a
   provider gave), never one from the input. A wait that times out with no `.timeout` step fails the run; a signal after
-  that tells `run.late` with `{flow, step, ref, told: {outcome, data}}`, so start a flow `on: run.late` to give money back.
+  that tells `run.late` with `{flow, step, ref, told: {outcome, data}}`, so start a flow `on: run.late` to give money back, also after the run itself was removed.
 - A flow may be started many times for one record, at once too: have its first `do` step check the state and change it.
 - `shows` names the output fields a client may see.
 
