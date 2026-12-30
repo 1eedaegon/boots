@@ -15,6 +15,8 @@ const SCHEMA: &str = "apps/client/web/src/schema.ts";
 const SETTINGS: &str = ".env.local";
 /// What the server keeps while it is developed, unless the settings name a database.
 const DEV_STORE: &str = "file:target/dev-data.json";
+/// Has the server print mail instead of sending it.
+const PRINT_MAIL: &str = "print";
 const LOOK: Duration = Duration::from_millis(300);
 /// How much is printed of what one tool finds wrong.
 const MOST_LINES: usize = 60;
@@ -127,8 +129,10 @@ struct Server<'a> {
 impl<'a> Server<'a> {
     fn new(root: &'a Path, config: &'a Workspace) -> Result<Self> {
         let mut settings = settings(root)?;
-        if !settings.iter().any(|(name, _)| name == "DATABASE_URL") {
-            settings.push(("DATABASE_URL".to_owned(), DEV_STORE.to_owned()));
+        for (name, value) in [("DATABASE_URL", DEV_STORE), ("SMTP_URL", PRINT_MAIL)] {
+            if !settings.iter().any(|(set, _)| set == name) {
+                settings.push((name.to_owned(), value.to_owned()));
+            }
         }
         Ok(Self {
             root,

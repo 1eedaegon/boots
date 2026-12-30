@@ -137,8 +137,8 @@ Settings of your own (keys, addresses): read them in `crates/server/api/src/main
 For outside calls run `cargo add reqwest -p {{project_name}}-core --no-default-features -F rustls,json`.
 
 Mail is sent from a `call` step: `cx.send(Mail::new(&to, "Your receipt", text)).await?`, with `.html(html)` for an HTML version
-(escape what users wrote). It goes over SMTP as `SMTP_URL` and `MAIL_FROM` say. Without `SMTP_URL`, `boots dev` prints it and a
-deployed server fails the step. For a service with an API of its own: `App::new(..).mailer(|mail: Mail| async move {...})`, with
+(escape what users wrote). It goes over SMTP as `SMTP_URL` and `MAIL_FROM` say. `boots dev` prints it
+unless `SMTP_URL` is set; a deployed server without it fails the step. For a service with an API of its own: `App::new(..).mailer(|mail: Mail| async move {...})`, with
 `mail.key` as the idempotency key. In tests nothing is sent: `tester.mails("ann@example.com")` returns what would have been.
 
 Webhooks end a `wait`; the signature is checked with the secret in that environment variable:

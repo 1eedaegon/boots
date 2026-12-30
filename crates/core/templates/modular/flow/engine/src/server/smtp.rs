@@ -1,6 +1,5 @@
 //! Sends mail over SMTP, as `SMTP_URL` and `MAIL_FROM` say.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,19 +19,24 @@ struct Smtp {
     from: Mailbox,
 }
 
-/// What sends mail if the app names nothing: the server of `SMTP_URL`. Without
-/// one, mail is printed if only this machine reaches `address`, else none is sent.
-pub(super) fn from_env(address: SocketAddr) -> std::result::Result<Option<Arc<dyn Mailer>>, String> {
+/// What `SMTP_URL` says to print mail, as `boots dev` does. Mail may hold links that
+/// sign someone in, so nothing else prints it.
+const PRINT: &str = "print";
+
+/// What sends mail if the app names nothing: the server of `SMTP_URL`, if it is set.
+pub(super) fn from_env() -> std::result::Result<Option<Arc<dyn Mailer>>, String> {
     let Some(url) = super::var("SMTP_URL") else {
-        let print: Arc<dyn Mailer> = Arc::new(printed);
-        return Ok(address.ip().is_loopback().then_some(print));
+        return Ok(None);
     };
+    if url == PRINT {
+        return Ok(Some(Arc::new(printed)));
+    }
     let from = super::var("MAIL_FROM").ok_or("MAIL_FROM is not set: the address that mail is from")?;
     Ok(Some(Arc::new(Smtp::new(&url, &from)?)))
 }
 
 async fn printed(mail: Mail) -> Result<()> {
-    eprintln!("SMTP_URL is not set, so this mail is only printed\nto: {}\n{}\n\n{}", mail.to, mail.subject, mail.text);
+    eprintln!("This mail is printed and not sent\nto: {}\n{}\n\n{}", mail.to, mail.subject, mail.text);
     Ok(())
 }
 

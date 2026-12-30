@@ -134,7 +134,7 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
         let (store, file) = store().await?;
         let key = token_key(address, &store).await?;
         if app.mailer.is_none() {
-            app.mailer = smtp::from_env(address)?;
+            app.mailer = smtp::from_env()?;
         }
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;
