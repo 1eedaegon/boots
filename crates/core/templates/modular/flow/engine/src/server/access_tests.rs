@@ -41,6 +41,9 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
         ("POST", "/password/forgot") => anyone(204),
         ("POST", "/me/confirm") => all(400),
         ("POST", "/me/confirm/send") => all(409),
+        ("GET", "/sso") => anyone(200),
+        ("POST", "/sso") => anyone(400),
+        ("POST", "/sso/{provider}") | ("GET", "/sso/{provider}/callback") => anyone(404),
         ("POST", "/logout") => all(204),
         ("POST", "/password") => all(403),
         ("GET", "/accounts" | "/events") | ("PATCH", "/accounts/{id}") => admin(200),
@@ -135,6 +138,7 @@ impl World {
             "orgs" | "orgs/{org}" => (String::new(), json!({"name": "z"})),
             "accounts" if path.contains("{id}") => (self.tester.customer().await.id, json!({"blocked": true})),
             "accounts" => (String::new(), json!({"email": "a@b.c", "password": "long enough", "role": "clerk"})),
+            "sso" => (String::new(), json!({"token": "x", "secret": "y"})),
             "password" if path.ends_with("forgot") => (String::new(), json!({"email": "a@b.c"})),
             "password" if path.ends_with("reset") => (String::new(), json!({"token": "x", "password": "long enough"})),
             "password" => (String::new(), json!({"old": "not it at all", "new": "another one"})),
@@ -288,7 +292,17 @@ async fn what_is_of_an_organization_is_not_found_from_another() {
 async fn nobody_gets_at_anything_without_signing_in_or_saying_where() {
     let world = World::new().await;
     // Signals are signed another way, and turned away the same.
-    let open = ["/openapi.json", "/signup", "/login", "/password/forgot", "/password/reset", "/hooks/{name}"];
+    let open = [
+        "/openapi.json",
+        "/signup",
+        "/login",
+        "/password/forgot",
+        "/password/reset",
+        "/hooks/{name}",
+        "/sso",
+        "/sso/{provider}",
+        "/sso/{provider}/callback",
+    ];
     let of_orgs: Vec<String> =
         every_route().iter().filter_map(|(_, path)| path.strip_prefix("/orgs/{org}").map(str::to_owned)).collect();
     for (method, route) in every_route() {

@@ -12,6 +12,7 @@ use crate::cx::{Cx, Result};
 use crate::letter::{Letter, worded};
 use crate::mail::{Mail, Mailer};
 use crate::spec::{Flow, Spec};
+use crate::sso::Sso;
 
 pub(crate) type Handler = Arc<dyn Fn(Cx) -> BoxFuture<'static, Result> + Send + Sync>;
 
@@ -106,6 +107,8 @@ pub struct App {
     handlers: HashMap<String, Handler>,
     pub(crate) hooks: HashMap<String, (Signed, Reads)>,
     pub(crate) mailer: Option<Arc<dyn Mailer>>,
+    pub(crate) sso: Vec<Sso>,
+    pub(crate) scheme: Option<String>,
     words: Option<Words>,
     /// Flows of the engine's own, which are not in app.yaml.
     built_in: Vec<(String, Flow, String, Handler)>,
@@ -118,6 +121,8 @@ impl App {
             handlers: HashMap::new(),
             hooks: HashMap::new(),
             mailer: None,
+            sso: Vec::new(),
+            scheme: None,
             words: None,
             built_in: Vec::new(),
         }
@@ -149,6 +154,18 @@ impl App {
     /// Sends mail with `mailer` rather than over SMTP, such as through a service's API.
     pub fn mailer(self, mailer: impl Mailer) -> Self {
         Self { mailer: Some(Arc::new(mailer)), ..self }
+    }
+
+    /// Lets people sign in with a provider: `.sso(Sso::google())`.
+    pub fn sso(mut self, provider: Sso) -> Self {
+        self.sso.push(provider);
+        self
+    }
+
+    /// What the addresses begin with that open the desktop and mobile apps, such as
+    /// `myapp` for `myapp://`. Signing in with a provider leads back to them by it.
+    pub fn app_scheme(self, scheme: &str) -> Self {
+        Self { scheme: Some(scheme.to_owned()), ..self }
     }
 
     /// Words the mail that the app sends of its own accord: `words` is given the

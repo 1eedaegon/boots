@@ -226,6 +226,20 @@ With mail set up (`SMTP_URL`, `MAIL_FROM`, `APP_URL`), the app sends links on it
 - Words of your own: `App::new(..).letters(|to, letter, link| match letter { Letter::Reset => Mail::new(to, "...", format!("{link}")), .. })`.
 - Tests: `tester.link("ann@example.com", "reset")` is the token of the newest link, also of `"confirm"` and `"invite"`.
 
+## Signing in with a provider
+
+`Sso::google()` in `app()` offers Google once `SSO_GOOGLE_ID`, `SSO_GOOGLE_SECRET` and `APP_URL` are set. Any other provider of
+OpenID Connect: `.sso(Sso::new("okta", "Okta", "https://example.okta.com"))`, with `SSO_OKTA_ID` and `SSO_OKTA_SECRET`. The redirect
+URI to enter there is `<APP_URL>/api/sso/<name>/callback`. `<SignIn />` shows a button for each.
+
+- The account is the one that signed in this way before, else the one with that email, else a new one (none if `signup: closed`).
+- The provider has to say that the email is verified. Microsoft Entra does not say so by default, and is refused then.
+- If the account with that email was not confirmed, its password, sessions and API keys end: someone else may have signed up with it.
+- Blocking someone at the provider does not end their session here, which holds for 30 days. Block the account too.
+- The desktop and mobile apps sign in through the browser, which leads back by `app_scheme`; `tauri.conf.json` has the same scheme.
+  macOS opens the app that way only when it is installed in `/Applications`, not under `boots dev --desktop`.
+- Tests: `tester.sso("ann@example.com")` is whoever signs in with a provider that vouches for this email.
+
 ## API keys
 
 For programs that call the API, sent as `Authorization: Bearer boots_key_...`. With `orgs`, a member of the first grade makes
@@ -245,7 +259,7 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 
 ## Not included
 
-Deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
+Deleting an organization, file upload, push messages, full-text search. For axum routes of your own,
 `flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
 with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`, and `caller.member` with `org` and `grade` if `x-org` names one) unless it is public.
 `server.caller` refuses API keys; `server.caller_or_key` takes them too, with the id in `caller.key`. `caller.account` is then who made
@@ -254,4 +268,5 @@ the key, whose own data it is not to get at. Take the organization from `caller.
 ## Commands
 
 `boots dev` runs the server and the web app (`--desktop`, `--ios`, `--android` for the others). `boots check` checks and tests.
-`.env.local` holds settings for `boots dev`: `DATABASE_URL` (PostgreSQL; memory if unset), `APP_ADMIN=email:password`, `SMTP_URL`, `MAIL_FROM`, `APP_URL`.
+`.env.local` holds settings for `boots dev`: `DATABASE_URL` (PostgreSQL; memory if unset), `APP_ADMIN=email:password`, `SMTP_URL`, `MAIL_FROM`, `APP_URL`,
+`SSO_GOOGLE_ID`, `SSO_GOOGLE_SECRET`.

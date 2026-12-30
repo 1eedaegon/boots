@@ -7,6 +7,7 @@ mod auth;
 mod http;
 mod keys;
 mod letters;
+mod oidc;
 mod orgs;
 mod postgres;
 #[cfg(test)]
@@ -18,6 +19,9 @@ mod schema;
 mod signed;
 mod signer;
 mod smtp;
+mod sso;
+#[cfg(test)]
+mod sso_tests;
 #[cfg(test)]
 mod stored_tests;
 mod tester;
@@ -34,16 +38,19 @@ use axum::Router;
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
 
 use crate::access::Caller;
 use crate::app::App;
 use crate::engine::{Engine, Fault};
+use crate::sso::Sso;
 use crate::store::{Key, Memory, Store, StoreError};
 use crate::tx::Tx;
 use auth::Auth;
 use letters::Letters;
 use postgres::Postgres;
 use signer::Signer;
+use sso::SignIns;
 pub use tester::{Answer, Client, Tester};
 
 /// How often due runs are looked for: those a crash cut short, waits that ran
@@ -143,7 +150,9 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
             app.mailer = smtp::from_env()?;
         }
         let signer = Signer::new(&key);
-        let (app, links) = with_letters(app, &signer)?;
+        let url = app_url()?;
+        let sign_ins = url.as_deref().map(|url| SignIns::new(&app, url, client_of)).transpose()?.map(Arc::new);
+        let (app, links) = with_letters(app, &signer, url);
         let hooks = app.hooks.clone();
         let engine = Engine::new(app, store).map_err(told)?;
         engine.works.store(works, Ordering::SeqCst);
@@ -153,7 +162,7 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
             auth.ensure_admin(email, password).await.map_err(|fault| format!("APP_ADMIN: {}", fault.message))?;
         }
         let own = routes(Server(Arc::clone(&auth)));
-        let router = http::router(Arc::clone(&engine), auth, hooks, own);
+        let router = http::router(Arc::clone(&engine), auth, sign_ins, hooks, own);
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("{address}: {error}"))?;
         eprintln!("listening on http://{address}");
         if works {
@@ -182,20 +191,39 @@ fn serve(mut app: App, routes: impl FnOnce(Server) -> Router, works: bool) -> Ou
 
 /// `app` with the letters it can send, and whether it can: it needs something that
 /// sends mail and `APP_URL`, which the links begin with.
-fn with_letters(app: App, signer: &Signer) -> Outcome<(App, bool)> {
-    let Some(url) = var("APP_URL") else {
+fn with_letters(app: App, signer: &Signer, url: Option<String>) -> (App, bool) {
+    let Some(url) = url else {
         if app.mailer.is_some() {
             eprintln!("APP_URL is not set: no mail is sent to reset passwords, confirm addresses or invite");
         }
-        return Ok((app, false));
+        return (app, false);
+    };
+    let (words, able) = (app.words(), app.mailer.is_some());
+    // Also if this process cannot send: runs that another left are then tried again, and fail as mail does.
+    (letters::with(app, Letters { signer: signer.clone(), url, words }), able)
+}
+
+/// The address of the web app, without a `/` at the end.
+fn app_url() -> Outcome<Option<String>> {
+    let Some(url) = var("APP_URL") else {
+        return Ok(None);
     };
     let url = url.trim_end_matches('/').to_owned();
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(format!("APP_URL: `{url}` is not the address of the web app, such as https://app.example.com"));
     }
-    let (words, able) = (app.words(), app.mailer.is_some());
-    // Also if this process cannot send: runs that another left are then tried again, and fail as mail does.
-    Ok((letters::with(app, Letters { signer: signer.clone(), url, words }), able))
+    Ok(Some(url))
+}
+
+/// The id and the secret that the environment has for a provider.
+fn client_of(sso: &Sso) -> Outcome<Option<(String, String)>> {
+    let name = sso.name.to_uppercase().replace('-', "_");
+    let (id, secret) = (format!("SSO_{name}_ID"), format!("SSO_{name}_SECRET"));
+    match (var(&id), var(&secret)) {
+        (Some(id), Some(secret)) => Ok(Some((id, secret))),
+        (None, None) => Ok(None),
+        _ => Err(format!("{id} and {secret} are set together or not at all")),
+    }
 }
 
 /// Looks for due runs, and writes down what a file is to hold, now and then.
@@ -306,6 +334,18 @@ async fn told_to_stop() {
         }
     }
     interrupted.await;
+}
+
+/// 32 bytes that nobody can guess.
+fn random() -> Outcome<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(base64url(&bytes))
+}
+
+/// The SHA-256 of `text`.
+fn digest(text: &str) -> String {
+    base64url(&Sha256::digest(text.as_bytes()))
 }
 
 fn base64url(bytes: &[u8]) -> String {

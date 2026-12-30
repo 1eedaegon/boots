@@ -1,8 +1,12 @@
-use flow::{App, Cx, Reply, Result, refuse};
+use flow::{App, Cx, Reply, Result, Sso, refuse};
 use serde::{Deserialize, Serialize};
 
 pub fn app() -> App {
-    App::new(include_str!("../app.yaml")).on("summarize.ask", summarize_ask).on("summarize.save", summarize_save)
+    App::new(include_str!("../app.yaml"))
+        .sso(Sso::google())
+        .app_scheme("{{app_identifier}}")
+        .on("summarize.ask", summarize_ask)
+        .on("summarize.save", summarize_save)
 }
 
 #[derive(Serialize, Deserialize)]
