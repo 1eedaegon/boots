@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cx::{Cx, Result};
+use crate::mail::Mailer;
 use crate::spec::Spec;
 
 pub(crate) type Handler = Arc<dyn Fn(Cx) -> BoxFuture<'static, Result> + Send + Sync>;
@@ -100,11 +101,12 @@ pub struct App {
     yaml: String,
     handlers: HashMap<String, Handler>,
     pub(crate) hooks: HashMap<String, (Signed, Reads)>,
+    pub(crate) mailer: Option<Arc<dyn Mailer>>,
 }
 
 impl App {
     pub fn new(yaml: &str) -> Self {
-        Self { yaml: yaml.to_owned(), handlers: HashMap::new(), hooks: HashMap::new() }
+        Self { yaml: yaml.to_owned(), handlers: HashMap::new(), hooks: HashMap::new(), mailer: None }
     }
 
     /// Does the step `step` (`<flow>.<step>`, or `<flow>.<step>.undo`) with `handler`,
@@ -128,6 +130,11 @@ impl App {
     {
         self.hooks.insert(name.to_owned(), (signed, Arc::new(move |body| reads(body).map(Into::into))));
         self
+    }
+
+    /// Sends mail with `mailer` rather than over SMTP, such as through a service's API.
+    pub fn mailer(self, mailer: impl Mailer) -> Self {
+        Self { mailer: Some(Arc::new(mailer)), ..self }
     }
 
     /// The app checked: every problem of `app.yaml`, every step without a handler

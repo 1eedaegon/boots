@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::live::Lives;
+use crate::mail::{Mail, Mailer};
 use crate::run::Run;
 use crate::spec::{ADMIN, ORG, Spec};
 use crate::store::{Doc, Key, Listed, Store, StoreError, fits};
@@ -91,6 +92,7 @@ pub struct Cx {
     pub(crate) spec: Arc<Spec>,
     /// Only `do` steps write.
     pub(crate) writes: bool,
+    pub(crate) mailer: Option<Arc<dyn Mailer>>,
     pub(crate) lives: Arc<Lives>,
 }
 
@@ -304,6 +306,17 @@ impl Cx {
         }
         tx.tell(name.to_owned(), &about, data, &self.author());
         Ok(())
+    }
+
+    /// Sends a mail, from a `call` step. It may arrive twice if the server stops
+    /// right after sending it, with the same id.
+    pub async fn send(&self, mail: Mail) -> Result<()> {
+        if self.writes {
+            // A step that writes may be done over, and would send it each time.
+            return Err(broken("mail is sent from a `call` step: give the step `call: true`"));
+        }
+        let mailer = self.mailer.as_ref().ok_or_else(|| broken("no mail is sent: SMTP_URL is not set"))?;
+        mailer.send(Mail { key: self.key(), ..mail }).await
     }
 
     /// Sends `data` at once to whoever watches the run, such as each piece of an

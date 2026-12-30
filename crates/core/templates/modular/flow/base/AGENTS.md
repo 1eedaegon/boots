@@ -136,6 +136,11 @@ async fn buy_reserve(cx: Cx) -> Result {
 Settings of your own (keys, addresses): read them in `crates/server/api/src/main.rs` and hand them to `app(...)`.
 For outside calls run `cargo add reqwest -p {{project_name}}-core --no-default-features -F rustls,json`.
 
+Mail is sent from a `call` step: `cx.send(Mail::new(&to, "Your receipt", text)).await?`, with `.html(html)` for an HTML version
+(escape what users wrote). It goes over SMTP as `SMTP_URL` and `MAIL_FROM` say. `boots dev` prints it
+unless `SMTP_URL` is set; a deployed server without it fails the step. For a service with an API of its own: `App::new(..).mailer(|mail: Mail| async move {...})`, with
+`mail.key` as the idempotency key. In tests nothing is sent: `tester.mails("ann@example.com")` returns what would have been.
+
 Webhooks end a `wait`; the signature is checked with the secret in that environment variable:
 
 ```rust
@@ -223,7 +228,7 @@ one for the organization at `POST /api/orgs/{org}/api-keys {"name", "grade", "da
 
 ## Not included
 
-Email, password reset by email, deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
+Password reset by email, deleting an organization, file upload, push messages, social sign-in, full-text search. For axum routes of your own,
 `flow::main_with(app(), |server| Router::new()...)` in `crates/server/api/src/main.rs`. Anyone may call them: start each
 with `let caller = server.caller(&headers).await?` (`caller.account`, `caller.role`, and `caller.member` with `org` and `grade` if `x-org` names one) unless it is public.
 `server.caller` refuses API keys; `server.caller_or_key` takes them too, with the id in `caller.key`. `caller.account` is then who made
@@ -232,4 +237,4 @@ the key, whose own data it is not to get at. Take the organization from `caller.
 ## Commands
 
 `boots dev` runs the server and the web app (`--desktop`, `--ios`, `--android` for the others). `boots check` checks and tests.
-`.env.local` holds settings for `boots dev`: `DATABASE_URL` (PostgreSQL; memory if unset), `APP_ADMIN=email:password`.
+`.env.local` holds settings for `boots dev`: `DATABASE_URL` (PostgreSQL; memory if unset), `APP_ADMIN=email:password`, `SMTP_URL`, `MAIL_FROM`.

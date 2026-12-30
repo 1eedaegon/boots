@@ -22,6 +22,7 @@ use crate::access::{Caller, Member, ORGS};
 use crate::app::{App, Handler};
 use crate::cx::{Cx, Error, Reply, refuse};
 use crate::live::Lives;
+use crate::mail::Mailer;
 use crate::run::{RUNS, Run, State, StepRun, StepState};
 use crate::spec::{About, After as Led, Kind, ORG, Spec, Step, TIMEOUT, Trigger};
 use crate::steps::{
@@ -115,6 +116,7 @@ pub(crate) struct After {
 pub struct Engine {
     pub(crate) spec: Arc<Spec>,
     handlers: HashMap<String, Handler>,
+    mailer: Option<Arc<dyn Mailer>>,
     pub(crate) store: Arc<dyn Store>,
     /// How far ahead of the machine's clock the app's is; for tests.
     pub(crate) ahead: AtomicI64,
@@ -148,10 +150,12 @@ impl Drop for Busy {
 
 impl Engine {
     pub fn new(app: App, store: Arc<dyn Store>) -> Result<Arc<Self>, Vec<String>> {
+        let mailer = app.mailer.clone();
         let (spec, handlers) = app.checked()?;
         Ok(Arc::new(Self {
             spec: Arc::new(spec),
             handlers,
+            mailer,
             store,
             ahead: AtomicI64::new(0),
             hurried: AtomicBool::new(false),
@@ -685,6 +689,7 @@ impl Engine {
             store: Arc::clone(&self.store),
             spec: Arc::clone(&self.spec),
             writes,
+            mailer: self.mailer.clone(),
             lives: Arc::clone(&self.lives),
         };
         let work = AssertUnwindSafe(async { handler(cx).await }).catch_unwind();
