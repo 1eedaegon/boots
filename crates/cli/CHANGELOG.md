@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/1eedaegon/boots/compare/boots-v0.2.1...boots-v0.2.2) - 2026-12-31
+
+### Added
+
+- add boots upgrade to replace the engine in existing apps
+
+### Other
+
+- use plain wording in comments, messages and test names
+- use plain wording in the README files and the guide
+
 ## [0.2.1](https://github.com/1eedaegon/boots/compare/boots-v0.2.0...boots-v0.2.1) - 2026-12-28
 
 ### Added
