@@ -570,6 +570,8 @@ mod tests {
             }
         };
         tokio::join!(adding(), adding(), adding());
+        // A call returns 0 while another one holds the lock, so some records can be left.
+        while store.add_up(5, 100).await.unwrap() > 0 {}
         let hours = store.hours(0, 100).await.unwrap();
         assert_eq!((hours.len(), hours.iter().map(|hour| hour.amount).sum::<i64>()), (5, 2_000));
         assert!(hours.windows(2).all(|two| two[0].changed < two[1].changed));
