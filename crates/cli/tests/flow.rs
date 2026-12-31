@@ -16,7 +16,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn one_command_makes_a_backend_and_three_apps_that_share_a_ui() {
+fn app_creates_a_backend_and_three_clients_with_one_ui() {
     let temp = TempProject::new();
     let app = run_boots_command(&["app", "flow-app"], temp.path());
     assert!(app.success, "{}", app.stderr);
@@ -50,13 +50,13 @@ fn one_command_makes_a_backend_and_three_apps_that_share_a_ui() {
         assert!(config.contains("../../web/dist-native"), "{client}");
         assert!(!dir.join("src").exists(), "{client} has a UI of its own");
     }
-    // Nothing runs with a key or a password that everyone knows.
+    // No default keys or passwords in the generated files.
     let compose = std::fs::read_to_string(project.join("deploy/compose.yaml")).unwrap();
     assert!(compose.contains("${APP_TOKEN_KEY:?") && compose.contains("${POSTGRES_PASSWORD:?"));
 }
 
 #[test]
-fn a_new_app_passes_its_own_tests_and_its_client_types_are_up_to_date() {
+fn new_apps_pass_their_tests_and_have_current_client_types() {
     // The engine tests skip PostgreSQL when TEST_DATABASE_URL is not set.
     assert!(
         std::env::var_os("CI").is_none() || std::env::var_os("TEST_DATABASE_URL").is_some(),
@@ -94,10 +94,10 @@ fn a_new_app_passes_its_own_tests_and_its_client_types_are_up_to_date() {
 }
 
 #[test]
-fn what_does_not_go_with_flows_is_refused_and_makes_nothing() {
+fn incompatible_options_create_no_files() {
     for (args, told) in [
-        (&["--server", "flow,grpc"][..], "stands alone"),
-        (&["--server", "flow", "--cli"][..], "stands alone"),
+        (&["--server", "flow,grpc"][..], "cannot be combined"),
+        (&["--server", "flow", "--cli"][..], "cannot be combined"),
         (&["--server", "flow", "--web", "nextjs"][..], "--web vite"),
     ] {
         let temp = TempProject::new();

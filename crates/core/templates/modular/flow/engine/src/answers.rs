@@ -1,5 +1,4 @@
-//! What comes back to a run from outside: what a call answered, a signal, and
-//! what a person said.
+//! Input to a run from outside: results of calls, signals, and answers of people.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,11 +22,11 @@ use crate::tx::Author;
 
 /// Webhook deliveries that were processed, by hook and delivery id.
 pub(crate) const HOOKS: &str = "_hook";
-/// How often a call shows that it is under way: a few times before it is given up on.
+/// How often a running call renews its lease: several times before it would expire.
 const HOLD_AGAIN: Duration = Duration::from_millis(HELD_MS.unsigned_abs() / 4);
 
 impl Engine {
-    /// Makes a call and settles the run with its answer.
+    /// Runs a call and settles the run with its result.
     pub(crate) async fn call(self: &Arc<Self>, launch: Launch) -> Fallible<()> {
         if !self.hurried.load(Ordering::SeqCst) {
             tokio::time::sleep(launch.wait).await;
@@ -50,9 +49,9 @@ impl Engine {
         let work = self.handle(&launch.run_id, &run, &step, launch.undo, launch.attempt, &tx, false);
         let answer = tokio::select! {
             answer = tokio::time::timeout(timeout, work) => answer,
-            () = self.hold(&launch) => unreachable!("it is held until it is answered"),
+            () = self.hold(&launch) => unreachable!("the call lease is renewed until it returns"),
         };
-        let answer = answer.unwrap_or_else(|_| Err(Error { message: "it took too long".to_owned(), refused: false }));
+        let answer = answer.unwrap_or_else(|_| Err(Error { message: "timed out".to_owned(), refused: false }));
         if let Err(error) = &answer {
             let (run_id, flow, org, attempt) = (&launch.run_id, &run.flow, run.org(), launch.attempt);
             tracing::warn!(run = run_id, flow, step = step.name, org, attempt, error = error.message, "a call failed");
@@ -60,8 +59,8 @@ impl Engine {
         self.answered(&launch, &step, answer).await
     }
 
-    /// Shows again and again that a call is under way, so that others take it up
-    /// soon after this process dies, however long the call may take.
+    /// Renews the lease of a running call. Other processes then take over soon after this one dies,
+    /// regardless of the timeout of the call.
     async fn hold(&self, launch: &Launch) {
         loop {
             tokio::time::sleep(HOLD_AGAIN).await;
@@ -82,12 +81,12 @@ impl Engine {
         }
         let kept = serde_json::to_value(&run).map_err(|error| Fault::new(500, error.to_string()))?;
         tx.put(Key::new(RUNS, &launch.run_id), &run.by, Some(kept), run.due_at()).await?;
-        // If something else changed the run, the next turn is soon enough.
+        // If the run was changed concurrently, the next renewal is soon enough.
         tx.commit().await?;
         Ok(())
     }
 
-    /// Keeps what a call answered, and goes on from it.
+    /// Stores the result of a call and continues the run.
     async fn answered(self: &Arc<Self>, launch: &Launch, step: &Step, answer: Result<Reply, Error>) -> Fallible<()> {
         for race in 0..RACES {
             let mut tx = self.tx();
@@ -125,12 +124,12 @@ impl Engine {
             }
             lost(race).await;
         }
-        // Its time runs out, and it is taken up again under the same key.
+        // The lease expires and the call is retried with the same key.
         Err(Fault::raced())
     }
 
-    /// Tells that `signal` came about `reference`, to the run that waits for it
-    /// or to the one that will. Told again, it changes nothing.
+    /// Delivers `signal` for `reference` to the run that waits for it, now or later. Repeated
+    /// signals change nothing.
     pub(crate) async fn signal(self: &Arc<Self>, signal: &str, reference: &str, told: Value) -> Fallible<()> {
         let place = Place::new(signal, reference);
         for race in 0..RACES {
@@ -139,7 +138,7 @@ impl Engine {
             if let Some(before) = met.get("told") {
                 if before["outcome"] != told["outcome"] {
                     let (came, now) = (before["outcome"].as_str(), told["outcome"].as_str());
-                    tracing::warn!(signal, reference, came, now, "ignored a signal that came before, otherwise");
+                    tracing::warn!(signal, reference, came, now, "ignored a repeated signal with a different outcome");
                 }
                 return Ok(());
             }
@@ -155,7 +154,7 @@ impl Engine {
                     self.settled(run_id, run, tx).await?.is_some()
                 }
                 None if run_id.is_empty() => tx.commit().await?,
-                // It ended without this, and may be removed by now.
+                // The run ended without the signal and may have been removed.
                 run => {
                     let kept = || Whose::deserialize(of).unwrap_or_default();
                     let of = run.as_ref().map_or_else(kept, Whose::from);
@@ -188,7 +187,7 @@ impl Engine {
             }
             let about = Key::new(HOOKS, &event.about);
             if !about.fits() {
-                return Err(Fault::new(400, "the id of the event is too long, or has a zero byte in it"));
+                return Err(Fault::new(400, "the event id is too long or contains a zero byte"));
             }
             tx.tell(event.name.clone(), &about, event.data.clone(), &Author::default());
             let started = self.start_told(&mut tx, 0).await?;
@@ -201,7 +200,7 @@ impl Engine {
         Err(Fault::raced())
     }
 
-    /// Answers a step that asks a person.
+    /// Stores a person's answer to an `ask` step.
     pub(crate) async fn answer(
         self: &Arc<Self>,
         run_id: &str,
@@ -219,21 +218,21 @@ impl Engine {
             }
             let found = run.plan.iter().find(|one| one.name == step).cloned();
             let Some((found, Kind::Ask(role))) = found.as_ref().map(|found| (found, &found.kind)) else {
-                return Err(Fault::new(404, "nobody is asked there"));
+                return Err(Fault::new(404, "this step does not ask anyone"));
             };
             if role == STARTER {
                 if !caller.may_see(&run.by) {
-                    return Err(Fault::new(403, "this is for who started it to answer"));
+                    return Err(Fault::new(403, "only the person who started it can answer"));
                 }
             } else if !caller.is_one_of(std::slice::from_ref(role), run.org().is_some()) {
-                return Err(Fault::new(403, format!("this is for a {role} to answer")));
+                return Err(Fault::new(403, format!("only a {role} can answer")));
             } else if caller.account == run.by && !caller.is_admin() {
-                return Err(Fault::new(403, format!("this is for another {role} to answer")));
+                return Err(Fault::new(403, format!("another {role} has to answer")));
             }
             let reply = Reply { out: json!({"by": caller.account, "data": reply.out}), ..reply.clone() };
             tx.put(task_key(run_id, found), &asked(&run, role), None, None).await?;
             if !waits_at(&run, step) {
-                return Err(Fault::new(409, "this was answered already"));
+                return Err(Fault::new(409, "this was already answered"));
             }
             let run = answered_wait(run, step, reply)?;
             if let Some(run) = self.settled(run_id, run, tx).await? {
@@ -263,7 +262,7 @@ roles: [customer]
 records: {}
 flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1, timeout: 10m } } } }";
 
-    /// An engine over `store` whose one call does `work`, and how often it was made.
+    /// An engine on `store` whose only call does `work`, and a counter of its attempts.
     fn engine<F, Fut>(store: &Arc<Memory>, work: F) -> (Arc<Engine>, Arc<AtomicU32>)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -293,12 +292,12 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
 
     async fn sweep(engine: &Arc<Engine>) {
         engine.sweep().await.map_err(|fault| fault.message).unwrap();
-        // Longer than the first wait before a call is made again.
+        // Longer than the first retry delay.
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_call_that_takes_long_is_not_made_twice() {
+    async fn long_calls_are_not_repeated() {
         let (engine, times) = engine(&Arc::default(), std::future::pending);
         go(&engine).await;
         for _ in 0..50 {
@@ -310,7 +309,7 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
     }
 
     #[tokio::test(start_paused = true)]
-    async fn who_only_answers_leaves_the_call_to_who_works() {
+    async fn answer_mode_leaves_calls_to_other_processes() {
         let store = Arc::default();
         let (front, asked) = engine(&store, async || Ok(Reply::done()));
         front.works.store(false, Ordering::SeqCst);
@@ -318,7 +317,7 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
         front.quiet().await;
         assert_eq!(asked.load(Ordering::SeqCst), 0, "it may be stopped once it has answered");
 
-        // At once, and as the first attempt: nothing was cut short.
+        // Immediately, and as the first attempt: nothing was interrupted.
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&attempts);
         let app = App::new(YAML).on("go.call", move |cx: Cx| {
@@ -334,7 +333,7 @@ flows: { go: { on: POST /go, as: customer, steps: { call: { call: true, retry: 1
     }
 
     #[test]
-    fn what_a_killed_server_left_is_soon_taken_up_by_another() {
+    fn another_server_continues_after_a_crash() {
         let store = Arc::default();
         let runtime = || tokio::runtime::Runtime::new().unwrap();
         let (killed, other) = (runtime(), runtime());

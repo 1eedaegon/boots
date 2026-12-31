@@ -34,7 +34,7 @@ mod tests {
     use super::Templates;
 
     #[test]
-    fn no_template_is_left_out_of_the_package() {
+    fn all_templates_are_packaged() {
         let left_out: Vec<_> = Templates::iter()
             .filter(|path| path.ends_with("/Cargo.toml"))
             .collect();
@@ -45,7 +45,7 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_is_found_under_its_own_name() {
+    fn manifests_are_found_by_their_target_name() {
         let path = "modular/core/Cargo.toml";
         assert!(Templates::list_templates("modular/core/").contains(&path.to_owned()));
         assert!(Templates::get_template(path).is_some_and(|text| text.contains("[package]")));

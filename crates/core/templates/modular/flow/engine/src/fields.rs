@@ -4,9 +4,9 @@
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-/// The longest text taken where a field does not say.
+/// The maximum length of a text without an explicit one.
 const LONGEST_TEXT: usize = 10_000;
-/// The largest whole number that JavaScript tells from the next.
+/// The largest integer that JavaScript represents exactly.
 const LARGEST_INT: i64 = (1 << 53) - 1;
 
 pub type Fields = IndexMap<String, Field>;
@@ -14,16 +14,16 @@ pub type Fields = IndexMap<String, Field>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub kind: FieldKind,
-    /// `!`: it must be there.
+    /// `!`: required.
     pub required: bool,
-    /// `ro`: only handlers write it, never a client.
+    /// `ro`: written only by handlers, not by clients.
     pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldKind {
     Text(usize),
-    /// From the first to the last, both included.
+    /// Inclusive range.
     Int(i64, i64),
     Num,
     Bool,
@@ -37,7 +37,7 @@ pub(crate) fn parse_fields(raw: IndexMap<String, String>, place: &str, problems:
     raw.into_iter()
         .map(|(name, text)| {
             if name == "id" || name == "owner" {
-                problems.push(format!("{place}.{name}: every record has its own `{name}` already"));
+                problems.push(format!("{place}.{name}: every record already has `{name}`"));
             }
             let field = Field::parse(&text).unwrap_or_else(|| {
                 problems.push(format!(
@@ -113,13 +113,13 @@ impl Field {
 }
 
 impl FieldKind {
-    /// Whether records are found by such a field.
+    /// Whether records can be filtered by such a field.
     pub(crate) fn is_asked(&self) -> bool {
         matches!(self, Self::Text(_) | Self::OneOf(_) | Self::Int(..) | Self::Bool)
     }
 
-    /// What `text`, the way a query says it, is as a value of this field; nothing
-    /// if no record is found by such a field.
+    /// The value of the query text `text` for this field, or none if records cannot be filtered by
+    /// it.
     pub(crate) fn asked(&self, text: &str) -> Option<Value> {
         match self {
             Self::Text(_) => (!text.contains('\0')).then(|| Value::from(text)),
@@ -143,7 +143,7 @@ impl FieldKind {
         }
     }
 
-    /// The type as JSON Schema says it.
+    /// The type as JSON Schema.
     pub(crate) fn schema(&self) -> Value {
         match self {
             Self::Text(longest) => json!({"type": "string", "maxLength": longest}),
@@ -157,7 +157,7 @@ impl FieldKind {
         }
     }
 
-    /// The type as TypeScript says it.
+    /// The type in TypeScript.
     pub(crate) fn typescript(&self) -> String {
         match self {
             Self::Text(_) => "string".to_owned(),
@@ -171,8 +171,8 @@ impl FieldKind {
     }
 }
 
-/// `given` as `fields` take it from a client, or every way in which it does not
-/// fit. `whole` asks for the required ones too; a change of a record does not.
+/// Validates `given` from a client against `fields`. Returns the value or all problems. `whole`
+/// also requires the required fields; updates of a record do not.
 pub(crate) fn fitted(fields: &Fields, given: Value, whole: bool) -> Result<Value, String> {
     let given = match given {
         Value::Null => Map::new(),
@@ -186,7 +186,7 @@ pub(crate) fn fitted(fields: &Fields, given: Value, whole: bool) -> Result<Value
                 let known: Vec<&str> = fields.keys().map(String::as_str).collect();
                 problems.push(format!("`{name}` is not a field (there is: {})", known.join(", ")));
             }
-            Some(field) if field.read_only => problems.push(format!("`{name}` is not yours to set")),
+            Some(field) if field.read_only => problems.push(format!("`{name}` is read-only")),
             Some(field) if value.is_null() && !field.required => {}
             Some(field) => problems.extend(field.problem(value).map(|why| format!("`{name}` {why}"))),
         }
@@ -201,6 +201,6 @@ pub(crate) fn fitted(fields: &Fields, given: Value, whole: bool) -> Result<Value
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
-    // In something new, null says no more than leaving it out does.
+    // For new records, null is the same as a missing field.
     Ok(Value::Object(given.into_iter().filter(|(_, value)| !(whole && value.is_null())).collect()))
 }

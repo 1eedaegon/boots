@@ -75,7 +75,7 @@ fn an_edited_file_is_replaced_only_with_force_and_a_copy_is_kept() {
 }
 
 #[test]
-fn an_engine_from_a_newer_boots_is_left_alone() {
+fn newer_engines_are_not_changed() {
     let temp = TempProject::new();
     let project = new_app(&temp);
     let sums = fs::read_to_string(project.join(SUMS)).unwrap();

@@ -1,4 +1,4 @@
-//! Flows started over HTTP, and their runs: looked at, watched and answered.
+//! Starting flows over HTTP, and reading, watching and answering runs.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -30,17 +30,17 @@ use crate::steps::{task_owner, visible};
 use crate::store::Doc;
 use crate::tx::whole;
 
-/// How many runs an account may watch at once from one process, and for how
-/// long: whoever still may see the run then connects again.
+/// The maximum number of watched runs per account and process, and the maximum duration. After that
+/// the client reconnects.
 const MOST_WATCHED: usize = 20;
 const LONGEST_WATCH: Duration = Duration::from_secs(300);
 const LONGEST_KEY: usize = 200;
-/// How often it is looked at how a watched run stands, which another process may
-/// work on, and whether who watches may still see it.
+/// How often a watched run is read from the store, since another process may work on it, and access
+/// is checked again.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
-/// The routes of runs. A run knows its organization, so `x-org` is not asked for;
-/// one in the path has to be that of the run.
+/// The routes of runs. A run records its organization, if any, so `x-org` is not required. An
+/// organization in the path must match.
 pub(super) fn routes(routes: Routes, orgs: bool) -> Routes {
     routes
         .add_for(orgs, "GET", "/tasks", tasks)
@@ -53,7 +53,7 @@ pub(super) fn flow_route(routes: Routes, name: &str, flow: &Flow) -> Routes {
     let Trigger::Http { method, path } = &flow.on else {
         return routes;
     };
-    // The router wants one name for each place; ours differ from flow to flow.
+    // The router requires the same parameter names for the same path, but flows use different ones.
     let mut names = Vec::new();
     let placed = path.split('/').enumerate().map(|(nth, part)| {
         match part.strip_prefix('{').and_then(|part| part.strip_suffix('}')) {
@@ -85,7 +85,7 @@ async fn start(
 ) -> Answered {
     let spec = api.engine.spec.flows.get(&flow).ok_or_else(|| Fault::new(404, "no such flow"))?;
     if !caller.is_one_of(&spec.roles, spec.of_org) {
-        return Err(Fault::new(403, format!("this is for: {}", spec.roles.join(", "))));
+        return Err(Fault::new(403, format!("only for: {}", spec.roles.join(", "))));
     }
     let input = fitted(&spec.input, body(bytes)?, true).map_err(|why| Fault::new(400, why))?;
     let key = match headers.get("idempotency-key") {
@@ -99,7 +99,7 @@ async fn start(
     Ok(run_answer(&id, &run, &caller))
 }
 
-/// 200 for a run that is done, 202 for one that goes on, 422 for one that failed.
+/// 200 for a finished run, 202 for an active one, 422 for a failed one.
 fn run_answer(id: &str, run: &Run, caller: &Caller) -> Response {
     let status = match run.state {
         RunState::Done => StatusCode::OK,
@@ -109,8 +109,8 @@ fn run_answer(id: &str, run: &Run, caller: &Caller) -> Response {
     (status, Json(seen_run(id, run, caller))).into_response()
 }
 
-/// The run as `caller` may see it: of what steps handed on, only what the flow
-/// `shows`, unless they are an admin.
+/// The run as visible to `caller`: step outputs are limited to the flow's `shows`, except for
+/// admins.
 fn seen_run(id: &str, run: &Run, caller: &Caller) -> Value {
     let steps = run.steps.iter().map(|(name, step)| {
         let shows = run.plan.iter().find(|one| one.name == *name).map(|one| one.shows.as_slice()).unwrap_or_default();
@@ -133,7 +133,7 @@ fn seen_run(id: &str, run: &Run, caller: &Caller) -> Value {
     })
 }
 
-/// Whose request it is, and which run it is about.
+/// The caller and the run id.
 struct Asked {
     headers: HeaderMap,
     id: String,
@@ -146,7 +146,7 @@ impl Asked {
         Self { headers, id: place(given, "p1").to_owned(), org: given.org().map(str::to_owned) }
     }
 
-    /// Who asks and the run, if they may see it by now.
+    /// The caller and the run, if they can currently see it.
     async fn run(&self, api: &Api) -> Fallible<(Caller, Run)> {
         let caller = api.auth.caller_or_key(&self.headers).await?;
         let mut tx = api.engine.tx();
@@ -161,7 +161,7 @@ impl Asked {
     }
 }
 
-/// Counts what an account and its keys watch, until it is dropped.
+/// Counts a watched run for the account until dropped.
 struct Watching(Arc<Api>, String);
 
 impl Watching {
@@ -169,7 +169,7 @@ impl Watching {
         let mut watching = api.watching.lock().map_err(|_| Fault::new(500, "poisoned"))?;
         let count = watching.entry(account.to_owned()).or_default();
         if *count >= MOST_WATCHED {
-            return Err(Fault::new(429, "you watch too many runs at once"));
+            return Err(Fault::new(429, "you are watching too many runs"));
         }
         *count += 1;
         Ok(Self(Arc::clone(api), account.to_owned()))
@@ -194,8 +194,7 @@ async fn run(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
     Ok(Json(seen_run(&asked.id, &run, &caller)).into_response())
 }
 
-/// Sends the run and what it emits to `sender`, for as long as it goes on and
-/// who asked may see it.
+/// Sends the run and its emitted data to `sender` while it is active and the caller can see it.
 async fn tell_of(api: &Api, asked: &Asked, sender: &Sender<(&'static str, Value)>) {
     let (mut told, mut last) = (Value::Null, 0);
     while !api.engine.lives.stopped() {
@@ -222,7 +221,7 @@ async fn tell_of(api: &Api, asked: &Asked, sender: &Sender<(&'static str, Value)
         let mut look = Instant::now() + LOOK_AGAIN;
         loop {
             let data = tokio::select! {
-                // In this order, so that much to send does not put off the look.
+                // In this order, so that a lot of data does not delay the check.
                 biased;
                 () = sender.closed() => return,
                 () = tokio::time::sleep_until(look) => None,
@@ -235,10 +234,11 @@ async fn tell_of(api: &Api, asked: &Asked, sender: &Sender<(&'static str, Value)
                     }
                     last = number;
                 }
-                // It stopped working here, or this one fell behind: what was missed is still kept.
+                // The run stopped working in this process, or this watcher fell behind. The state
+                // is read from the store.
                 Some(Err(RecvError::Closed | RecvError::Lagged(_))) => break,
                 None => {
-                    // It may go on elsewhere, or who asked may not see it any more.
+                    // It may continue in another process, or the caller may have lost access.
                     let Ok((caller, run)) = asked.run(api).await else {
                         return;
                     };
@@ -252,8 +252,7 @@ async fn tell_of(api: &Api, asked: &Asked, sender: &Sender<(&'static str, Value)
     }
 }
 
-/// Sends the run whenever it changes (`run`) and what its steps emit (`data`),
-/// until it ends.
+/// Streams the run on every change (`run`) and emitted data (`data`) until it ends.
 async fn watch(
     State(api): Shared,
     headers: HeaderMap,
@@ -264,7 +263,7 @@ async fn watch(
     let watching = Watching::new(&api, &caller.account)?;
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
-        // It ends with the run, when nobody listens, or when its time is up.
+        // It ends with the run, when the client disconnects, or after the maximum duration.
         let _ = tokio::time::timeout(LONGEST_WATCH, tell_of(&api, &asked, &sender)).await;
         drop(watching);
     });
@@ -275,9 +274,9 @@ async fn watch(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-/// What waits for the caller, or for someone of their role other than who
-/// started it. If `x-org` names an organization: also what waits in it, for someone
-/// of their grade. If the path does: only that.
+/// Open tasks for the caller, or for their role unless they started the run. If `x-org` names an
+/// organization, this includes tasks for their grade in it. With an organization in the path, only
+/// those.
 async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page): Query<Page>) -> Answered {
     let caller = api.auth.caller_in(&headers, given.org()).await?;
     let store = &api.engine.store;
@@ -306,7 +305,7 @@ async fn tasks(State(api): Shared, headers: HeaderMap, given: Given, Query(page)
     found.truncate(usize::try_from(page.limit()).unwrap_or(usize::MAX));
     let full = i64::try_from(found.len()).is_ok_and(|length| length == page.limit());
     let next = found.last().filter(|_| full).map(|(id, _)| id.clone());
-    // What they started themselves waits for another of their role.
+    // Tasks of runs they started are for someone else with that role.
     let others = |doc: &Doc| {
         caller.is_admin()
             || own.contains(&doc.owner)
@@ -325,7 +324,7 @@ struct Said {
 }
 
 async fn answer(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
-    // A step asks a person, not a program.
+    // API keys cannot answer `ask` steps.
     api.auth.anyone(&headers).await?;
     let asked = Asked::new(headers, &given);
     let (caller, _) = asked.run(&api).await?;

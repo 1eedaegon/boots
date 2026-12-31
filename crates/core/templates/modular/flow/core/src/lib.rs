@@ -16,7 +16,7 @@ struct Note {
     summary: Option<String>,
 }
 
-/// Stands for a call to a language model: it answers word by word.
+/// Placeholder for a call to a language model: returns a response word by word.
 async fn summarize_ask(cx: Cx) -> Result {
     let note: Option<Note> = cx.get("note", cx.id()).await?;
     let body = note.and_then(|note| note.body).unwrap_or_default();

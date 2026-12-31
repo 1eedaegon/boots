@@ -1,5 +1,4 @@
-//! What there is to say of a run by looking at it alone: which of its steps can
-//! go on, how one ends, and where it waits.
+//! Functions on the state of a run: which steps are ready, how they end, and what they wait for.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -13,7 +12,8 @@ use crate::spec::{Kind, STARTER, Step, TIMEOUT};
 use crate::store::{Key, StoreError};
 use crate::tx::{Author, Tx};
 
-/// Notes that nobody knows how `step` stands, which a person must see to.
+/// Marks `step` as failed and records `run.stuck`, because its undo failed or its result is unknown.
+/// A person must check it.
 pub(crate) fn stuck(run_id: &str, run: &mut Run, step: &Step, tx: &mut Tx) {
     let (flow, org) = (&run.flow, run.org());
     tracing::error!(run = run_id, flow, step = step.name, org, "needs a person to look at it");
@@ -45,7 +45,7 @@ pub(crate) fn new_run(flow: &str, steps: &[Step], caller: &Caller, now: i64) -> 
     }
 }
 
-/// Where the signal named `signal` about `reference` is kept.
+/// The document of the signal `signal` for `reference`.
 pub(crate) struct Place {
     pub key: Key,
     pub reference: String,
@@ -61,19 +61,19 @@ pub(crate) fn task_key(run_id: &str, step: &Step) -> Key {
     Key::new(TASKS, &format!("{run_id}:{}", step.name))
 }
 
-/// Who owns the task of a step that asks `role`: that role or, for `starter`,
-/// the account that started the run. In an organization, only within it.
+/// The owner of the task of an `ask` step: the role or, for `starter`, the account that started the
+/// run. In an organization, scoped to it.
 pub(crate) fn asked(run: &Run, role: &str) -> String {
     let who = if role == STARTER { &run.by } else { role };
     run.org().map_or_else(|| who.to_owned(), |org| task_owner(org, who))
 }
 
-/// Who owns the tasks that wait for `who`, a grade or an account, in `org`.
+/// The owner of tasks for `who`, a grade or an account, in `org`.
 pub(crate) fn task_owner(org: &str, who: &str) -> String {
     format!("{org}:{who}")
 }
 
-/// Where the signal that `step` waits for comes, if it has a reference to wait by.
+/// The place of the signal that `step` waits for, if its reference is known.
 pub(crate) fn awaited(run: &Run, step: &Step) -> Option<Place> {
     let Kind::Wait { signal, step: of, field } = &step.kind else {
         return None;
@@ -82,17 +82,17 @@ pub(crate) fn awaited(run: &Run, step: &Step) -> Option<Place> {
     (!place.reference.is_empty() && place.key.fits()).then_some(place)
 }
 
-/// How a run that asks for a signal stands.
+/// The result of claiming a signal.
 pub(crate) enum Claim {
-    /// It is told when the signal comes.
+    /// The run is now waiting for the signal.
     Mine,
-    /// It came already, saying this.
+    /// The signal arrived before, with this content.
     Told(Value),
-    /// Another run asked for it before.
+    /// Another run already waits for it.
     Taken,
 }
 
-/// Has what comes to `place` be for `step` of this run and for no other.
+/// Reserves the signal at `place` for `step` of this run.
 pub(crate) async fn claim(
     tx: &mut Tx,
     place: &Place,
@@ -116,7 +116,7 @@ pub(crate) async fn claim(
     Ok(told.map_or(Claim::Mine, Claim::Told))
 }
 
-/// What there is to say of a run when what it waited for comes late.
+/// The data about a run needed when its signal arrives late.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Whose {
@@ -134,15 +134,15 @@ impl From<&Run> for Whose {
     }
 }
 
-/// Tells that what `step` waited for did come, but the run went on without it.
+/// Records `run.late`: the signal for `step` arrived after the run continued without it.
 pub(crate) fn late(run_id: &str, of: &Whose, step: &str, place: &Place, told: &Value, tx: &mut Tx) {
     let author = Author { by: of.by.clone(), key: of.key.clone(), run: Some(run_id.to_owned()), org: of.org.clone() };
     let data = json!({"flow": of.flow, "step": step, "ref": place.reference, "told": told});
     tx.tell("run.late".to_owned(), &Key::new("run", run_id), data, &author);
 }
 
-/// Takes back that a person is asked, if one is. A signal is still looked out
-/// for: it may come late, and then somebody has to know.
+/// Removes the open task of an `ask` step. Signals stay registered, because a late one must be
+/// reported.
 pub(crate) async fn close(tx: &mut Tx, run_id: &str, run: &Run, step: &Step) -> Result<(), StoreError> {
     match &step.kind {
         Kind::Ask(role) if waits_at(run, &step.name) => {
@@ -152,10 +152,9 @@ pub(crate) async fn close(tx: &mut Tx, run_id: &str, run: &Run, step: &Step) -> 
     }
 }
 
-/// Whether `caller` may see `run`: they started it, it waits for their answer,
-/// they gave one, or they are an admin. If it runs for an organization, they
-/// also have to be a member by now: `caller` is given within that one. An API
-/// key sees only the runs it started.
+/// Whether `caller` can see `run`: they started it, it waits for their answer, they answered it, or
+/// they are an admin. For a run of an organization they must also be a member; `caller` must be
+/// resolved within it. An API key only sees runs it started.
 pub(crate) fn visible(run: &Run, caller: &Caller) -> bool {
     if caller.is_admin() {
         return true;
@@ -183,7 +182,7 @@ pub(crate) fn waits_at(run: &Run, step: &str) -> bool {
     run.step(step).is_some_and(|at| at.state == StepState::Waiting)
 }
 
-/// `run` with its waiting `step` answered.
+/// Applies an answer to the waiting `step` of `run`.
 pub(crate) fn answered_wait(mut run: Run, step: &str, reply: Reply) -> Fallible<Run> {
     let found = run.plan.iter().find(|one| one.name == step).cloned();
     let found = found.ok_or_else(|| Fault::new(404, "there is no such step"))?;
@@ -195,12 +194,12 @@ pub(crate) fn set(run: &mut Run, step: &Step, to: StepRun) {
     run.steps.insert(step.name.clone(), to);
 }
 
-/// Ends `step` with `reply`, if its outcome is one the step may have.
+/// Finishes `step` with `reply`, if the outcome is allowed.
 pub(crate) fn finish(run: &mut Run, step: &Step, reply: Reply) -> Result<(), Error> {
     if !step.takes(reply.outcome.as_deref()) {
         let given = reply.outcome.map_or("no outcome".to_owned(), |outcome| format!("`{outcome}`"));
         return Err(Error {
-            message: format!("`{}` came out as {given}, not one of: {}", step.name, step.then.join(", ")),
+            message: format!("`{}` returned the outcome {given}, expected one of: {}", step.name, step.then.join(", ")),
             refused: false,
         });
     }
@@ -215,7 +214,7 @@ pub(crate) fn end(run: &mut Run, step: &Step, reply: Reply) {
     set(run, step, done);
 }
 
-/// `run` with `step` failed, and what was done before it to be undone.
+/// Marks `step` as failed and starts undoing the earlier steps.
 pub(crate) fn fail(run_id: &str, mut run: Run, step: &Step, error: Error, tx: &mut Tx) -> Run {
     if !error.refused {
         let (flow, org) = (&run.flow, run.org());
@@ -225,7 +224,7 @@ pub(crate) fn fail(run_id: &str, mut run: Run, step: &Step, error: Error, tx: &m
         *at = StepRun { state: StepState::Failed, attempt: at.attempt, ..StepRun::default() };
     }
     if step.kind == Kind::Call && step.undo && !error.refused {
-        // It may have been done after all.
+        // The call may have succeeded.
         stuck(run_id, &mut run, step, tx);
     }
     if run.error.is_none() {
@@ -235,7 +234,7 @@ pub(crate) fn fail(run_id: &str, mut run: Run, step: &Step, error: Error, tx: &m
     run
 }
 
-/// Whether `step` can run (true) or never will (false), once that is known.
+/// Whether `step` is ready (true) or will never run (false), or none if that is not known yet.
 pub(crate) fn ready(run: &Run, step: &Step) -> Option<bool> {
     let mut led = Vec::with_capacity(step.after.len());
     for after in &step.after {

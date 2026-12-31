@@ -1,4 +1,4 @@
-// Made from app.yaml by `boots check` and `boots dev`; do not edit.
+// Generated from app.yaml by `boots check` and `boots dev`; do not edit.
 
 export type Role = "customer" | "admin";
 
@@ -10,12 +10,12 @@ export interface Note {
   summary?: string;
 }
 
-/** Each record, and what a client may write of it. */
+/** Each record, and the fields a client can write. */
 export interface Records {
   note: { is: Note; input: { title: string; body?: string | null } };
 }
 
-/** Each flow started over HTTP: its input, the `{…}` of its route, and what its steps show. */
+/** Each flow started over HTTP: its input, route parameters and visible step outputs. */
 export interface Flows {
   summarize: { input: Record<string, never>; params: { id: string }; steps: { ask: Step<null, null>; save: Step<null, null> } };
 }

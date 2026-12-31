@@ -6,7 +6,7 @@ interface Props {
   attempt: (work: () => Promise<unknown>) => Promise<void>
 }
 
-/** Has the members of an organization sign in with a provider of its own, for who manages it. */
+/** Configures the sign-in provider of an organization, for its managers. */
 export default function OrgProvider({ detail: { id, grades }, attempt }: Props) {
   const via = useAccount()?.via === id
   const { data } = useQuery(() => api.orgs.provider(id), ['provider', id])

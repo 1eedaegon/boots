@@ -1,4 +1,4 @@
-//! The whole app in memory, for its tests.
+//! Runs the whole app in memory, for tests.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,11 +27,11 @@ use crate::spec::{ADMIN, duration_ms};
 use crate::store::{Memory, Store};
 use crate::usage::Usage;
 
-/// What links in mail begin with.
+/// The base URL of mailed links.
 const TEST_URL: &str = "https://app.test";
 
-/// Runs an app as it is served, without a network or a database. Each call ends
-/// once nothing more is being done, so a test never waits or sleeps.
+/// Runs an app as in production, without a network or a database. Each call returns after all
+/// background work has finished, so tests need no waiting.
 pub struct Tester {
     pub(super) engine: Arc<Engine>,
     pub(super) auth: Arc<Auth>,
@@ -39,7 +39,7 @@ pub struct Tester {
     mails: Outbox,
 }
 
-/// Keeps mail instead of sending it.
+/// Stores mail instead of sending it.
 #[derive(Clone, Default)]
 struct Outbox(Arc<Mutex<Vec<Mail>>>);
 
@@ -50,17 +50,17 @@ impl Mailer for Outbox {
     }
 }
 
-/// Someone signed in.
+/// A signed-in client.
 pub struct Client {
     pub id: String,
     pub(super) token: String,
-    /// The organization it asks for; empty if none.
+    /// The organization of its requests; empty if none.
     org: String,
     engine: Arc<Engine>,
     router: Router,
 }
 
-/// What a request was answered: for a flow, how its run stands by now.
+/// A response. For a flow, the current state of its run.
 #[derive(Debug)]
 pub struct Answer {
     pub status: u16,
@@ -73,8 +73,7 @@ impl Tester {
         Self::with(app, Arc::new(Memory::default()))
     }
 
-    /// The same over the PostgreSQL database at `url`, in a schema of its own
-    /// that is left there to look at.
+    /// The same on the PostgreSQL database at `url`, in a new schema that is kept for inspection.
     pub async fn over(app: App, url: &str) -> Self {
         let store = Postgres::connect_apart(url).await;
         Self::with(app, Arc::new(store.unwrap_or_else(|error| panic!("{url}: {error}"))))
@@ -96,7 +95,7 @@ impl Tester {
         Self { engine, auth, router, mails }
     }
 
-    /// Someone new, with the first role of the app.
+    /// A new account with the first role of the app.
     pub async fn customer(&self) -> Client {
         self.someone(&self.engine.spec.roles[0].clone()).await
     }
@@ -105,7 +104,7 @@ impl Tester {
         self.someone(ADMIN).await
     }
 
-    /// Someone new with this role.
+    /// A new account with this role.
     pub async fn someone(&self, role: &str) -> Client {
         let email = format!("{}@test.example", crate::engine::new_id(self.engine.now()));
         let account = Account { confirmed: true, ..Account::new(email, String::new(), role) };
@@ -114,7 +113,7 @@ impl Tester {
         self.signed_in(&id, &account)
     }
 
-    /// Whoever signs in with a provider that says that `email` is theirs. Panics if they may not.
+    /// Signs in with a provider that reports `email` as verified. Panics if the sign-in is refused.
     pub async fn sso(&self, email: &str) -> Client {
         let (issuer, subject) = ("https://sso.test".to_owned(), email.to_owned());
         let who = Identity { issuer, subject, email: Some(email.to_owned()), verified: true };
@@ -135,14 +134,14 @@ impl Tester {
         }
     }
 
-    /// Someone new who made an organization, and asks for it.
+    /// A new account with a new organization, which its requests use.
     pub async fn org(&self) -> Client {
         let maker = self.customer().await;
         let made = maker.post("/orgs", json!({"name": "test"})).await;
         maker.within(made.body["id"].as_str().unwrap_or_else(|| panic!("{made:?}")))
     }
 
-    /// Someone new who joined the organization of `manager` with this grade.
+    /// A new member of `manager`'s organization with this grade.
     pub async fn member(&self, manager: &Client, grade: &str) -> Client {
         let invited = manager.post(&format!("/orgs/{}/invites", manager.org), json!({"grade": grade})).await;
         let someone = self.customer().await.within(&manager.org);
@@ -151,25 +150,25 @@ impl Tester {
         someone
     }
 
-    /// Records what was used, as `Server::record` does, and says whether its key is new.
+    /// Records usage like `Server::record`, and returns whether its key is new.
     pub async fn record(&self, usage: Usage) -> bool {
         let done = self.engine.recorder.record(usage, self.engine.now()).await;
         done.unwrap_or_else(|fault| panic!("{}", fault.message))
     }
 
-    /// What `owner` used of `metric` since the hour of `since`.
+    /// Usage of `metric` by `owner` since the hour of `since`.
     pub async fn used(&self, owner: &str, metric: &str, since: i64) -> i64 {
         self.engine.store.used(owner, metric, since).await.unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Tells what a step waits for: `Signal::new("payment.confirmed", reference).to("ok")`.
+    /// Sends a signal: `Signal::new("payment.confirmed", reference).to("ok")`.
     pub async fn signal(&self, signal: Signal) {
         let told = http::tell(&self.engine, signal).await;
         told.unwrap_or_else(|fault| panic!("{}", fault.message));
         self.engine.quiet().await;
     }
 
-    /// Delivers an event as the webhook `hook` would: `WebhookEvent::new("subscription.changed", id)`.
+    /// Delivers an event of the webhook `hook`: `WebhookEvent::new("subscription.changed", id)`.
     pub async fn webhook(&self, hook: &str, event: WebhookEvent) {
         let received = http::receive(&self.engine, hook, &event).await;
         received.unwrap_or_else(|fault| panic!("{}", fault.message));
@@ -186,8 +185,8 @@ impl Tester {
         response.status().as_u16()
     }
 
-    /// The mail the app sent so far to `address`, oldest first. None of it is
-    /// really sent, whatever `App::mailer` says.
+    /// The mail sent to `address` so far, oldest first. Nothing is really sent, regardless of
+    /// `App::mailer`.
     pub fn mails(&self, address: &str) -> Vec<Mail> {
         let mails = self.mails.0.lock().unwrap_or_else(PoisonError::into_inner);
         mails.iter().filter(|mail| mail.to == address).cloned().collect()
@@ -201,11 +200,11 @@ impl Tester {
         self.mails(address).iter().rev().find_map(of)
     }
 
-    /// Lets time go by, such as `"3d"`: what ran out by then does.
+    /// Advances the clock, for example by `"3d"`, and processes everything that is due by then.
     pub async fn later(&self, time: &str) {
         let ms = duration_ms(time).unwrap_or_else(|| panic!("`{time}` is not a time such as 3d"));
         self.engine.ahead.fetch_add(ms, Ordering::SeqCst);
-        // What comes up may leave more that is due.
+        // Processing can create more due work.
         for _ in 0..3 {
             let swept = self.engine.sweep().await;
             swept.unwrap_or_else(|fault| panic!("{}", fault.message));
@@ -215,8 +214,8 @@ impl Tester {
 }
 
 impl Client {
-    /// The same person with the token of `signed_in`, the answer to `/login`,
-    /// `/signup` or `/password`.
+    /// The same client with the token from `signed_in`, the response of `/login`, `/signup` or
+    /// `/password`.
     pub fn with(&self, signed_in: &Answer) -> Self {
         let said = |field: &serde_json::Value| field.as_str().unwrap_or_default().to_owned();
         Self {
@@ -228,12 +227,12 @@ impl Client {
         }
     }
 
-    /// Requests with an API key: the `key` that `/api-keys` answered.
+    /// A client with an API key: the `key` from the response of `/api-keys`.
     pub fn with_key(&self, key: &str) -> Self {
         Self { token: key.to_owned(), ..self.within("") }
     }
 
-    /// The same person, asking for the organization `org` or, if empty, for none.
+    /// The same client for the organization `org`, or none if empty.
     pub fn within(&self, org: &str) -> Self {
         Self {
             id: self.id.clone(),
@@ -244,13 +243,13 @@ impl Client {
         }
     }
 
-    /// The same without a token that holds.
+    /// The same client without a valid token.
     #[cfg(test)]
     pub(super) fn signed_out(&self) -> Self {
         Self { token: String::new(), ..self.within(&self.org) }
     }
 
-    /// The id of the organization it asks for.
+    /// The id of its organization.
     pub fn org(&self) -> &str {
         &self.org
     }
@@ -276,7 +275,7 @@ impl Client {
     pub async fn send(&self, method: &str, path: &str, body: impl Serialize, key: Option<&str>) -> Answer {
         let sent = self.ask(method, path, serde_json::to_value(body).unwrap_or_default(), key).await;
         self.engine.quiet().await;
-        // A run that goes on has gone on by now.
+        // An active run has progressed by now.
         match sent.body["id"].as_str().filter(|_| sent.status == 202) {
             Some(id) => Answer { status: 202, ..self.ask("GET", &format!("/runs/{id}"), Value::Null, None).await },
             None => sent,
@@ -290,7 +289,7 @@ impl Client {
         Answer { status, body: serde_json::from_slice(&bytes).unwrap_or_default() }
     }
 
-    /// The response to a request, whose body may still go on.
+    /// The response to a request. Its body may still be streaming.
     pub(super) async fn asked(&self, method: &str, path: &str, body: &Value, key: Option<&str>) -> Response {
         let mut request = Request::builder()
             .method(method)
@@ -310,23 +309,23 @@ impl Client {
 }
 
 impl Answer {
-    /// The body as `T`; panics with what it was if it does not read.
+    /// The body as `T`. Panics with the body if it does not parse.
     pub fn read<T: DeserializeOwned>(&self) -> T {
         serde_json::from_value(self.body.clone())
             .unwrap_or_else(|error| panic!("{} {}: {error}", self.status, self.body))
     }
 
-    /// How the run stands: `done`, `waiting`, `running`, `failed`.
+    /// The state of the run: `done`, `waiting`, `running`, `failed`.
     pub fn state(&self) -> &str {
         self.body["state"].as_str().unwrap_or("not a run")
     }
 
-    /// What the run is about: the id of the record it made.
+    /// The id the run is about: `{id}` of the route, the record of the event, or a new id.
     pub fn about(&self) -> &str {
         self.body["about"].as_str().unwrap_or_default()
     }
 
-    /// Why it was turned down or failed.
+    /// The error message.
     pub fn error(&self) -> &str {
         self.body["error"].as_str().unwrap_or_default()
     }

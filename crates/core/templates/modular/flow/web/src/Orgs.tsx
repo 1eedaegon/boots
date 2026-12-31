@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError, api, useAccount, useLink, useOrg, useOrgs, useQuery, useRefused, type OrgDetail } from './api'
 import OrgProvider from './OrgProvider'
 
-/** Chooses the organization that the app works in, makes new ones and joins others. */
+/** Selects, creates and joins organizations. */
 export default function Orgs() {
   const org = useOrg()
   const { data, error } = useOrgs()
@@ -15,11 +15,11 @@ export default function Orgs() {
   const items = data?.items
   const provider = items?.find((one) => one.id === org)?.provider
   const outside = provider === 'required' && account?.via !== org && account?.role !== 'admin'
-  // What was listed before the one chosen was made or joined.
+  // The list may be older than the selected organization.
   const [outdated, setOutdated] = useState<typeof data>()
   const known = data !== undefined && (data === outdated || data.items.some((one) => one.id === org))
 
-  // The first one to begin with, and again after being taken out of the one chosen.
+  // Selects the first one initially, and after losing access to the selected one.
   useEffect(() => {
     if (items && !known && (org || items[0])) api.orgs.select(items[0]?.id ?? null)
   }, [items, known, org])

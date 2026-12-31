@@ -24,15 +24,15 @@ struct Cli {
 
 #[derive(Subcommand, Clone)]
 enum Commands {
-    /// Create an app: a backend of flows, and one UI for web, desktop and mobile.
+    /// Create an app with a flow backend and one UI for web, desktop and mobile.
     App(modular::App),
     /// Create a modular workspace with selected components.
     Init(modular::Init),
     /// Run the server and the clients together, rebuilding as files change.
     Dev(modular::Dev),
-    /// Check and test everything, printing only what is wrong.
+    /// Check and test everything and print only failures.
     Check,
-    /// Replace the engine in crates/flow with this version's, then run the tests.
+    /// Replace the engine in crates/flow with the one of this version, then run the tests.
     Upgrade(modular::Upgrade),
     /// Show disk usage for directories below the current directory.
     Doctor,

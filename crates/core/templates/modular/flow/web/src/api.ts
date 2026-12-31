@@ -1,4 +1,4 @@
-// The app's API, typed by schema.ts. AGENTS.md says how to use it.
+// The app's API, typed by schema.ts. AGENTS.md documents how to use it.
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen as hear } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -16,9 +16,9 @@ export interface Account {
   email: string
   role: Role
   blocked: boolean
-  /** Whether they showed that mail to `email` reaches them. */
+  /** Whether the email address was confirmed. */
   confirmed: boolean
-  /** The organization whose provider signed them in. They then get at nothing else. */
+  /** The organization whose provider signed them in. The session only has access to it. */
   via?: string | null
 }
 
@@ -30,22 +30,22 @@ export interface Provider {
 export interface OrgProvider {
   issuer: string | null
   client_id: string | null
-  /** What someone new gets; none if only members may sign in. */
+  /** The grade of new members; none if only existing members can sign in. */
   grade: string | null
-  /** Whether members get in no other way. */
+  /** Whether members can only sign in with this provider. */
   enforced: boolean
-  /** What the provider asks for to send people back to. */
+  /** The redirect URI to configure at the provider. */
   redirect_uri: string | null
-  /** Where members begin to sign in. */
+  /** The sign-in link for members. */
   link: string | null
 }
 
 export interface NewOrgProvider {
   issuer: string
   client_id: string
-  /** Left out to keep the one there is. */
+  /** If missing, the existing one is kept. */
   client_secret?: string
-  /** What whoever signs in with it gets the first time. */
+  /** The grade after the first sign-in. */
   grade: string
   enforced?: boolean
 }
@@ -53,16 +53,16 @@ export interface NewOrgProvider {
 export interface Org {
   id: string
   name: string
-  /** What the caller is in it. */
+  /** The caller's grade in it. */
   grade: string
-  /** Whether members sign in with a provider of the organization, and have to. */
+  /** Whether the organization has its own sign-in provider, and whether it is enforced. */
   provider?: 'required' | 'offered' | null
 }
 
 export interface OrgDetail extends Org {
-  /** How many members have each grade. */
+  /** The number of members per grade. */
   members: Record<string, number>
-  /** The grades there are; members of the first manage the organization. */
+  /** All grades. Members with the first one manage the organization. */
   grades: string[]
 }
 
@@ -75,9 +75,9 @@ export interface Member {
 export interface Invite {
   id: string
   grade: string
-  /** When it runs out, in ms. */
+  /** Expiry in ms. */
   until: number
-  /** Where it was mailed. */
+  /** The address it was mailed to. */
   email: string | null
 }
 
@@ -86,9 +86,9 @@ export interface ApiKey {
   name: string
   /** Its grade in the organization, or its role. */
   grade: string
-  /** The account that made it. It stops when that one may not make it any more. */
+  /** The account that created it. The key becomes invalid when that account loses the permission to create it. */
   by: string
-  /** When it runs out, in ms; never if null. */
+  /** Expiry in ms; never if null. */
   until: number | null
   /** The day it was last used, in ms. */
   used: number | null
@@ -110,7 +110,7 @@ export interface Task {
   flow: keyof Flows
   about: string
   then: string[]
-  /** The organization it is in, if its flow is of one. */
+  /** The organization of the run, if its flow is `of: org`. */
   org?: string
 }
 
@@ -131,16 +131,16 @@ export class ApiError extends Error {
 interface Session {
   token: string
   account: Account
-  /** The organization that requests are for. */
+  /** The organization of requests. */
   org?: string
 }
 
-/** What the server gives a device, so that others who guess do not lock it out. */
+/** The device token, so that failed guesses of others do not lock out this device. */
 const deviceOf = (email: string) => `device:${email.trim().toLowerCase()}`
 
 /**
- * What a link in a mail or a provider brought, such as `#reset=...`. It is taken out of the address, which people
- * share, and used once.
+ * The value from a mailed link or a provider, such as `#reset=...`. It is removed from the address, which people
+ * may share, and used once.
  */
 const brought = new URLSearchParams(location.hash.slice(1))
 const LINKS = ['reset', 'confirm', 'invite', 'org', 'sso', 'sso-error'] as const
@@ -148,7 +148,7 @@ type Link = (typeof LINKS)[number]
 const links = new Map(LINKS.flatMap((name) => (brought.get(name) ? [[name, brought.get(name)!] as const] : [])))
 if (links.size > 0) history.replaceState(history.state, '', location.pathname + location.search)
 
-/** The token of a link that was followed here, until it is `done` with. */
+/** The token of an opened link, until `done` is called. */
 export function useLink(name: Link): [token: string | null, done: () => void] {
   const token = useSyncExternalStore(listen, () => links.get(name) ?? null)
   const done = useCallback(() => {
@@ -158,7 +158,7 @@ export function useLink(name: Link): [token: string | null, done: () => void] {
   return [token, done]
 }
 
-/** Confirms the address if a link to do so was followed here. It takes being signed in. */
+/** Confirms the address if a confirmation link was opened. Requires being signed in. */
 async function confirmLinked() {
   const token = links.get('confirm')
   if (!token || !session) return
@@ -167,11 +167,11 @@ async function confirmLinked() {
   if (account && session?.account.id === account.id) setSession({ ...session, account })
 }
 
-/** What the server gave when signing in with a provider began. Without it, what comes back is of no use. */
+/** The secret from the start of a sign-in with a provider. The returned token cannot be used without it. */
 const SSO_SECRET = 'sso'
 const NOT_SIGNED_IN = 'Signing in did not work. Try again.'
 
-/** Why a provider signed nobody in. */
+/** The errors of a sign-in with a provider. */
 let refused: string | null =
   links.get('sso-error') === 'cancelled' ? 'You were not signed in.' : links.has('sso-error') ? NOT_SIGNED_IN : null
 
@@ -180,18 +180,18 @@ function refuse(why: string | null) {
   tell()
 }
 
-/** Why a provider signed nobody in, until it is `done` with. */
+/** The error of a sign-in with a provider, until `done` is called. */
 export function useRefused(): [why: string | null, done: () => void] {
   return [useSyncExternalStore(listen, () => refused), useCallback(() => refuse(null), [])]
 }
 
-/** Signs in with what the browser came back with from a provider. */
+/** Completes a sign-in with the token from the provider's redirect. */
 async function finishSso() {
   const [token, secret] = [links.get('sso'), localStorage.getItem(SSO_SECRET)]
   if (!token) return
   links.delete('sso')
   try {
-    // Someone else's link signs nobody in, and does not end a sign-in that goes on.
+    // A link from someone else has no effect and does not cancel an active sign-in.
     if (!secret) return
     signedIn(await call('POST', '/sso', { token, secret }))
     localStorage.removeItem(SSO_SECRET)
@@ -200,7 +200,7 @@ async function finishSso() {
   }
 }
 
-/** Takes the addresses that open an installed app: `com.example.app://sso?sso=...` or `https://example.com/open#sso=...`. */
+/** Handles the addresses that open an installed app: `com.example.app://sso?sso=...` or `https://example.com/open#sso=...`. */
 async function takeAppLinks() {
   const take = (addresses: string[] | null) => {
     for (const address of addresses ?? []) {
@@ -217,7 +217,7 @@ async function takeAppLinks() {
 
 function signedIn({ device, ...next }: Session & { device?: string }) {
   if (device) localStorage.setItem(deviceOf(next.account.email), device)
-  // A new password does not leave the organization; another account does.
+  // A new password keeps the selected organization; another account resets it.
   const org = next.account.via ?? (session?.account.id === next.account.id ? session.org : undefined)
   setSession({ ...next, org })
   void confirmLinked()
@@ -267,7 +267,7 @@ async function send(method: string, path: string, body?: unknown, more: Record<s
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (response.ok) return response
-  // The token does not hold any more; one taken meanwhile still may.
+  // The token is no longer valid, but a newer one may be.
   if (response.status === 401 && sent && sent === session?.token) setSession(null)
   const said = (await response.json().catch(() => null)) as { error?: string } | null
   throw new ApiError(response.status, said?.error ?? `the server answered ${response.status}`)
@@ -291,9 +291,9 @@ const keysOf = (org: string | null) => (org ? `/orgs/${org}/api-keys` : '/api-ke
 type Named = keyof Records & string
 
 export interface Query<R extends Named> {
-  /** Only those with these values in their fields. */
+  /** Only records with these field values. */
   where?: Partial<Omit<Records[R]['is'], 'id' | 'owner'>>
-  /** Only the caller's own, of records others may read. */
+  /** Only the caller's own records, if others can be read too. */
   mine?: boolean
   limit?: number
 }
@@ -303,16 +303,16 @@ export const api = {
   signIn: async (email: string, password: string) =>
     signedIn(await call('POST', '/login', { email, password, device: localStorage.getItem(deviceOf(email)) })),
   signOut: () => {
-    // It is over here even if the server cannot be told.
+    // Signs out locally even if the server cannot be reached.
     void call('POST', '/logout').catch(() => undefined)
     setSession(null)
   },
   newPassword: async (old: string, password: string) =>
     signedIn(await call('POST', '/password', { old, new: password })),
 
-  /** The providers to sign in with, such as Google. */
+  /** The sign-in providers, such as Google. */
   providers: () => call<{ items: Provider[] }>('GET', '/sso'),
-  /** Goes to the page of a provider. The app is signed in when the browser comes back. */
+  /** Opens the page of a provider. The user is signed in when the browser returns. */
   signInWith: async (provider: string) => {
     const { url, secret } = await call<{ url: string; secret: string }>('POST', `/sso/${provider}`, { app: isTauri() })
     localStorage.setItem(SSO_SECRET, secret)
@@ -321,10 +321,10 @@ export const api = {
 
   /** Mails a link that sets a new password, if the email has an account. */
   forgotPassword: (email: string) => call<void>('POST', '/password/forgot', { email }),
-  /** Sets one with the token of that link, and signs in. */
+  /** Sets a new password with the token of that link, and signs in. */
   resetPassword: async (token: string, password: string) =>
     signedIn(await call('POST', '/password/reset', { token, password })),
-  /** Mails a link that confirms the address of the account; `account.confirmed` says whether it was. */
+  /** Mails a link that confirms the address of the account; `account.confirmed` is the result. */
   sendConfirm: () => call<void>('POST', '/me/confirm/send'),
 
   list: <R extends Named>(record: R, { where, ...query }: Query<R> & { before?: string } = {}) => {
@@ -340,7 +340,7 @@ export const api = {
     call<Records[R]['is']>('PATCH', `/${record}/${encodeURIComponent(id)}`, input),
   remove: <R extends Named>(record: R, id: string) => call<void>('DELETE', `/${record}/${encodeURIComponent(id)}`),
 
-  /** Starts a flow, once however often the line is cut. Throws if it fails. */
+  /** Starts a flow. Retried after connection errors, but started only once. Throws if it fails. */
   start: async <F extends keyof Flows>(flow: F, input: Flows[F]['input'], params: Flows[F]['params']) => {
     const [method, route] = routes[flow]
     const given = params as Record<string, string>
@@ -355,22 +355,22 @@ export const api = {
       }
     }
   },
-  /** For an admin. */
+  /** For admins. */
   accounts: {
     list: (before?: string) => call<Page<Account>>('GET', `/accounts${before ? `?before=${before}` : ''}`),
     open: (account: { email: string; password: string; role: Role }) => call<Account>('POST', '/accounts', account),
     change: (id: string, to: { role?: Role; password?: string; blocked?: boolean }) =>
       call<Account>('PATCH', `/accounts/${id}`, to),
   },
-  /** If app.yaml has `orgs`. Members of the first grade manage names, members and invitations. */
+  /** Requires `orgs` in app.yaml. Members with the first grade manage names, members and invitations. */
   orgs: {
     list: (before?: string) => call<Page<Org>>('GET', `/orgs${before ? `?before=${before}` : ''}`),
     get: (id: string) => call<OrgDetail>('GET', `/orgs/${id}`),
     create: (name: string) => call<Org>('POST', '/orgs', { name }),
     rename: (id: string, name: string) => call<{ id: string; name: string }>('PATCH', `/orgs/${id}`, { name }),
-    /** Joins with the code of an invitation. */
+    /** Joins with an invitation code. */
     join: (code: string) => call<Org>('POST', '/join', { code }),
-    /** Has requests be for this organization from now on. */
+    /** Selects the organization for all further requests. */
     select: (id: string | null) => {
       if (session) setSession({ ...session, org: id ?? undefined })
     },
@@ -378,24 +378,24 @@ export const api = {
       call<Page<Member>>('GET', `/orgs/${id}/members${before ? `?before=${before}` : ''}`),
     change: (id: string, member: string, grade: string) =>
       call<{ id: string; grade: string }>('PATCH', `/orgs/${id}/members/${member}`, { grade }),
-    /** Takes out a member, or leaves if it is oneself. */
+    /** Removes a member, or leaves if it is the caller. */
     remove: (id: string, member: string) => call<void>('DELETE', `/orgs/${id}/members/${member}`),
     invites: (id: string) => call<Page<Invite>>('GET', `/orgs/${id}/invites`),
-    /** The code is told this once. With an `email`, it is mailed there too. */
+    /** The code is only returned here. With an `email`, it is also mailed. */
     invite: (id: string, grade: string, email?: string) =>
       call<Invite & { code: string }>('POST', `/orgs/${id}/invites`, { grade, email }),
     revoke: (id: string, invite: string) => call<void>('DELETE', `/orgs/${id}/invites/${invite}`),
-    /** The provider that members sign in with, for who manages the organization. */
+    /** The sign-in provider of the organization, for its managers. */
     provider: (id: string) => call<OrgProvider>('GET', `/orgs/${id}/provider`),
     setProvider: (id: string, to: NewOrgProvider) => call<OrgProvider>('PUT', `/orgs/${id}/provider`, to),
     removeProvider: (id: string) => call<void>('DELETE', `/orgs/${id}/provider`),
-    /** Goes to the page of that provider. */
+    /** Opens the page of that provider. */
     signIn: (id: string) => api.signInWith(`org-${id}`),
   },
-  /** For programs. `org` is needed if app.yaml has `orgs`, and so is the grade. */
+  /** API keys for programs. `org` and the grade are required if app.yaml has `orgs`. */
   keys: {
     list: (org: string | null) => call<Page<ApiKey>>('GET', keysOf(org)),
-    /** The key itself is told this once. */
+    /** The key is only returned here. */
     make: (org: string | null, key: { name: string; grade?: string; days?: number }) =>
       call<ApiKey & { key: string }>('POST', keysOf(org), key),
     revoke: (org: string | null, id: string) => call<void>('DELETE', `${keysOf(org)}/${id}`),
@@ -408,31 +408,31 @@ export const api = {
 
 void confirmLinked()
 void finishSso()
-// An app made before there were such links does not take them.
+// Apps created before these links existed do not handle them.
 if (isTauri()) void takeAppLinks().catch(() => undefined)
 
-/** Goes to a web page outside the app, such as one to pay at: in the browser if this is a desktop or mobile app. */
+/** Opens an external page, such as a checkout. Desktop and mobile apps open it in the browser. */
 export async function openPage(url: string) {
   const { protocol, href } = new URL(url, location.href)
-  // Anything else, such as `javascript:`, could act as whoever is signed in.
+  // Other schemes, such as `javascript:`, could act on behalf of the user.
   if (protocol !== 'https:' && protocol !== 'http:') throw new Error('This is not the address of a web page.')
   if (isTauri()) await openUrl(href)
   else location.assign(href)
 }
 
-/** The account signed in, or null. Also null while a link to set a new password was followed: `<SignIn />` has the form. */
+/** The account signed in, or null. Also null after opening a reset link: `<SignIn />` shows the form. */
 export function useAccount(): Account | null {
   return useSyncExternalStore(listen, () => (links.has('reset') ? null : session?.account)) ?? null
 }
 
-/** The id of the organization that requests are for, or null. */
+/** The id of the selected organization, or null. */
 export function useOrg(): string | null {
   return useSyncExternalStore(listen, () => session)?.org ?? null
 }
 
-/** What `read` gives, read again after every write made here, and `every` so many ms for what others write. */
+/** The result of `read`. Refetched after every write by this client, and every `every` ms to see changes by others. */
 export function useQuery<T>(read: () => Promise<T>, deps: unknown[], every?: number) {
-  // What was found for other `deps`, or in another organization, is not shown for these.
+  // Results for other `deps` or another organization are not shown.
   return useRead(read, JSON.stringify([useOrg(), ...deps]), every)
 }
 
@@ -461,14 +461,14 @@ function useRead<T>(read: () => Promise<T>, key: string, every?: number) {
       wanted = false
       clearTimeout(timer)
     }
-    // `read` is new at each render; `key` says when it means something else.
+    // `read` is a new function on each render; `key` shows whether it changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wrote, asked, every, key])
   const { data, error } = kept.key === key ? kept : {}
   return { data, error, reload: useCallback(() => setAsked((n) => n + 1), []) }
 }
 
-/** The newest records, read again after every write made here. */
+/** The newest records, refetched after every write by this client. */
 export function useRecords<R extends Named>(record: R, { every, ...query }: Query<R> & { every?: number } = {}) {
   const { data, ...rest } = useQuery(() => api.list(record, query), [record, JSON.stringify(query)], every)
   return { items: data?.items ?? [], loaded: data !== undefined, ...rest }
@@ -476,11 +476,11 @@ export function useRecords<R extends Named>(record: R, { every, ...query }: Quer
 
 export interface Watched<F extends keyof Flows = keyof Flows> {
   run: Run<F> | null
-  /** What each step sent with `cx.emit`, so far. */
+  /** The output of `cx.emit` so far, by step. */
   sent: Partial<Record<keyof Flows[F]['steps'], unknown[]>>
 }
 
-/** A run as it goes, until it ends; none while `id` is null. */
+/** The live state of a run until it ends; none while `id` is null. */
 export function useRun<F extends keyof Flows>(id: string | null): Watched<F> {
   const [watched, setWatched] = useState<{ id: string | null; is: Watched<F> }>({
     id: null,
@@ -495,7 +495,7 @@ export function useRun<F extends keyof Flows>(id: string | null): Watched<F> {
   return watched.id === id ? watched.is : { run: null, sent: {} }
 }
 
-/** One flow to start from a button or a form: how it goes, and why it did not. */
+/** Starts a flow from a button or a form, with its state and error. */
 export function useFlow<F extends keyof Flows>(flow: F) {
   const [id, setId] = useState<string | null>(null)
   const [refused, setRefused] = useState<string | null>(null)
@@ -539,7 +539,7 @@ async function watch<F extends keyof Flows>(id: string, stop: AbortSignal, onCha
         continue
       }
       if (!response.ok || !response.body) return
-      // All that was sent is sent again to who connects anew.
+      // After reconnecting, the server sends all messages again.
       let run: Run<F> | null = null
       let sent: Record<string, { attempt: number; values: unknown[] }> = {}
       for await (const [name, data] of messages(response.body)) {
@@ -547,7 +547,7 @@ async function watch<F extends keyof Flows>(id: string, stop: AbortSignal, onCha
           run = data as Run<F>
         } else {
           const { step, attempt, data: value } = data as Emitted
-          // A step tried again starts over.
+          // A retried step starts from the beginning.
           const before = sent[step]?.attempt === attempt ? sent[step].values : []
           sent = { ...sent, [step]: { attempt, values: [...before, value] } }
         }

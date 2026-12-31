@@ -1,7 +1,6 @@
-//! Where everything is kept: documents with a version, and the events told of
-//! them. All a store does is read, and commit a batch whole if nothing the batch
-//! was worked out from has changed since. Everything else (one start per key,
-//! one run per event, no lost update) is made of that.
+//! The store: versioned documents and events. It can read, and commit a batch atomically if none of
+//! the documents it was based on has changed. One run per key, one run per event and no lost
+//! updates all follow from that.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -16,14 +15,14 @@ use crate::engine::SIGNALS;
 use crate::run::RUNS;
 use crate::usage::{HOUR_MS, Usage, UsageHour};
 
-/// How long an id may be, in bytes, so that a store can have an index of them.
+/// The maximum length of an id in bytes, so that stores can index it.
 const LONGEST_ID: usize = 1_000;
 
 #[derive(Debug)]
 pub enum StoreError {
-    /// The store itself failed; it may well work in a moment.
+    /// The store failed, possibly only temporarily.
     Failed(String),
-    /// What it was given can never be kept.
+    /// The value cannot be stored.
     Unfit(&'static str),
 }
 
@@ -51,13 +50,13 @@ impl Key {
         Self { kind: kind.to_owned(), id: id.to_owned() }
     }
 
-    /// Whether every store can keep something under it.
+    /// Whether every store supports this key.
     pub fn fits(&self) -> bool {
         self.id.len() <= LONGEST_ID && !self.id.contains('\0')
     }
 }
 
-/// Whether every store can keep `value`: PostgreSQL has no text with a zero byte.
+/// Whether every store supports `value`. PostgreSQL does not allow a zero byte in text.
 pub(crate) fn fits(value: &Value) -> Result<(), StoreError> {
     let sound = |text: &str| !text.contains('\0');
     let whole = match value {
@@ -69,23 +68,23 @@ pub(crate) fn fits(value: &Value) -> Result<(), StoreError> {
         }
         _ => true,
     };
-    if whole { Ok(()) } else { Err(StoreError::Unfit("a text has a zero byte in it")) }
+    if whole { Ok(()) } else { Err(StoreError::Unfit("a text contains a zero byte")) }
 }
 
-/// A document as kept. One never written is version 0; one deleted has no body.
+/// A stored document. Version 0 means that it was never written; a deleted one has no body.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Doc {
     pub version: i64,
     pub owner: String,
     pub body: Option<Value>,
-    /// When a run is to be looked at again, in milliseconds since the epoch.
+    /// When a run is due next, in milliseconds since the epoch.
     pub due_at: Option<i64>,
-    /// When it was written last.
+    /// The time of the last write.
     #[serde(default)]
     pub at: i64,
 }
 
-/// What is removed because it is not kept any longer.
+/// Selects old data to remove.
 #[derive(Debug, Clone)]
 pub struct Old<'a> {
     pub what: What<'a>,
@@ -97,15 +96,15 @@ pub struct Old<'a> {
 
 #[derive(Debug, Clone)]
 pub enum What<'a> {
-    /// The documents of a kind, except runs of these flows. Of runs only those that ended, and
-    /// of signals only those that a run got. That they were there is still known.
+    /// Documents of a kind, except runs of these flows. Only runs that ended and signals that were
+    /// processed. Their ids and versions are kept.
     Docs(&'a str, Vec<&'a str>),
-    /// The same for runs of this flow only.
+    /// The same, only for runs of this flow.
     RunsOf(&'a str),
-    /// Whatever is known of documents of these kinds that are not there any more.
+    /// The remaining ids and versions of removed documents of these kinds.
     Removed(Vec<&'a str>),
     Events,
-    /// Records of usage that were added to their hour.
+    /// Usage records that were already summed.
     Usage,
 }
 
@@ -115,39 +114,39 @@ pub struct Event {
     pub at: i64,
     /// Such as `note.created`.
     pub name: String,
-    /// The record it is about.
+    /// The record of the event.
     pub kind: String,
     pub id: String,
-    /// The account that brought it about.
+    /// The account that caused it.
     pub by: String,
-    /// The run that did, if one did.
+    /// The run that caused it, if any.
     pub run: Option<String>,
     pub data: Value,
 }
 
-/// What is committed together, if every document in `expect` still has its version.
+/// A batch that is committed atomically if every document in `expect` still has its version.
 #[derive(Debug, Default)]
 pub struct Batch {
     pub expect: Vec<(Key, i64)>,
-    /// Each with the version it will have.
+    /// With their new versions.
     pub put: Vec<(Key, Doc)>,
-    /// Their `seq` is given by the store.
+    /// The store assigns their `seq`.
     pub events: Vec<Event>,
 }
 
-/// Which documents are listed: those that are there, newest id first.
+/// A query for documents: only existing ones, newest id first.
 #[derive(Debug, Clone, Default)]
 pub struct Listed<'a> {
     pub kind: &'a str,
     pub owner: Option<&'a str>,
-    /// Only those that have all of this in them.
+    /// Only those that contain all of this.
     pub having: Option<&'a Map<String, Value>>,
     /// Only from below this id.
     pub before: Option<&'a str>,
     pub limit: i64,
 }
 
-/// Which events are read.
+/// A query for events.
 #[derive(Debug, Clone, Default)]
 pub struct Told {
     pub of: Option<Key>,
@@ -158,27 +157,27 @@ pub struct Told {
 pub trait Store: Send + Sync {
     /// The documents under `keys`, in the same order.
     fn get<'a>(&'a self, keys: &'a [Key]) -> Stored<'a, Vec<Doc>>;
-    /// Whether `batch` was committed; if not, something it expected has changed.
+    /// Commits `batch`. False if an expected version has changed.
     fn commit(&self, batch: Batch) -> Stored<'_, bool>;
     fn list<'a>(&'a self, of: Listed<'a>) -> Stored<'a, Vec<(String, Doc)>>;
-    /// The runs to be looked at by `now`, the longest due first.
+    /// The runs due by `now`, longest overdue first.
     fn due(&self, now: i64, limit: i64) -> Stored<'_, Vec<String>>;
     fn events(&self, told: Told) -> Stored<'_, Vec<Event>>;
 
-    /// Removes up to `limit` of what is old, and says how much it was.
+    /// Removes up to `limit` old items and returns how many.
     fn remove<'a>(&'a self, old: Old<'a>) -> Stored<'a, i64>;
 
-    /// Keeps `usages`, each with its time, and says of each whether its key is new to its owner.
+    /// Stores `usages` and returns for each whether its key is new for its owner.
     fn record(&self, usages: Vec<Usage>) -> Stored<'_, Vec<bool>>;
-    /// Adds up to `limit` of the records to the hours they are of, at `now`, and says how many it was.
+    /// Adds up to `limit` records to their hours at `now` and returns how many.
     fn add_up(&self, now: i64, limit: i64) -> Stored<'_, i64>;
-    /// All that `owner` used of `metric` from the hour `since` on, added up or not.
+    /// Total usage of `metric` by `owner` from the hour `since`, including records not summed yet.
     fn used<'a>(&'a self, owner: &'a str, metric: &'a str, since: i64) -> Stored<'a, i64>;
     /// The hours that changed after `changed`, in that order.
     fn hours(&self, changed: i64, limit: i64) -> Stored<'_, Vec<UsageHour>>;
 }
 
-/// Keeps everything in this process, for tests and a first look.
+/// The in-memory store, for tests and trying things out.
 #[derive(Default)]
 pub struct Memory(Mutex<Kept>);
 
@@ -187,12 +186,11 @@ struct Kept {
     docs: BTreeMap<Key, Doc>,
     events: Vec<Event>,
     metered: Metered,
-    /// Whether it changed since it was last told whole.
+    /// Whether it changed since the last export.
     changed: bool,
 }
 
-/// Whether nobody needs it any more: it is a run that ended, a signal that a run got, or
-/// neither.
+/// Whether it can be removed: a run that ended, a processed signal, or any other kind.
 fn is_over(kind: &str, body: &Value) -> bool {
     match kind {
         RUNS => body["state"] == "done" || body["state"] == "failed",
@@ -217,7 +215,7 @@ impl Kept {
                 gone.len()
             }
             What::Events => {
-                // The last one stays, as the next is numbered after it.
+                // The last event is kept, because the next number is derived from it.
                 let most = limit.min(self.events.len().saturating_sub(1));
                 let count = self.events.iter().take(most).take_while(|event| event.at < old.before).count();
                 self.events.drain(..count);
@@ -238,7 +236,7 @@ impl Kept {
         i64::try_from(count).unwrap_or(i64::MAX)
     }
 
-    /// Deletes the documents that are old, over and among `of`.
+    /// Deletes the old documents selected by `of`.
     fn empty(&mut self, old: &Old<'_>, limit: usize, of: impl Fn(&Key, &Value) -> bool) -> usize {
         let is_old = |(key, doc): &(&Key, &mut Doc)| {
             let body = doc.body.as_ref();
@@ -265,7 +263,7 @@ struct Record {
     metric: String,
     amount: i64,
     at: i64,
-    /// When it was added to its hour, if it was.
+    /// When it was added to its hour, if already done.
     added_at: Option<i64>,
 }
 
@@ -307,7 +305,7 @@ impl Metered {
     }
 }
 
-/// All of it as text: documents, events and, since there is any, what was used.
+/// The exported form: documents, events and, in newer versions, usage.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Whole {
@@ -316,21 +314,21 @@ enum Whole {
 }
 
 impl Memory {
-    /// What another told whole.
+    /// Imports an exported store.
     pub fn of(text: &str) -> Result<Self, StoreError> {
         let whole = serde_json::from_str(text).map_err(|error| StoreError::Failed(error.to_string()))?;
         let (docs, events, metered) = match whole {
             Whole::Metered(docs, events, metered) => (docs, events, metered),
             Whole::Before(docs, events) => (docs, events, Metered::default()),
         };
-        // Those of before `at` count from now on, as in PostgreSQL.
+        // Documents from before `at` existed get the current time, as in PostgreSQL.
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let now = i64::try_from(since.as_millis()).unwrap_or(i64::MAX);
         let dated = |(key, doc): (Key, Doc)| (key, Doc { at: if doc.at == 0 { now } else { doc.at }, ..doc });
         Ok(Self(Mutex::new(Kept { docs: docs.into_iter().map(dated).collect(), events, metered, changed: false })))
     }
 
-    /// Tells all it keeps, if that changed since it was last told.
+    /// Exports everything, if it changed since the last export.
     pub fn told(&self) -> Result<Option<String>, StoreError> {
         self.with(|kept| {
             let changed = std::mem::take(&mut kept.changed);
@@ -346,7 +344,7 @@ impl Memory {
     }
 }
 
-/// Whether they are the same to PostgreSQL, where 5 is 5.0.
+/// Compares like PostgreSQL, where 5 equals 5.0.
 fn same(one: &Value, other: &Value) -> bool {
     one == other || (one.is_number() && other.is_number() && one.as_f64() == other.as_f64())
 }

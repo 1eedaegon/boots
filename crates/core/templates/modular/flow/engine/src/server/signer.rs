@@ -1,5 +1,4 @@
-//! Signs what the app hands out and takes back, such as tokens and links sent by mail,
-//! and seals what nobody else is to read.
+//! Signs tokens and mailed links, and encrypts secrets.
 
 use std::sync::Arc;
 
@@ -11,7 +10,8 @@ use sha2::Sha256;
 
 use super::signed::mac;
 
-/// Holds the key of the app. What is signed as one thing is not taken as another.
+/// Holds the key of the app. Each purpose has its own signature, so one kind of token cannot be
+/// used as another.
 #[derive(Clone)]
 pub(super) struct Signer(Arc<[u8]>);
 
@@ -28,13 +28,13 @@ impl Signer {
         URL_SAFE_NO_PAD.decode(signature).is_ok_and(|given| self.mac(what, said).verify_slice(&given).is_ok())
     }
 
-    /// What `token` says before its signature, if that is ours.
+    /// The payload of `token`, if the signature is valid.
     pub fn signed<'a>(&self, what: &str, token: &'a str) -> Option<&'a str> {
         let (said, signature) = token.rsplit_once('.')?;
         self.is_signature(what, said, signature).then_some(said)
     }
 
-    /// `text` so that only this app reads it, and only as `what`.
+    /// Encrypts `text` for the purpose `what`.
     pub fn sealed(&self, what: &str, text: &str) -> Option<String> {
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce).ok()?;
@@ -53,7 +53,7 @@ impl Signer {
         String::from_utf8(text.to_vec()).ok()
     }
 
-    /// Each `what` has a key of its own, made from that of the app.
+    /// Each `what` uses its own key, derived from that of the app.
     fn cipher(&self, what: &str) -> Option<LessSafeKey> {
         let key = self.mac("sealed", what).finalize().into_bytes();
         Some(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).ok()?))
@@ -69,7 +69,7 @@ mod tests {
     use super::Signer;
 
     #[test]
-    fn what_is_sealed_opens_only_as_what_it_was_and_with_the_same_key() {
+    fn sealed_text_needs_the_same_purpose_and_key() {
         let signer = Signer::new(b"key");
         let sealed = signer.sealed("secret of acme", "hush").unwrap();
         assert!(!sealed.contains("hush") && sealed != signer.sealed("secret of acme", "hush").unwrap());
@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_signed_as_one_thing_is_not_taken_as_another() {
+    fn signatures_are_bound_to_their_purpose() {
         let signer = Signer::new(b"key");
         let token = format!("ann.1.{}", signer.signature("reset", "ann.1"));
         assert_eq!(signer.signed("reset", &token), Some("ann.1"));

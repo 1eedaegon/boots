@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-// Set by Tauri when the app runs on a phone, which reaches this machine by it.
+// Set by Tauri if the app runs on a phone: the address of this machine.
 const host = process.env.TAURI_DEV_HOST
 
 export default defineConfig(({ mode }) => ({
@@ -13,6 +13,6 @@ export default defineConfig(({ mode }) => ({
     strictPort: true,
     proxy: { '/api': 'http://127.0.0.1:8080' },
   },
-  // The desktop and mobile apps have their own build, with the server's address in it.
+  // The desktop and mobile apps have a separate build that contains the server address.
   build: { outDir: mode === 'native' ? 'dist-native' : 'dist' },
 }))

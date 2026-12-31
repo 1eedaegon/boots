@@ -1,4 +1,4 @@
-//! Records over HTTP: made, read, changed and deleted by those who may.
+//! Records over HTTP: create, read, update and delete.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use crate::tx::{Author, Tx, whole};
 pub(super) fn routes(routes: Routes, name: &str, record: &Record) -> Routes {
     let (all, one) = (format!("/{name}"), format!("/{name}/{{p1}}"));
     let (kind, of_org): (Arc<str>, bool) = (Arc::from(name), record.of_org);
-    // Each handler takes the record's name along with what the request says.
+    // Each handler gets the record name and the request.
     macro_rules! with {
         ($handler:ident $(, $arg:ident: $type:ty)*) => {{
             let kind = Arc::clone(&kind);
@@ -50,27 +50,27 @@ impl Api {
         self.engine.spec.records.get(kind).ok_or_else(|| Fault::new(404, "no such record"))
     }
 
-    /// The record's kind, if `caller` may write such.
+    /// The document kind, if `caller` can write such records.
     fn written(&self, kind: &str, caller: &Caller) -> Fallible<&Record> {
         let record = self.record(kind)?;
         if caller.is_one_of(&record.crud, record.of_org) {
             return Ok(record);
         }
-        Err(Fault::new(403, format!("your {} does not write a {kind}", rank(record))))
+        Err(Fault::new(403, format!("your {} cannot write a {kind}", rank(record))))
     }
 
-    /// The record's kind, if `caller` may read any such. Everyone may read their own,
-    /// but what is of an organization is nobody's own.
+    /// The document kind, if `caller` can read such records. Everyone can read their own; records
+    /// of an organization belong to no single account.
     fn readable(&self, kind: &str, caller: &Caller) -> Fallible<&Record> {
         let record = self.record(kind)?;
         if !record.of_org || caller.reads_all(record) {
             return Ok(record);
         }
-        Err(Fault::new(403, format!("your {} does not read a {kind}", rank(record))))
+        Err(Fault::new(403, format!("your {} cannot read a {kind}", rank(record))))
     }
 
-    /// Puts what `change` makes of the record in its place (none deletes it).
-    /// A new one belongs to `owner`.
+    /// Replaces the record with the result of `change`, or deletes it if none. A new one belongs to
+    /// `owner`.
     async fn write(
         &self,
         caller: &Caller,
@@ -96,7 +96,7 @@ impl Api {
     }
 }
 
-/// What it is by that someone may do something with such records.
+/// The role or grade that decides on access to such records.
 fn rank(record: &Record) -> &'static str {
     if record.of_org { "grade" } else { "role" }
 }
@@ -109,21 +109,21 @@ async fn list_records(
     Query(all): Query<BTreeMap<String, String>>,
 ) -> Answered {
     let record = api.readable(&kind, caller)?;
-    // Whatever else is asked for is a field and what it holds.
+    // All other query parameters are field filters.
     let asked = all.iter().filter(|(name, _)| !PAGED.contains(&name.as_str()));
     let having = asked.map(|(name, text)| {
         let field = record.fields.get(name);
         let value = field.and_then(|field| field.kind.asked(text));
-        let value = value.ok_or_else(|| Fault::new(400, format!("a {kind} is not found by `{name}={text}`")))?;
+        let value = value.ok_or_else(|| Fault::new(400, format!("a {kind} cannot be filtered by `{name}={text}`")))?;
         Ok((name.clone(), value))
     });
     let having: Map<String, Value> = having.collect::<Fallible<_>>()?;
     let mine = page.mine == Some(true);
     if record.of_org && mine {
-        return Err(Fault::new(400, format!("a {kind} is of an organization: it is not listed by `mine`")));
+        return Err(Fault::new(400, format!("a {kind} belongs to an organization: `mine` does not apply")));
     }
     let owner = match caller.org() {
-        // None only for an admin who names no organization.
+        // None only for an admin without an organization.
         org if record.of_org => org,
         _ => (!caller.reads_all(record) || mine).then_some(caller.account.as_str()),
     };
@@ -144,7 +144,8 @@ async fn read_record(api: &Api, caller: &Caller, key: Key) -> Answered {
 async fn record_history(api: &Api, caller: &Caller, key: Key, Query(page): Query<Page>) -> Answered {
     let record = api.readable(&key.kind, caller)?;
     let doc = api.engine.tx().get(&key).await?;
-    // It names who did what, so it is for the owner even if all may read the record.
+    // The history contains account ids, so only the owner can read it, even if everyone can read
+    // the record.
     if doc.version == 0 || !caller.has(record, &doc.owner) {
         return Err(missing(&key.kind));
     }
@@ -161,7 +162,7 @@ async fn create_record(api: &Api, caller: &Caller, Key { kind, .. }: Key, bytes:
     Ok((StatusCode::CREATED, Json(made)).into_response())
 }
 
-/// Sets the fields given; one given as null is taken away.
+/// Sets the given fields. Null removes a field.
 async fn update_record(api: &Api, caller: &Caller, key: Key, bytes: Bytes) -> Answered {
     let record = api.written(&key.kind, caller)?;
     let given = fitted(&record.fields, body(&bytes)?, false).map_err(|why| Fault::new(400, why))?;
@@ -178,7 +179,7 @@ async fn update_record(api: &Api, caller: &Caller, key: Key, bytes: Bytes) -> An
         }
         Ok(Some(Value::Object(fields)))
     };
-    // It is there, so it has an owner.
+    // The record exists, so it has an owner.
     Ok(Json(api.write(caller, &key, "", change).await?).into_response())
 }
 

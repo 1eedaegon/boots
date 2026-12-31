@@ -1,5 +1,4 @@
-//! The routes: those every app has, those of its records, and those its flows
-//! are started by.
+//! The routes of every app, of its records and of its flows.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,21 +27,21 @@ use crate::engine::{Engine, Fallible, Fault, NO_ORG};
 use crate::spec::{Kind, Spec, Step, Trigger};
 use crate::store::{Key, Listed, Told};
 
-/// The largest body of a request, and so of what a client can have kept at once.
+/// The maximum size of a request body, which also limits the size of stored data.
 const LARGEST_BODY: usize = 64 * 1024;
 const LARGEST_HOOK: usize = 1024 * 1024;
 const PAGE: i64 = 50;
 const LARGEST_PAGE: i64 = 200;
-/// Where the desktop and mobile apps come from.
+/// The origins of the desktop and mobile apps.
 const NATIVE_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
 
 pub(super) struct Api {
     pub engine: Arc<Engine>,
     pub auth: Arc<Auth>,
-    /// The providers to sign in with, if any can be.
+    /// The configured sign-in providers.
     pub sign_ins: Option<Arc<SignIns>>,
     hooks: HashMap<String, (Signed, Reads)>,
-    /// How many runs each account watches.
+    /// The number of watched runs per account.
     pub watching: Mutex<HashMap<String, usize>>,
     ready: Ready,
 }
@@ -51,8 +50,8 @@ pub(super) type Shared = State<Arc<Api>>;
 pub(super) type Answered = Result<Response, Fault>;
 
 impl Api {
-    /// Who asks. For what is of an organization, within the one that the path or
-    /// `x-org` names; only an admin may name none.
+    /// The caller. For data of an organization, within the one named by the path or `x-org`. Only
+    /// an admin can omit it.
     pub async fn caller_for(&self, of_org: bool, headers: &HeaderMap, given: &Given) -> Fallible<Caller> {
         if let Some(key) = self.auth.key_in(headers, of_org, given.org()).await? {
             return Ok(key);
@@ -146,7 +145,7 @@ pub(super) fn routes(spec: &Spec) -> Routes {
     routes
 }
 
-/// Tells browsers what never to do with an answer of ours.
+/// Adds security headers to a response.
 async fn guarded(mut response: Response) -> Response {
     const SAID: [(HeaderName, &str); 4] = [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -182,11 +181,11 @@ fn cors() -> CorsLayer {
 
 pub(super) fn body<T: DeserializeOwned>(bytes: &Bytes) -> Fallible<T> {
     let bytes: &[u8] = if bytes.is_empty() { b"null" } else { bytes };
-    serde_json::from_slice(bytes).map_err(|error| Fault::new(400, format!("the body does not read: {error}")))
+    serde_json::from_slice(bytes).map_err(|error| Fault::new(400, format!("the body is invalid: {error}")))
 }
 
 fn admin_only(caller: &Caller) -> Fallible<()> {
-    if caller.is_admin() { Ok(()) } else { Err(Fault::new(403, "this is for an admin")) }
+    if caller.is_admin() { Ok(()) } else { Err(Fault::new(403, "only an admin can do this")) }
 }
 
 #[derive(Deserialize)]
@@ -194,7 +193,7 @@ pub(super) struct Page {
     before: Option<String>,
     pub after: Option<i64>,
     limit: Option<i64>,
-    /// Only the caller's own, of records everyone may read.
+    /// Only the caller's own records, for types that everyone can read.
     pub mine: Option<bool>,
 }
 
@@ -211,7 +210,7 @@ impl Page {
         Listed { kind, owner, having: None, before: self.before(), limit: self.limit() }
     }
 
-    /// `items`, and the id to ask for more before, if there may be more.
+    /// `items`, and the id for the next page if there may be more.
     pub fn of(&self, items: Vec<Value>) -> Response {
         let full = i64::try_from(items.len()).is_ok_and(|length| length == self.limit());
         let next = items.last().filter(|_| full).map(|last| last["id"].clone());
@@ -230,7 +229,7 @@ async fn sign_in(State(api): Shared, bytes: Bytes) -> Answered {
     Ok(Json(api.auth.sign_in(body(&bytes)?).await?).into_response())
 }
 
-/// Signs out this device; the others stay.
+/// Ends the session of this device only.
 async fn sign_out(State(api): Shared, headers: HeaderMap) -> Answered {
     api.auth.sign_out(&headers).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -275,22 +274,21 @@ async fn change_account(State(api): Shared, headers: HeaderMap, Path(id): Path<S
     Ok(Json(api.auth.change(&id, change).await?.seen(&id)).into_response())
 }
 
-/// Everything that happened, for an admin to look into.
+/// All events, for admins.
 async fn events(State(api): Shared, headers: HeaderMap, Query(page): Query<Page>) -> Answered {
     admin_only(&api.auth.caller(&headers).await?)?;
     let told = Told { of: None, after: page.after.unwrap_or(0), limit: page.limit() };
     Ok(Json(json!({"items": api.engine.store.events(told).await?})).into_response())
 }
 
-// What comes from outside.
+// Webhooks.
 
-/// A signal from a service of our own, signed as Standard Webhooks are, or from
-/// an admin.
+/// A signal from an internal service, signed as in Standard Webhooks, or from an admin.
 async fn signal(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Told {
-        // In the body, so that it is signed as well.
+        // In the body, so that the signature covers it.
         name: String,
         #[serde(rename = "ref")]
         reference: String,
@@ -322,7 +320,7 @@ async fn hook(State(api): Shared, headers: HeaderMap, Path(name): Path<String>, 
 pub(super) async fn receive(engine: &Arc<Engine>, hook: &str, event: &WebhookEvent) -> Fallible<()> {
     let on = Trigger::Event(event.name.clone());
     if !engine.spec.flows.values().any(|flow| flow.on == on) {
-        tracing::warn!(hook, event = event.name, "no flow is on the event of a webhook");
+        tracing::warn!(hook, event = event.name, "no flow for the event of a webhook");
         return Err(Fault::new(404, format!("no flow is on `{}`", event.name)));
     }
     if event.about.is_empty() {
@@ -340,7 +338,7 @@ pub(super) async fn tell(engine: &Arc<Engine>, signal: Signal) -> Fallible<()> {
     }
     if !waiting.iter().any(|step| step.takes(signal.outcome.as_deref())) {
         let given = signal.outcome.as_deref().unwrap_or("nothing");
-        return Err(Fault::new(400, format!("`{}` does not come out as `{given}`", signal.name)));
+        return Err(Fault::new(400, format!("`{given}` is not an outcome of `{}`", signal.name)));
     }
     if signal.reference.is_empty() {
         return Err(Fault::new(400, "`ref` is empty"));

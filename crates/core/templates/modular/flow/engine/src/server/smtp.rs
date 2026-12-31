@@ -1,4 +1,4 @@
-//! Sends mail over SMTP, as `SMTP_URL` and `MAIL_FROM` say.
+//! Sends mail over SMTP, configured by `SMTP_URL` and `MAIL_FROM`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +19,11 @@ struct Smtp {
     from: Mailbox,
 }
 
-/// What `SMTP_URL` says to print mail, as `boots dev` does. Mail may hold links that
-/// sign someone in, so nothing else prints it.
+/// The value of `SMTP_URL` that prints mail, set by `boots dev`. Mail can contain sign-in links, so
+/// it is not printed otherwise.
 const PRINT: &str = "print";
 
-/// What sends mail if the app names nothing: the server of `SMTP_URL`, if it is set.
+/// The default mailer: the server in `SMTP_URL`, if set.
 pub(super) fn from_env() -> std::result::Result<Option<Arc<dyn Mailer>>, String> {
     let Some(url) = super::var("SMTP_URL") else {
         return Ok(None);
@@ -31,18 +31,18 @@ pub(super) fn from_env() -> std::result::Result<Option<Arc<dyn Mailer>>, String>
     if url == PRINT {
         return Ok(Some(Arc::new(printed)));
     }
-    let from = super::var("MAIL_FROM").ok_or("MAIL_FROM is not set: the address that mail is from")?;
+    let from = super::var("MAIL_FROM").ok_or("MAIL_FROM is not set: the sender address of mail")?;
     Ok(Some(Arc::new(Smtp::new(&url, &from)?)))
 }
 
 async fn printed(mail: Mail) -> Result<()> {
-    eprintln!("This mail is printed and not sent\nto: {}\n{}\n\n{}", mail.to, mail.subject, mail.text);
+    eprintln!("This mail is only printed, not sent\nto: {}\n{}\n\n{}", mail.to, mail.subject, mail.text);
     Ok(())
 }
 
 impl Smtp {
     fn new(url: &str, from: &str) -> std::result::Result<Self, String> {
-        // The URL holds a password, so it is in no message.
+        // The URL contains a password, so error messages leave it out.
         let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&encrypted(url)?)
             .map_err(|_| "SMTP_URL is not an address such as smtps://user:password@host:465")?;
         let from = from
@@ -52,9 +52,9 @@ impl Smtp {
     }
 
     fn message(&self, mail: &Mail) -> Result<Message> {
-        // The address alone: with a name before it, it would not be the one that was checked.
+        // Only the plain address: with a display name it could differ from the checked one.
         let to: Address = mail.to.parse().map_err(|_| refuse("this is not an email address"))?;
-        // A mail sent twice is known by its id to be the same.
+        // Mail clients can recognize a duplicate by its message id.
         let id: String = Sha256::digest(&mail.key).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
         let builder = Message::builder()
             .from(self.from.clone())
@@ -78,13 +78,13 @@ impl Mailer for Smtp {
     }
 }
 
-/// An address that the server turns down for good is not tried again.
+/// Permanent rejections are not retried.
 fn why(error: &smtp::Error) -> Error {
     let of_address = error.status().is_some_and(|code| code.to_string().starts_with("55"));
-    if of_address { refuse("the mail server does not take this address") } else { broken(format!("mail: {error}")) }
+    if of_address { refuse("the mail server rejected this address") } else { broken(format!("mail: {error}")) }
 }
 
-/// `url`, with TLS asked for unless it says otherwise or names this machine.
+/// Adds required TLS to `url`, unless it sets another mode or is localhost.
 fn encrypted(url: &str) -> std::result::Result<String, String> {
     let bad = || "SMTP_URL is not an address such as smtps://user:password@host:465".to_owned();
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
@@ -108,7 +108,8 @@ mod tests {
 
     use super::*;
 
-    /// Takes one mail as a server does, answering `to_rcpt` to its address, and returns what it was sent.
+    /// A test server that receives one mail, responds with `to_rcpt` to its address, and returns
+    /// what was sent.
     async fn takes_one(listener: TcpListener, to_rcpt: &'static str) -> String {
         let (stream, _) = listener.accept().await.unwrap();
         let (reader, mut writer) = stream.into_split();
@@ -148,7 +149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mail_reaches_the_server_with_the_same_id_each_time() {
+    async fn retried_mail_keeps_its_message_id() {
         let (done, said) = sent(mail("ann@example.com").html("<p>Marked up</p>"), "250 ok").await;
         done.unwrap();
         for part in
@@ -162,7 +163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_what_may_pass_is_tried_again() {
+    async fn only_temporary_smtp_errors_are_retried() {
         assert!(sent(mail("gone@example.com"), "550 no such user").await.0.unwrap_err().refused);
         assert!(!sent(mail("ann@example.com"), "451 try later").await.0.unwrap_err().refused);
         let smtp = Smtp::new("smtp://127.0.0.1:1", "a@example.com").unwrap();
@@ -179,7 +180,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_subject_adds_no_header() {
+    async fn subject_cannot_inject_headers() {
         let smtp = Smtp::new("smtp://127.0.0.1:1", "a@example.com").unwrap();
         let odd = Mail { subject: "Hi\r\nBcc: eve@example.com".to_owned(), ..mail("ann@example.com") };
         let written = smtp.message(&odd).map(|message| String::from_utf8(message.formatted()).unwrap());
@@ -187,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_password_is_not_sent_in_the_clear() {
+    fn smtp_password_requires_tls() {
         assert_eq!(encrypted("smtp://u:p@mail.test:587").unwrap(), "smtp://u:p@mail.test:587?tls=required");
         assert_eq!(encrypted("smtp://localhost.evil.test").unwrap(), "smtp://localhost.evil.test?tls=required");
         assert_eq!(encrypted("SMTP://mail.test").unwrap(), "SMTP://mail.test?tls=required");

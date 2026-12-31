@@ -1,5 +1,5 @@
-//! `boots dev` runs a workspace of flows as it is written; `boots check` says
-//! what is wrong with it in as few lines as it takes.
+//! `boots dev` runs an app and rebuilds it on changes. `boots check` prints the problems of an app
+//! briefly.
 
 use super::{Component, Workspace, execute::npm_install, execute::run, plan::npm};
 use anyhow::{Context, Result, bail, ensure};
@@ -9,18 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where the types of the client are written.
+/// The path of the generated client types.
 const SCHEMA: &str = "apps/client/web/src/schema.ts";
-/// Settings of this machine, never committed.
+/// Local settings, not committed.
 const SETTINGS: &str = ".env.local";
-/// What the server keeps while it is developed, unless the settings name a database.
+/// The data file of the development server, unless the settings contain a database.
 const DEV_STORE: &str = "file:target/dev-data.json";
-/// Has the server print mail instead of sending it.
+/// The setting that prints mail instead of sending it.
 const PRINT_MAIL: &str = "print";
-/// Where the web app is, for the links in mail.
+/// The address of the web app, for links in mail.
 const DEV_WEB: &str = "http://localhost:3000";
 const LOOK: Duration = Duration::from_millis(300);
-/// How much is printed of what one tool finds wrong.
+/// The maximum number of printed lines per failed tool.
 const MOST_LINES: usize = 60;
 
 /// The native apps to run next to the server and the web app.
@@ -79,12 +79,12 @@ pub fn dev(root: &Path, config: &Workspace, clients: Clients) -> Result<()> {
 pub(super) fn ensure_flow(config: &Workspace, command: &str) -> Result<()> {
     ensure!(
         config.flow,
-        "boots {command} is for workspaces made with boots app or --server flow"
+        "boots {command} requires a workspace created with boots app or --server flow"
     );
     Ok(())
 }
 
-/// A process that is stopped, with all it started, when this is dropped.
+/// A process that is stopped on drop, including its child processes.
 struct Running(Child);
 
 impl Running {
@@ -114,7 +114,7 @@ impl Drop for Running {
                 .status()
         };
         if !stop.is_ok_and(|status| status.success()) {
-            // It is gone already, or this is all that is left to try.
+            // It has already exited, or nothing more can be done.
             let _ = self.0.kill();
         }
         let _ = self.0.wait();
@@ -148,8 +148,7 @@ impl<'a> Server<'a> {
         })
     }
 
-    /// Builds the server and has it take the place of the one running, which
-    /// goes on if there is something wrong with the new one.
+    /// Builds the server and restarts it. If the build fails, the old one keeps running.
     fn restart(&mut self) -> Result<()> {
         let package = Component::Api.package(&self.config.name);
         let built = Command::new("cargo")
@@ -158,7 +157,7 @@ impl<'a> Server<'a> {
             .status()
             .context("Starting cargo")?;
         if !built.success() {
-            eprintln!("the server was not built; it is tried again when a file changes");
+            eprintln!("the build failed; it will run again when a file changes");
             return Ok(());
         }
         let binary = binary(self.root, &package)?;
@@ -175,8 +174,8 @@ impl<'a> Server<'a> {
     }
 }
 
-/// Has the server write the client's types, which also looks through app.yaml.
-/// What is wrong with it is printed and handed back.
+/// Runs the server to write the client types, which also checks app.yaml. Problems are printed and
+/// returned.
 fn write_types(root: &Path, config: &Workspace, binary: &Path) -> Result<String> {
     let mut command = Command::new(binary);
     if config.web.is_some() {
@@ -202,12 +201,12 @@ fn binary(root: &Path, package: &str) -> Result<PathBuf> {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let target = metadata["target_directory"]
         .as_str()
-        .context("Cargo names no target directory")?;
+        .context("Cargo did not report a target directory")?;
     let name = format!("{package}{}", std::env::consts::EXE_SUFFIX);
     Ok(Path::new(target).join("debug").join(name))
 }
 
-/// The `NAME=value` lines of the settings, if there are any.
+/// The `NAME=value` lines of the settings file, if it exists.
 fn settings(root: &Path) -> Result<Vec<(String, String)>> {
     let path = root.join(SETTINGS);
     if !path.is_file() {
@@ -227,7 +226,7 @@ fn settings(root: &Path) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// When a file the server is made of last changed.
+/// The latest modification time of the server's source files.
 fn changed_at(root: &Path) -> Option<SystemTime> {
     fn latest(path: &Path) -> Option<SystemTime> {
         let entries = std::fs::read_dir(path).ok()?;
@@ -242,8 +241,8 @@ fn changed_at(root: &Path) -> Option<SystemTime> {
     latest(&root.join("crates"))
 }
 
-/// A tool that npm installed at the root, run by node itself so that it is not
-/// left behind when it is stopped.
+/// A tool installed by npm in the root directory. Runs with node directly, so that no process is
+/// left when it is stopped.
 fn node(root: &Path, tool: &str, dir: &Path) -> Command {
     let path = root.join("node_modules/.bin").join(tool);
     let mut command = if cfg!(windows) {
@@ -256,7 +255,7 @@ fn node(root: &Path, tool: &str, dir: &Path) -> Command {
 }
 
 fn native_apps(root: &Path, clients: Clients) -> Result<Vec<Command>> {
-    // The web app runs already.
+    // The web app is already running.
     const NO_WEB: &str = r#"{"build":{"beforeDevCommand":""}}"#;
     let mut commands = Vec::new();
     if clients.desktop {
@@ -286,7 +285,7 @@ fn native_apps(root: &Path, clients: Clients) -> Result<Vec<Command>> {
     Ok(commands)
 }
 
-/// Formats, lints and tests what was written, and prints only what is wrong.
+/// Formats, lints and tests the app, and prints only failures.
 pub fn check(root: &Path, config: &Workspace) -> Result<()> {
     ensure_flow(config, "check")?;
     let began = Instant::now();
@@ -326,7 +325,7 @@ pub fn check(root: &Path, config: &Workspace) -> Result<()> {
     });
     let tested = quiet("cargo test", cargo(&["test", "-q"], &[]));
     if let Some(web) = web {
-        // Both are told, so that both can be put right at once.
+        // Reports both, so that both can be fixed at once.
         let web = web.join().expect("the check of the web app does not panic");
         if let (Err(web), Err(tested)) = (&web, &tested) {
             bail!("{tested}; {web}");
@@ -338,7 +337,7 @@ pub fn check(root: &Path, config: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// Runs the engine's own tests, which `check` leaves out.
+/// Runs the tests of the engine, which are not part of `check`.
 pub(super) fn test_engine(root: &Path) -> Result<()> {
     let mut command = Command::new("cargo");
     command.args(["test", "-q", "-p", "flow"]).current_dir(root);
@@ -364,7 +363,7 @@ fn has_cargo_tool(root: &Path, tool: &str) -> bool {
     asked.is_ok_and(|output| output.status.success())
 }
 
-/// Runs `command`; if it fails, prints what it said without what says nothing.
+/// Runs `command`. If it fails, prints the relevant output.
 fn quiet(name: &str, mut command: Command) -> Result<()> {
     let output = command
         .env("CARGO_TERM_COLOR", "never")
@@ -380,7 +379,7 @@ fn quiet(name: &str, mut command: Command) -> Result<()> {
     bail!("{name} failed");
 }
 
-/// The lines of `said` that help to put it right, the first of them if many.
+/// The relevant lines of `said`, shortened if there are many.
 fn telling(said: &str) -> String {
     const NOISE: [&str; 10] = [
         "running ",
@@ -425,7 +424,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_a_failed_test_run_says_is_cut_to_what_failed() {
+    fn failed_test_output_is_reduced_to_the_failures() {
         let said = "\nrunning 2 tests\n.F\nfailures:\n\n---- a stdout ----\n\nthread 'a' panicked at tests/app.rs:9:5:\nleft: 1\nright: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    a\n\ntest result: FAILED. 1 passed; 1 failed\n\nerror: test failed, to rerun pass `-p x`\n";
         assert_eq!(
             telling(said),
@@ -434,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flood_of_errors_is_cut_short() {
+    fn long_error_output_is_shortened() {
         let said = "error: x\n".repeat(MOST_LINES + 5);
         let told = telling(&said);
         assert_eq!(told.lines().count(), MOST_LINES + 1);

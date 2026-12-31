@@ -1,5 +1,4 @@
-//! What clients need to know of the app: TypeScript types and an OpenAPI
-//! document, both read off `app.yaml`.
+//! Generates the TypeScript types and the OpenAPI document from `app.yaml`.
 
 use std::fmt::Write as _;
 
@@ -19,7 +18,7 @@ fn type_name(name: &str) -> String {
 }
 
 pub(super) fn typescript(spec: &Spec) -> String {
-    let mut out = String::from("// Made from app.yaml by `boots check` and `boots dev`; do not edit.\n");
+    let mut out = String::from("// Generated from app.yaml by `boots check` and `boots dev`; do not edit.\n");
     let roles = spec.roles.iter().map(|role| format!("{role:?}")).collect::<Vec<_>>().join(" | ");
     let _ = writeln!(out, "\nexport type Role = {roles};");
     if !spec.grades.is_empty() {
@@ -29,18 +28,18 @@ pub(super) fn typescript(spec: &Spec) -> String {
     for (name, record) in &spec.records {
         let _ = writeln!(out, "\nexport interface {} {{\n  id: string;\n  owner: string;", type_name(name));
         for (field, kind) in &record.fields {
-            // One only handlers write may not be written yet.
+            // A field written only by handlers may still be missing.
             let sure = kind.required && !kind.read_only;
             let _ = writeln!(out, "  {field}{}: {};", if sure { "" } else { "?" }, kind.kind.typescript());
         }
         out.push_str("}\n");
     }
-    out.push_str("\n/** Each record, and what a client may write of it. */\nexport interface Records {\n");
+    out.push_str("\n/** Each record, and the fields a client can write. */\nexport interface Records {\n");
     for (name, record) in &spec.records {
         let input = if record.crud.is_empty() { "never".to_owned() } else { input_type(&record.fields) };
         let _ = writeln!(out, "  {name}: {{ is: {}; input: {input} }};", type_name(name));
     }
-    out.push_str("}\n\n/** Each flow started over HTTP: its input, the `{…}` of its route, and what its steps show. */\nexport interface Flows {\n");
+    out.push_str("}\n\n/** Each flow started over HTTP: its input, route parameters and visible step outputs. */\nexport interface Flows {\n");
     let started: Vec<(&String, &Flow, &String, &String)> = spec
         .flows
         .iter()
@@ -73,7 +72,7 @@ pub(super) fn typescript(spec: &Spec) -> String {
         let _ = writeln!(out, "  {name}: [{method:?}, {path:?}],");
     }
     out.push_str("};\n");
-    // One without members is written another way.
+    // A type without fields has a different syntax.
     ["Records", "Flows"].iter().fold(out, |out, name| {
         out.replace(&format!("interface {name} {{\n}}"), &format!("type {name} = Record<never, never>"))
     })
@@ -128,8 +127,8 @@ fn run(status: &str, what: &str) -> Value {
     answers(status, what, named("Run"))
 }
 
-/// Adds `operation` as it is, or if it is `of_org` for the organization that
-/// `x-org` names and for the one in the path.
+/// Adds `operation`. If it is `of_org`, adds it with the `x-org` header and with the organization
+/// in the path.
 fn add_for(add: &mut impl FnMut(&str, &str, Value), of_org: bool, method: &str, path: &str, mut operation: Value) {
     if !of_org {
         return add(method, path, operation);
@@ -156,8 +155,9 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     let needs =
         |name: &str, schema: &Value| json!({"type": "object", "required": [name], "properties": {name: schema}});
     let count = json!({"type": "object", "additionalProperties": {"type": "integer"}});
-    // Names of records have no `_` here, so none is the same. An admin has the grade `admin` in each.
-    schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "provider": {"enum": ["required", "offered", null], "description": "whether members sign in with a provider of its own"}, "members": count, "grades": {"type": "array", "items": text}})));
+    // Record names cannot contain `_` here, so there is no collision. An admin has the grade
+    // `admin` in every organization.
+    schemas.insert("Org".to_owned(), of(json!({"id": text, "name": text, "grade": text, "provider": {"enum": ["required", "offered", null], "description": "whether the organization has its own sign-in provider"}, "members": count, "grades": {"type": "array", "items": text}})));
     schemas.insert(
         "Org_Member".to_owned(),
         of(json!({"id": text, "email": {"type": ["string", "null"]}, "grade": grade})),
@@ -173,9 +173,9 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     );
     let connection = json!({"type": "object", "required": ["issuer", "client_id", "grade"], "properties": {
         "issuer": text, "client_id": text,
-        "client_secret": {"type": "string", "description": "left out to keep the one there is"},
-        "grade": {"enum": spec.grades, "description": "what whoever signs in with it gets the first time"},
-        "enforced": {"type": "boolean", "description": "whether members get in no other way"},
+        "client_secret": {"type": "string", "description": "if missing, the existing one is kept"},
+        "grade": {"enum": spec.grades, "description": "the grade after the first sign-in"},
+        "enforced": {"type": "boolean", "description": "whether members can only sign in with this provider"},
     }});
     let page = |name: &str| {
         of(json!({"items": {"type": "array", "items": named(name)}, "next": {"type": ["string", "null"]}}))
@@ -185,7 +185,7 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     let (member, invite) = ("/orgs/{org}/members/{id}", "/orgs/{org}/invites/{id}");
     let provider = "/orgs/{org}/provider";
     let mut invited = graded.clone();
-    invited["properties"]["email"] = json!({"type": "string", "description": "where to mail it as well"});
+    invited["properties"]["email"] = json!({"type": "string", "description": "the address to mail it to"});
     let all = [
         ("get", "/orgs", "List my organizations", None, "200", page("Org")),
         ("post", "/orgs", "Make an organization", Some(&name), "201", named("Org")),
@@ -193,14 +193,21 @@ fn org_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
         ("patch", org, "Rename an organization", Some(&name), "200", named("Org")),
         ("get", members, "List its members", None, "200", page("Org_Member")),
         ("patch", member, "Change the grade of a member", Some(&graded), "200", named("Org_Member")),
-        ("delete", member, "Take a member out, or leave", None, "204", Value::Null),
+        ("delete", member, "Remove a member, or leave", None, "204", Value::Null),
         ("get", invites, "List its invitations", None, "200", page("Org_Invite")),
-        ("post", invites, "Make an invitation, whose `code` is told once", Some(&invited), "201", named("Org_Invite")),
-        ("delete", invite, "Take an invitation back", None, "204", Value::Null),
+        (
+            "post",
+            invites,
+            "Create an invitation; its `code` is returned once",
+            Some(&invited),
+            "201",
+            named("Org_Invite"),
+        ),
+        ("delete", invite, "Revoke an invitation", None, "204", Value::Null),
         ("get", provider, "Read its provider", None, "200", named("Org_Provider")),
-        ("put", provider, "Have members sign in with a provider", Some(&connection), "200", named("Org_Provider")),
+        ("put", provider, "Set the sign-in provider for members", Some(&connection), "200", named("Org_Provider")),
         ("delete", provider, "Remove its provider", None, "204", Value::Null),
-        ("post", "/join", "Join with the code of an invitation", Some(&code), "201", named("Org")),
+        ("post", "/join", "Join with an invitation code", Some(&code), "201", named("Org")),
     ];
     for (method, path, summary, input, status, schema) in all {
         let input: Option<&Value> = input;
@@ -223,8 +230,8 @@ fn key_paths(add: &mut impl FnMut(&str, &str, Value), spec: &Spec, schemas: &mut
     let one = format!("{all}/{{id}}");
     let page = json!({"type": "object", "properties": {"items": {"type": "array", "items": named("ApiKey")}, "next": {"type": ["string", "null"]}}});
     add("get", all, operation("List API keys", all, None, answers("200", "a page", page)));
-    let made = answers("201", "the key, which is told once as `key`", named("ApiKey"));
-    add("post", all, operation("Make an API key", all, Some(new), made));
+    let made = answers("201", "the key, returned once as `key`", named("ApiKey"));
+    add("post", all, operation("Create an API key", all, Some(new), made));
     add("delete", &one, operation("Revoke an API key", &one, None, answers("204", "gone", Value::Null)));
 }
 
@@ -292,8 +299,8 @@ fn flow_paths(spec: &Spec, add: &mut impl FnMut(&str, &str, Value)) {
             continue;
         };
         let mut responses = run("200", "done");
-        responses["202"] = json!({"description": "it goes on; watch the run", "content": {"application/json": {"schema": named("Run")}}});
-        responses["422"] = json!({"description": "it failed, and nothing of it is left", "content": {"application/json": {"schema": named("Run")}}});
+        responses["202"] = json!({"description": "still running; watch the run", "content": {"application/json": {"schema": named("Run")}}});
+        responses["422"] = json!({"description": "it failed, and its steps were undone", "content": {"application/json": {"schema": named("Run")}}});
         let input = (!flow.input.is_empty()).then(|| object(&flow.input, true, true));
         let mut operation = operation(&format!("{name}, for: {}", flow.roles.join(", ")), path, input, responses);
         operation["operationId"] = json!(name);
@@ -326,25 +333,25 @@ pub(super) fn openapi(spec: &Spec) -> Value {
         json!({"type": "object", "required": names, "properties": fields})
     };
     let page = json!({"type": "object", "required": ["url", "secret"], "properties": {
-        "url": {"type": "string", "description": "the page of the provider to open"},
-        "secret": {"type": "string", "description": "to be kept, and sent with the token that the browser comes back with"},
+        "url": {"type": "string", "description": "the sign-in page of the provider"},
+        "secret": {"type": "string", "description": "keep it, and send it with the token from the redirect"},
     }});
     let offered =
         json!({"type": "object", "properties": {"items": {"type": "array", "items": of(&["name", "label"])}}});
-    let from = json!({"type": "object", "properties": {"app": {"type": "boolean", "description": "true from a desktop or mobile app"}}});
+    let from = json!({"type": "object", "properties": {"app": {"type": "boolean", "description": "true for a desktop or mobile app"}}});
     for (method, path, summary, input, answers) in [
-        ("get", "/sso", "List the providers to sign in with", None, answers("200", "the providers", offered)),
+        ("get", "/sso", "List the sign-in providers", None, answers("200", "the providers", offered)),
         (
             "post",
             "/sso/{provider}",
-            "Begin to sign in with a provider",
+            "Start a sign-in with a provider",
             Some(from),
-            answers("200", "where to go on", page),
+            answers("200", "the address to open", page),
         ),
         (
             "post",
             "/sso",
-            "Sign in with the token that the browser came back with",
+            "Sign in with the token from the redirect",
             Some(of(&["token", "secret"])),
             answers("200", "signed in", named("SignedIn")),
         ),
@@ -353,7 +360,7 @@ pub(super) fn openapi(spec: &Spec) -> Value {
         operation["security"] = json!([]);
         add(method, path, operation);
     }
-    let mailed = "a link is on its way; for /password/forgot, if the email has an account";
+    let mailed = "the link will be sent; for /password/forgot, only if the email has an account";
     for (path, summary, input, answer, signed_in) in [
         (
             "/password/forgot",
@@ -394,13 +401,12 @@ pub(super) fn openapi(spec: &Spec) -> Value {
     add(
         "post",
         "/logout",
-        operation("Sign this device out", "/logout", None, answers("204", "signed out", Value::Null)),
+        operation("End the session of this device", "/logout", None, answers("204", "signed out", Value::Null)),
     );
     add("get", "/me", operation("Who I am", "/me", None, answers("200", "the account", named("Account"))));
-    add("get", "/runs/{id}", operation("How a run stands", "/runs/{id}", None, run("200", "the run")));
+    add("get", "/runs/{id}", operation("The state of a run", "/runs/{id}", None, run("200", "the run")));
     let said = json!({"type": "object", "properties": {"outcome": {"type": "string"}, "data": {}}});
-    let answer =
-        operation("Answer a step that asks a person", "/runs/{id}/{step}", Some(said), run("200", "the run after"));
+    let answer = operation("Answer an `ask` step", "/runs/{id}/{step}", Some(said), run("200", "the run after"));
     add("post", "/runs/{id}/{step}", answer);
     let mut schemas = Map::new();
     record_paths(spec, &mut add, &mut schemas);

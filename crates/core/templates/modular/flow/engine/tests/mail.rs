@@ -36,7 +36,7 @@ fn app() -> App {
 }
 
 #[tokio::test]
-async fn a_call_step_sends_mail() {
+async fn call_steps_send_mail() {
     let tester = Tester::new(app());
     let ann = tester.customer().await;
     let run = ann.post("/greet", json!({"to": "bob@example.com"})).await;
@@ -48,7 +48,7 @@ async fn a_call_step_sends_mail() {
 }
 
 #[tokio::test]
-async fn a_step_that_writes_sends_none() {
+async fn do_steps_cannot_send_mail() {
     let tester = Tester::new(app());
     let run = tester.customer().await.post("/hasty", json!({})).await;
     assert_eq!(run.state(), "failed");
@@ -56,7 +56,7 @@ async fn a_step_that_writes_sends_none() {
 }
 
 #[test]
-fn a_function_is_a_mailer() {
+fn functions_can_be_mailers() {
     let _ = app()
         .mailer(|mail: Mail| async move { if mail.to.is_empty() { Err(flow::refuse("to whom?")) } else { Ok(()) } });
 }

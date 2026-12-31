@@ -9,7 +9,7 @@ use std::{env, path::PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ServerComponent {
     Api,
-    /// Records and flows from one YAML file, with sign-in and storage.
+    /// Records and flows defined in a YAML file, with sign-in and storage.
     Flow,
     Stream,
     Grpc,
@@ -52,13 +52,13 @@ pub struct Init {
     place: Place,
 }
 
-/// What the app runs on, kept in boots.toml.
+/// The PostgreSQL version and the deploy target, stored in boots.toml.
 #[derive(Debug, Clone, Args)]
 struct Place {
-    /// Major version of PostgreSQL, 15 to 19 (if left out 18, and 17 with vercel, as Supabase has).
+    /// Major version of PostgreSQL, 15 to 19 (default 18; 17 with vercel, the version of Supabase).
     #[arg(long, value_name = "VERSION", value_parser = clap::value_parser!(u8).range(postgres_range()))]
     postgres: Option<u8>,
-    /// Where `boots deploy` puts the app: containers of your own, or a provider's stack.
+    /// Default target of `boots deploy`: your own containers or a provider's stack.
     #[arg(long, value_enum, value_name = "BACKEND")]
     deploy: Option<DeployBackend>,
 }
@@ -104,7 +104,7 @@ pub struct App {
 }
 
 impl App {
-    /// A backend of flows, and one UI as a web, desktop and mobile app.
+    /// A flow backend and one UI for web, desktop and mobile.
     pub fn run(self) -> Result<()> {
         Init {
             name: self.name,
@@ -261,7 +261,7 @@ pub fn test(native: bool) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum DeployBackend {
-    /// Containers on one machine, built here, with PostgreSQL.
+    /// Containers on one machine, built locally, with PostgreSQL.
     #[value(alias = "dockercompose", alias = "docker-compose")]
     Compose,
     /// Containers on Kubernetes, as a Helm release.
@@ -272,9 +272,9 @@ enum DeployBackend {
     Systemd,
     /// AWS: containers on ECS Express Mode, with RDS for PostgreSQL.
     Aws,
-    /// Serverless: Vercel runs the web app, the API and a worker, over PostgreSQL at Supabase.
+    /// Serverless: Vercel runs the web app, the API and a worker, with PostgreSQL on Supabase.
     Vercel,
-    /// Cloudflare: Workers for the web app, a container for the server, over a PostgreSQL of yours.
+    /// Cloudflare: Workers for the web app, a container for the server, with your own PostgreSQL.
     Cloudflare,
 }
 
@@ -293,16 +293,16 @@ impl From<DeployBackend> for Backend {
 }
 
 const WHERE_TO: &str =
-    "Say where to with --backend, or once and for all with `deploy = \"...\"` in boots.toml:
-  containers of your own   compose, helm, kustomize
+    "Select a target with --backend, or set a default with `deploy = \"...\"` in boots.toml:
+  your own containers      compose, helm, kustomize
   a provider's stack       aws         ECS Express Mode and RDS
                            vercel      Vercel, serverless, and Supabase
-                           cloudflare  Workers and Containers, and a PostgreSQL of yours
+                           cloudflare  Workers and Containers, with your own PostgreSQL
   no container             systemd";
 
 #[derive(Debug, Clone, Args)]
 pub struct Deploy {
-    /// Where to; `deploy` in boots.toml if left out.
+    /// Deploy target. Default: `deploy` in boots.toml.
     #[arg(long, value_enum)]
     backend: Option<DeployBackend>,
     /// Registry image for Helm, Kustomize or AWS.
@@ -314,7 +314,7 @@ pub struct Deploy {
     /// Kubernetes context.
     #[arg(long)]
     context: Option<String>,
-    /// AWS region; that of your AWS profile if left out.
+    /// AWS region. Default: the region of your AWS profile.
     #[arg(long)]
     region: Option<String>,
     /// Linux API binary for systemd. Relative paths use the workspace root.

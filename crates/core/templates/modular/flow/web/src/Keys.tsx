@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { api, useOrg, useQuery } from './api'
 
-/** Makes and revokes API keys: of the organization chosen, for who manages it, or else of the account. */
+/** Creates and revokes API keys of the selected organization (for its managers) or of the account. */
 export default function Keys({ grades }: { grades?: string[] }) {
   const org = useOrg()
   const { data, error } = useQuery(() => api.keys.list(org), ['keys'])

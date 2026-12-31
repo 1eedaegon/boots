@@ -1,9 +1,8 @@
-//! An organization that has its members sign in with a provider of its own.
+//! Sign-in with an organization's own provider.
 //!
-//! Whoever runs that provider can have it say anything, so what it says holds for the
-//! organization alone. Whom it signs in gets an account of its own for it, which neither
-//! an email nor a password leads to and which no account of before becomes, and a session
-//! that gets at nothing but the organization.
+//! The operator of that provider controls everything it reports, so it is only trusted for that
+//! organization. Its users get separate accounts that cannot be reached by email or password and
+//! are never linked to existing accounts. Their sessions only have access to the organization.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -25,32 +24,32 @@ use crate::engine::{Fallible, Fault, new_id};
 use crate::store::Key;
 use crate::tx::Tx;
 
-/// Which account an identity has in an organization.
+/// The account of an identity in an organization.
 const MEMBER_IDENTITIES: &str = "_member_identity";
 const LONGEST: usize = 500;
-/// How often the provider of an organization is set in an hour: each has this server ask it.
+/// How often the provider can be changed per hour. Each change sends requests to it.
 const MOST_TRIED: u64 = 30;
 
-/// How an organization is connected to its provider.
+/// The stored connection of an organization.
 #[derive(Clone, Serialize, Deserialize)]
 struct Connection {
-    /// Another one if anything of the provider changes, so that sessions by it end and who has
-    /// everyone sign in with it showed that it works.
+    /// Changes with every change of the provider. Its sessions then end, and enforcing it again
+    /// requires a new sign-in with it.
     id: String,
-    /// Another one only if the issuer or the client does: until then, keys and invitations by
-    /// whom it let in hold.
+    /// Changes only with the issuer or the client. Until then, keys and invitations of its accounts
+    /// stay valid.
     origin: String,
     issuer: String,
     client: String,
-    /// Sealed with the key of the app.
+    /// Encrypted with the key of the app.
     secret: String,
-    /// The grade of whoever signs in and is no member yet.
+    /// The grade of new members.
     grade: String,
-    /// Whether members get in no other way.
+    /// Whether members can only sign in with this provider.
     enforced: bool,
 }
 
-/// What the secret of an organization is sealed as.
+/// The purpose used to encrypt the secret of an organization.
 fn sealed_as(org: &str) -> String {
     format!("provider secret {org}")
 }
@@ -60,7 +59,7 @@ async fn connection_of(tx: &mut Tx, org: &str) -> Fallible<Option<Connection>> {
         return Ok(None);
     };
     let read = serde_json::from_value(kept);
-    read.map(Some).map_err(|error| Fault::new(500, format!("the connection of {org} does not read: {error}")))
+    read.map(Some).map_err(|error| Fault::new(500, format!("the connection of {org} is invalid: {error}")))
 }
 
 impl Auth {
@@ -71,14 +70,14 @@ impl Auth {
             return Ok(None);
         };
         let secret = self.signer.unsealed(&sealed_as(org), &secret).ok_or_else(|| {
-            Fault::new(409, "APP_TOKEN_KEY changed since this organization entered its client secret: enter it again")
+            Fault::new(409, "APP_TOKEN_KEY has changed: enter the client secret of this organization again")
         })?;
         Ok(Some((Via { org: org.to_owned(), connection: id }, Provider { issuer, id: client, secret })))
     }
 }
 
 impl Api {
-    /// The session for `who`, whom the provider behind `via` signed in.
+    /// Creates a session for `who`, signed in by the provider of `via`.
     pub(super) async fn let_in(&self, via: &Via, who: &Identity) -> Fallible<Value> {
         let fresh = &new_id(self.engine.now());
         let work = |mut tx: Tx| async move {
@@ -90,8 +89,8 @@ impl Api {
                 return Err(Fault::new(403, "this account is blocked"));
             }
             if account.provider.as_ref() != Some(&connection.origin) {
-                // The organization left this provider and came back. What they made before does
-                // not hold again.
+                // The provider was removed and added again. Keys and invitations from before stay
+                // invalid.
                 let standing = account.standing + 1;
                 account = Account { provider: Some(connection.origin.clone()), standing, ..account };
                 put(&mut tx, &id, &account).await?;
@@ -103,7 +102,8 @@ impl Api {
         Ok(self.auth.signed_in_via(&id, &account, via))
     }
 
-    /// The account of `who` in the organization: the one from before or a new one, called `fresh`.
+    /// The account of `who` in the organization: the existing one, or a new one with the id
+    /// `fresh`.
     async fn member_known_as(
         &self,
         tx: &mut Tx,
@@ -120,7 +120,7 @@ impl Api {
             return Ok(id.to_owned());
         }
         if !self.engine.spec.signup {
-            return Err(Fault::new(403, "ask an admin for an account"));
+            return Err(Fault::new(403, "sign-up is closed; ask an admin for an account"));
         }
         let email = who.email.as_deref().and_then(|email| sound_email(email).ok()).unwrap_or_default();
         let account = Account::new(email, String::new(), &self.engine.spec.roles[0]);
@@ -142,7 +142,7 @@ impl Api {
     }
 }
 
-/// The connection as who manages the organization sees it, without the secret.
+/// The connection as shown to managers, without the secret.
 fn seen(api: &Api, org: &str, connection: Option<&Connection>) -> Value {
     let sign_ins = api.sign_ins.as_ref();
     json!({
@@ -168,7 +168,7 @@ pub(super) async fn connection(State(api): Shared, headers: HeaderMap, given: Gi
 struct New {
     issuer: String,
     client_id: String,
-    /// Left out to keep the one there is.
+    /// If missing, the existing secret is kept.
     client_secret: Option<String>,
     grade: String,
     #[serde(default)]
@@ -179,32 +179,35 @@ impl New {
     fn checked(self, api: &Api) -> Fallible<Self> {
         let long = |text: &str| text.trim().is_empty() || text.len() > LONGEST;
         if long(&self.issuer) || long(&self.client_id) || self.client_secret.as_deref().is_some_and(long) {
-            return Err(Fault::new(400, format!("the issuer, client id and secret have 1 to {LONGEST} characters")));
+            return Err(Fault::new(
+                400,
+                format!("the issuer, client id and secret must have 1 to {LONGEST} characters"),
+            ));
         }
         api.known_grade(&self.grade)?;
         Ok(self)
     }
 }
 
-/// Connects the organization to a provider, or changes how.
+/// Creates or changes the connection.
 pub(super) async fn connect(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     api.manager_of(&mut api.engine.tx(), &caller, org).await?;
-    let sign_ins =
-        api.sign_ins.as_ref().ok_or_else(|| Fault::new(503, "this server has no APP_URL to come back to"))?;
+    let sign_ins = api.sign_ins.as_ref().ok_or_else(|| Fault::new(503, "APP_URL is not set on this server"))?;
     let new = body::<New>(&bytes)?.checked(&api)?;
     let tried = |mut tx: Tx| async move {
         let counted = count(&mut tx, &format!("provider {org}"), MOST_TRIED, HOUR_MS).await;
-        counted.map_err(|_| Fault::new(429, "the provider was set too often; try again later"))?;
+        counted.map_err(|_| Fault::new(429, "the provider was changed too often; try again later"))?;
         Ok((tx, ()))
     };
     api.engine.committed(tried).await?;
     sign_ins.of_orgs.is_there(&new.issuer).await.map_err(|error| {
-        tracing::warn!(org, error, "the provider of an organization is not there");
-        Fault::new(400, "there is no provider of OpenID Connect at this issuer")
+        tracing::warn!(org, error, "the provider of an organization is not reachable");
+        Fault::new(400, "there is no OpenID Connect provider at this issuer")
     })?;
     let secret = new.client_secret.as_ref().map(|secret| api.auth.signer.sealed(&sealed_as(org), secret));
-    let secret = secret.map(|sealed| sealed.ok_or_else(|| Fault::new(500, "the secret was not sealed"))).transpose()?;
+    let secret =
+        secret.map(|sealed| sealed.ok_or_else(|| Fault::new(500, "the secret could not be encrypted"))).transpose()?;
     let (api, caller, new, secret, fresh) = (&*api, &caller, &new, &secret, &new_id(api.engine.now()));
     let work = |mut tx: Tx| async move {
         api.manager_of(&mut tx, caller, org).await?;
@@ -213,10 +216,13 @@ pub(super) async fn connect(State(api): Shared, headers: HeaderMap, given: Given
         let id = same.as_ref().filter(|_| secret.is_none()).map_or(fresh, |was| &was.id).clone();
         let origin = same.as_ref().map_or(fresh, |was| &was.origin).clone();
         let secret = secret.clone().or_else(|| same.map(|was| was.secret));
-        let secret = secret.ok_or_else(|| Fault::new(400, "`client_secret` is needed for another provider"))?;
+        let secret = secret.ok_or_else(|| Fault::new(400, "`client_secret` is required for a new provider"))?;
         if new.enforced && caller.via.as_ref().is_none_or(|via| via.connection != id) {
-            // Else nobody might get in any more.
-            return Err(Fault::new(409, "sign in with this provider, as it is now, before you have everyone do so"));
+            // Otherwise all members could be locked out.
+            return Err(Fault::new(
+                409,
+                "save the provider with `enforced: false` and sign in with it before enforcing it",
+            ));
         }
         let (issuer, client) = (new.issuer.clone(), new.client_id.clone());
         let (grade, enforced) = (new.grade.clone(), new.enforced);
@@ -231,7 +237,7 @@ pub(super) async fn connect(State(api): Shared, headers: HeaderMap, given: Given
     Ok(Json(seen(api, org, Some(&connection))).into_response())
 }
 
-/// Ends the connection, and the sessions by it.
+/// Removes the connection and ends its sessions.
 pub(super) async fn disconnect(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
     let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     let (api, caller) = (&*api, &caller);

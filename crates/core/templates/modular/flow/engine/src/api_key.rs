@@ -1,4 +1,4 @@
-//! What is kept of an API key, and whether it still holds.
+//! Stored API keys, and the check whether one is still valid.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,15 +20,14 @@ pub(crate) struct ApiKey {
     /// The organization, if it is for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
-    /// Since when `by` managed the organization, as `manages` says, or else the
-    /// `standing` of their account. The key ends when that changes, and does not
-    /// hold again if it is changed back.
+    /// The `manages` value of `by` for the organization, or the `standing` of their account, when
+    /// the key was created. The key becomes invalid when that changes, permanently.
     pub since: Since,
     /// The grade there, or the role of the account.
     pub grade: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
-    /// The day it was last used, in ms. Not the moment, which would be a write for each request.
+    /// The day it was last used, in ms. Not the exact time, which would need a write per request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<i64>,
 }
@@ -38,7 +37,7 @@ impl ApiKey {
         serde_json::from_value(body?).ok()
     }
 
-    /// Who asks with it, if it still holds.
+    /// The caller for this key, if it is still valid.
     pub async fn caller(&self, tx: &mut Tx, id: &str, spec: &Spec) -> Result<Option<Caller>, StoreError> {
         if self.until.is_some_and(|until| until <= tx.now) {
             return Ok(None);
@@ -63,7 +62,7 @@ impl ApiKey {
         };
         let holds = manages(tx, top, org, &self.by).await? == Some(self.since);
         let member = Some(Member { org: org.clone(), grade: self.grade.clone() });
-        // It has no role, so it gets at nothing that is of an account.
+        // No role, so it has no access to data of accounts.
         Ok(holds.then(|| Caller { account: self.by.clone(), role: String::new(), member, key, epoch: None, via: None }))
     }
 }

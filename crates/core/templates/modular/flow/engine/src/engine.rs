@@ -1,11 +1,10 @@
-//! Runs flows. All that can be done of a run without the outside world is done
-//! at once and committed whole: the steps, what they wrote, the events that tell
-//! of it and the runs those events start. A `call` step begins once that is
-//! committed, and its answer is committed with the steps it leads to.
+//! Runs flows. All steps that need no outside call run immediately and are committed in one
+//! transaction: their writes, the events, and the runs those events start. A `call` step starts
+//! after that commit, and its result is committed with the steps that follow.
 //!
-//! Work that lost a race (something it read has changed) is done over from what
-//! is there now. Work a crash cut short is taken up by whoever looks at due runs
-//! next, so any number of processes may run over one database.
+//! Work that lost a race (something it read has changed) is repeated on the current data. Work
+//! interrupted by a crash is continued by the next process that looks for due runs, so any number
+//! of processes can share one database.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -35,32 +34,32 @@ use crate::store::{Key, Store, StoreError, fits};
 use crate::tx::{Author, Told, Tx};
 use crate::usage::Recorder;
 
-/// Where signals and those who wait for them meet.
+/// The document kind of signals and of the steps that wait for them.
 pub(crate) const SIGNALS: &str = "_signal";
-/// Where the steps that wait for a person are listed, each owned by whom `steps::asked` names.
+/// The document kind of open `ask` steps. `steps::asked` returns their owner.
 pub(crate) const TASKS: &str = "_task";
-/// Where the idempotency keys of started runs are kept.
+/// The document kind of idempotency keys of started runs.
 pub(crate) const KEYS: &str = "_key";
-/// How long whoever takes up a run has before others may take it to be dropped.
+/// The lease of a process on a run. After that, others may take it over.
 const TAKEN_MS: i64 = 10_000;
-/// How long after a sign of life a call is taken to be cut short.
+/// How long after its last lease renewal a call counts as interrupted.
 pub(crate) const HELD_MS: i64 = 15_000;
-/// How long a run that cannot go on is left alone.
+/// How long a run that fails to continue is postponed.
 const PUT_OFF_MS: i64 = 60_000;
-/// The first wait before a call is tried again; twice that the next time.
+/// The first retry delay of a call; doubled each time.
 const FIRST_BACKOFF_MS: i64 = 500;
 const LONGEST_BACKOFF_MS: i64 = 60_000;
-/// How often work that lost a race is done over.
+/// How often work is repeated after losing a race.
 pub(crate) const RACES: u32 = 200;
-/// How many events may lead to one another before the chain is cut.
+/// The longest chain of events that start each other.
 const DEEPEST: u32 = 16;
-/// What a caller is told of an error that is not meant for them.
+/// Shown to callers instead of internal errors.
 pub(crate) const HIDDEN: &str = "something went wrong";
 
-/// What a request is told that is for an organization and does not say which.
-pub(crate) const NO_ORG: &str = "say for which organization: send its id as `x-org`, or call /api/orgs/{org}/...";
+/// Error for a request that must name an organization but does not.
+pub(crate) const NO_ORG: &str = "name the organization: send its id as `x-org`, or call /api/orgs/{org}/...";
 
-/// Why a request was turned down, before or instead of running anything.
+/// Why a request was rejected, before or instead of running anything.
 #[derive(Debug)]
 pub struct Fault {
     pub status: u16,
@@ -72,9 +71,9 @@ impl Fault {
         Self { status, message: message.into() }
     }
 
-    /// Others were at the same documents each time.
+    /// Every attempt lost a race.
     pub(crate) fn raced() -> Self {
-        Self::new(503, "too many are at it at once; try again in a moment")
+        Self::new(503, "too many concurrent changes; try again in a moment")
     }
 }
 
@@ -96,11 +95,11 @@ pub(crate) struct Start {
     pub caller: Caller,
     pub params: IndexMap<String, String>,
     pub input: Value,
-    /// The caller's idempotency key: the same one starts one run.
+    /// The caller's idempotency key. The same key starts one run.
     pub key: Option<String>,
 }
 
-/// A call to be made once the run that asks for it is committed.
+/// A call to start after the run is committed.
 pub(crate) struct Launch {
     pub(crate) run_id: String,
     pub(crate) step: String,
@@ -109,7 +108,7 @@ pub(crate) struct Launch {
     pub(crate) wait: Duration,
 }
 
-/// What a settled run leaves to be done after it is committed.
+/// Work to do after a run is committed.
 #[derive(Default)]
 pub(crate) struct After {
     pub(crate) calls: Vec<Launch>,
@@ -123,21 +122,21 @@ pub struct Engine {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) recorder: Recorder,
     pub(crate) meter: Meter,
-    /// When what is not kept any more is looked for next.
+    /// When to look for data to remove next.
     pub(crate) tidied: AtomicI64,
-    /// How far ahead of the machine's clock the app's is; for tests.
+    /// Offset of the app's clock; for tests.
     pub(crate) ahead: AtomicI64,
-    /// Whether calls are tried again at once; for tests.
+    /// Whether retries have no delay; for tests.
     pub(crate) hurried: AtomicBool,
-    /// Whether this process makes calls and goes on with runs. If not, it leaves
-    /// them due at once for one over the same store that does.
+    /// Whether this process runs calls and continues runs. If not, it leaves them due for a process
+    /// that does.
     pub(crate) works: AtomicBool,
     pub(crate) lives: Arc<Lives>,
     busy: AtomicUsize,
     idle: Notify,
 }
 
-/// Counts work in hand, so that a test can wait for it.
+/// Counts active work, so that a test can wait for it.
 pub(crate) struct Busy(Arc<Engine>);
 
 impl Busy {
@@ -189,7 +188,7 @@ impl Engine {
         Tx::new(Arc::clone(&self.store), self.now())
     }
 
-    /// Waits until nothing is being done in the background.
+    /// Waits until no background work is left.
     pub(crate) async fn quiet(&self) {
         loop {
             let idle = self.idle.notified();
@@ -200,7 +199,7 @@ impl Engine {
         }
     }
 
-    /// Starts a run and takes it as far as it goes without the outside world.
+    /// Starts a run and executes it until it ends or needs something from outside.
     pub(crate) async fn start(self: &Arc<Self>, start: Start) -> Fallible<(String, Run)> {
         let flow = self.spec.flows.get(&start.flow).ok_or_else(|| Fault::new(404, "no such flow"))?;
         let caller = Caller { member: start.caller.member.clone().filter(|_| flow.of_org), ..start.caller.clone() };
@@ -208,7 +207,7 @@ impl Engine {
             return Err(Fault::new(400, NO_ORG));
         }
         let run_id = new_id(self.now());
-        // The same key in another organization, or sent with another API key, is another request.
+        // An idempotency key is scoped to the caller (account or API key) and the organization.
         let whose = caller.org().map_or_else(|| caller.who(), |org| format!("{}:{org}", caller.who()));
         for race in 0..RACES {
             let mut tx = self.tx();
@@ -245,16 +244,16 @@ impl Engine {
         let same =
             kept["flow"] == json!(start.flow) && kept["input"] == start.input && kept["params"] == json!(start.params);
         if !same {
-            return Err(Fault::new(409, "this idempotency key was used for another request"));
+            return Err(Fault::new(409, "this idempotency key was already used for another request"));
         }
         let run_id = kept["run"].as_str().unwrap_or_default();
         let run = load(tx, run_id).await?;
-        let run = run.ok_or_else(|| Fault::new(410, "this was done already, and its run is not kept any more"))?;
+        let run = run.ok_or_else(|| Fault::new(410, "this was already done, and its run has been removed"))?;
         Ok((run_id.to_owned(), run))
     }
 
-    /// Commits what `work` writes with the runs its events start, over again if it
-    /// lost a race. It is given the transaction and hands it back with its answer.
+    /// Commits the writes of `work` with the runs that its events start. Repeats it after a lost
+    /// race. `work` gets the transaction and returns it with its result.
     pub(crate) async fn committed<T, Fut>(self: &Arc<Self>, work: impl Fn(Tx) -> Fut) -> Fallible<T>
     where
         Fut: Future<Output = Fallible<(Tx, T)>>,
@@ -271,12 +270,12 @@ impl Engine {
         Err(Fault::raced())
     }
 
-    /// Settles `run` in `tx` and commits it, then sees to what follows. Nothing
-    /// if it lost a race: the caller does it over from what is there now.
+    /// Settles `run` in `tx`, commits it and starts the follow-up work. Returns none if it lost a
+    /// race; the caller then repeats it on the current data.
     pub(crate) async fn settled(self: &Arc<Self>, run_id: &str, run: Run, tx: Tx) -> Fallible<Option<Run>> {
         let tx = Arc::new(Mutex::new(tx));
         let (run, mut after) = self.settle(run_id, run, &tx).await?;
-        // The handlers are done with it; one that kept its `Cx` writes nowhere.
+        // The handlers have finished. A `Cx` kept by one writes to an unused transaction.
         let mut guard = tx.lock().await;
         let empty = self.tx();
         let mut tx = std::mem::replace(&mut *guard, empty);
@@ -292,14 +291,14 @@ impl Engine {
             let (flow, org, error) = (&run.flow, run.org(), run.error.as_deref());
             tracing::debug!(run = run_id, flow, org, error, state = ?run.state, "a run ended");
         }
-        // Before what follows sends anything of its own.
+        // Before the follow-up work emits anything.
         self.lives.close(run_id);
         self.follow(after);
         Ok(Some(run))
     }
 
-    /// Puts a run in place for every flow that is `on` an event of `tx`, in the
-    /// same commit, so that each event starts each of them exactly once.
+    /// Creates a run for every flow that is `on` an event of `tx`, in the same commit, so that each
+    /// event starts each flow exactly once.
     pub(crate) async fn start_told(&self, tx: &mut Tx, depth: u32) -> Result<Vec<String>, StoreError> {
         let mut started = Vec::new();
         for told in tx.events().to_vec() {
@@ -314,16 +313,12 @@ impl Engine {
                         flow = name,
                         event = event.name,
                         id = event.id,
-                        "not started: the event is of no organization"
+                        "not started: the event has no organization"
                     );
                     continue;
                 }
                 if depth >= DEEPEST {
-                    tracing::warn!(
-                        flow = name,
-                        event = event.name,
-                        "not started: {DEEPEST} events have led to one another"
-                    );
+                    tracing::warn!(flow = name, event = event.name, "not started: chain of {DEEPEST} events");
                     continue;
                 }
                 let member = org.map(|org| Member { org, grade: String::new() });
@@ -351,8 +346,7 @@ impl Engine {
         Ok(started)
     }
 
-    /// The organization an event is of: that of the record it is about, else
-    /// that of the run that told of it.
+    /// The organization of an event: that of its record, else that of the run that recorded it.
     async fn org_of(&self, tx: &mut Tx, told: &Told) -> Result<Option<String>, StoreError> {
         let Told { event, author: Author { org, .. } } = told;
         let kind = event.name.split('.').next().unwrap_or_default();
@@ -365,13 +359,12 @@ impl Engine {
         Ok(if doc.version == 0 { org.clone() } else { Some(if kind == ORG { key.id } else { doc.owner }) })
     }
 
-    /// Takes the run as far as it goes now.
+    /// Executes the run until it ends or has to wait.
     pub(crate) async fn advance(self: &Arc<Self>, run_id: &str) -> Fallible<Option<Run>> {
         self.change(run_id, |_, _| Ok(true)).await
     }
 
-    /// Has a run that will not go on, whatever the reason, looked at less often,
-    /// so that many of them do not keep the others from their turn.
+    /// Postpones a run that fails to continue, so that such runs do not block others.
     pub(crate) async fn put_off(&self, run_id: &str) -> Fallible<()> {
         let mut tx = self.tx();
         let key = Key::new(RUNS, run_id);
@@ -382,8 +375,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Loads the run, lets `change` work on it, and settles it. `change` says
-    /// whether there is anything to settle; it is asked again if a race is lost.
+    /// Loads the run, applies `change` and settles it. `change` returns whether there is anything
+    /// to settle. It is called again after a lost race.
     async fn change(
         self: &Arc<Self>,
         run_id: &str,
@@ -405,9 +398,8 @@ impl Engine {
         Err(Fault::raced())
     }
 
-    /// Does every step that can be done now, in the order of the plan. If one
-    /// fails, nothing this settling wrote is kept, and what was committed
-    /// before it is undone.
+    /// Runs all steps that are ready, in the order of the plan. If one fails, the writes of this
+    /// settling are discarded and the steps committed before it are undone.
     async fn settle(self: &Arc<Self>, run_id: &str, run: Run, tx: &Arc<Mutex<Tx>>) -> Fallible<(Run, After)> {
         let before = run.clone();
         let mark = tx.lock().await.mark();
@@ -434,7 +426,7 @@ impl Engine {
         Ok((run, after))
     }
 
-    /// Does `step` if it can be done now; tells why if it failed.
+    /// Runs `step` if it is ready. Returns the error if it failed.
     async fn settle_step(
         self: &Arc<Self>,
         run_id: &str,
@@ -452,7 +444,7 @@ impl Engine {
                 close(&mut *tx.lock().await, run_id, run, step).await?;
                 let led = Led { step: step.name.clone(), outcome: Some(TIMEOUT.to_owned()) };
                 if !run.plan.iter().any(|other| other.after.contains(&led)) {
-                    return Ok(Some(refuse(format!("`{}` was not answered in time", step.name))));
+                    return Ok(Some(refuse(format!("`{}` timed out", step.name))));
                 }
                 end(run, step, Reply::to(TIMEOUT));
                 return Ok(None);
@@ -473,7 +465,7 @@ impl Engine {
         }
     }
 
-    /// Does a `do` step, or sets any other going; tells why if it failed.
+    /// Runs a `do` step, or starts any other kind. Returns the error if it failed.
     async fn begin(
         self: &Arc<Self>,
         run_id: &str,
@@ -504,12 +496,15 @@ impl Engine {
             }
             Kind::Wait { .. } => {
                 let Some(place) = awaited(run, step) else {
-                    return Ok(Some(refuse(format!("there is no text for `{}` to wait by", step.name))));
+                    return Ok(Some(refuse(format!("the reference for `{}` is not a text", step.name))));
                 };
                 match claim(&mut *tx.lock().await, &place, run_id, run, step).await? {
                     Claim::Taken => {
-                        // What comes about it would be taken for the wrong run's.
-                        return Ok(Some(refuse(format!("another run has what `{}` waits by", step.name))));
+                        // A signal for this reference would be delivered to the wrong run.
+                        return Ok(Some(refuse(format!(
+                            "another run already waits for the reference of `{}`",
+                            step.name
+                        ))));
                     }
                     Claim::Told(told) => return Ok(finish(run, step, told_reply(&told)).err()),
                     Claim::Mine => {}
@@ -520,8 +515,7 @@ impl Engine {
         Ok(None)
     }
 
-    /// Undoes one step after another, the last first; a call once those under
-    /// way have answered.
+    /// Undoes the steps in reverse order. Calls are undone after running ones have finished.
     async fn undo(
         self: &Arc<Self>,
         run_id: &str,
@@ -538,7 +532,7 @@ impl Engine {
                     close(&mut *tx.lock().await, run_id, run, step).await?;
                     set(run, step, StepRun { state: StepState::Skipped, ..StepRun::default() });
                 }
-                // What it would have waited for may come all the same.
+                // The signal may still arrive.
                 StepState::Todo => {
                     if let Some(place) = awaited(run, step) {
                         let mut tx = tx.lock().await;
@@ -548,7 +542,7 @@ impl Engine {
                         set(run, step, StepRun { state: StepState::Skipped, ..StepRun::default() });
                     }
                 }
-                // It may have been done: nothing before it is undone until that is known.
+                // The call may have succeeded. Earlier steps are not undone until that is known.
                 StepState::Running | StepState::Undoing if overdue => {
                     if self.overdue(run_id, run, step, now, after).is_ok() {
                         return Ok(());
@@ -590,8 +584,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Has the call of `step` made once the run is committed, after `wait_ms`.
-    #[expect(clippy::too_many_arguments, reason = "a call is just this many things")]
+    /// Schedules the call of `step` for after the commit, with a delay of `wait_ms`.
+    #[expect(clippy::too_many_arguments, reason = "a call needs all of these")]
     fn launch(
         &self,
         run_id: &str,
@@ -628,7 +622,7 @@ impl Engine {
         });
     }
 
-    /// Goes on with a call whose time is up: it was left to be made, or cut short.
+    /// Continues a call whose lease expired: it was left for another process, or interrupted.
     fn overdue(&self, run_id: &str, run: &mut Run, step: &Step, now: i64, after: &mut After) -> Result<(), Error> {
         match run.steps.get(&step.name) {
             Some(StepRun { left: true, attempt, .. }) => {
@@ -639,7 +633,7 @@ impl Engine {
         }
     }
 
-    /// Has the call of `step` made again, or tells that it was tried enough.
+    /// Retries the call of `step`, or returns an error if no retries are left.
     pub(crate) fn again(
         &self,
         run_id: &str,
@@ -660,8 +654,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs the handler of `step`; one that panics has failed.
-    #[expect(clippy::too_many_arguments, reason = "a handler is called with just this many things")]
+    /// Runs the handler of `step`. A panic counts as a failure.
+    #[expect(clippy::too_many_arguments, reason = "a handler needs all of these")]
     pub(crate) async fn handle(
         self: &Arc<Self>,
         run_id: &str,
@@ -703,8 +697,8 @@ impl Engine {
     }
 }
 
-/// Turns away what was worked out while the store failed: the run is not to
-/// fail of it, but to be taken up again.
+/// Returns an error if the store failed: the run must not fail because of that, but be
+/// picked up again.
 async fn sound(tx: &Arc<Mutex<Tx>>) -> Fallible<()> {
     if tx.lock().await.broken {
         return Err(Fault::new(503, "try again in a moment"));
@@ -712,7 +706,7 @@ async fn sound(tx: &Arc<Mutex<Tx>>) -> Fallible<()> {
     Ok(())
 }
 
-/// Waits a little after losing a race, longer the more were lost.
+/// Waits after a lost race, longer after each one.
 pub(crate) async fn lost(race: u32) {
     RACES_LOST.inc();
     let most = 1_u64 << race.min(6);
@@ -721,11 +715,11 @@ pub(crate) async fn lost(race: u32) {
     tokio::time::sleep(Duration::from_micros(200 * (u64::from(byte[0]) % most + 1))).await;
 }
 
-/// An id later ones sort after: the time, then chance.
+/// A sortable id: the time, followed by random bits.
 pub(crate) fn new_id(now: i64) -> String {
     let mut chance = [0_u8; 8];
-    // Without chance there are no tokens either: the process does not go on.
-    getrandom::fill(&mut chance).expect("the system gives randomness");
+    // Without random numbers no secure tokens can be created, so the process stops.
+    getrandom::fill(&mut chance).expect("the system provides random numbers");
     format!("{now:011x}{:016x}", u64::from_be_bytes(chance))
 }
 
@@ -738,9 +732,7 @@ pub(crate) async fn load(tx: &mut Tx, run_id: &str) -> Fallible<Option<Run>> {
     let Some(body) = tx.get(&Key::new(RUNS, run_id)).await?.body else {
         return Ok(None);
     };
-    serde_json::from_value(body)
-        .map(Some)
-        .map_err(|error| Fault::new(500, format!("run {run_id} does not read: {error}")))
+    serde_json::from_value(body).map(Some).map_err(|error| Fault::new(500, format!("run {run_id} is invalid: {error}")))
 }
 
 /// Whether `launch` is still the call the run waits for.
@@ -755,7 +747,7 @@ mod tests {
     use crate::store::{Batch, Doc, Memory};
 
     #[tokio::test]
-    async fn a_run_that_cannot_go_on_does_not_stand_in_the_way() {
+    async fn failing_runs_do_not_block_others() {
         let app = App::new("name: a\nroles: [customer]\nrecords: {}\nflows: {}");
         let engine = Engine::new(app, Arc::new(Memory::default())).unwrap();
         let odd = Doc { version: 1, body: Some(json!("not a run")), due_at: Some(1), ..Doc::default() };
