@@ -69,9 +69,9 @@ const SHORTEST_KEY: usize = 32;
 
 type Outcome<T> = Result<T, String>;
 
-/// Runs the app according to its arguments. `check` prints the problems of `app.yaml`, `types
-/// [file]` and `openapi [file]` write the client types and the API document, and no argument starts
-/// the server. `answer` serves requests but leaves calls and timers to another process running
+/// Runs the app according to its arguments. With `serve` or no argument it starts the server.
+/// `check` prints the problems of `app.yaml`. `types [file]` and `openapi [file]` write the client
+/// types and the API document. `answer` serves requests but leaves calls and timers to another process running
 /// `serve`, for platforms that stop this one between requests.
 pub fn main(app: App) -> ExitCode {
     main_with(app, |_| Router::new())

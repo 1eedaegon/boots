@@ -39,7 +39,8 @@ pub(super) const HOUR_MS: i64 = 3_600_000;
 const RESET_MS: i64 = HOUR_MS;
 /// Validity of a confirmation link.
 const CONFIRM_MS: i64 = DAY_MS;
-/// The maximum number of letters of a kind per address and hour. Each link is valid that long.
+/// The maximum number of letters of a kind per address and hour. Every link is valid for
+/// at least an hour.
 const MOST_AN_HOUR: u64 = 3;
 
 /// A letter to be sent.

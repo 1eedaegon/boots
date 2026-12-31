@@ -53,7 +53,7 @@ and the new version changes it too, nothing is written; `--force` replaces it an
   `pg_dumpall`: PostgreSQL cannot read the data directory of another major version.
 - Desktop and mobile: set the server's address in `apps/client/web/.env.native`, then `boots build --component desktop --release`.
 
-If the result of a step is unknown and cannot be recovered automatically, the engine records the event `run.stuck`. Check
+If an undo fails, or it is unknown whether a step took effect, the engine records the event `run.stuck`. Check
 `/api/events` for it, or start a flow `on: run.stuck`.
 
 `/health` returns 200 while the server runs. `/ready` returns 503 while the database is unreachable. Use `/health` for liveness probes

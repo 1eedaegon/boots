@@ -278,7 +278,8 @@ With `orgs` and `APP_URL`, the managers of an organization can configure its own
   in with this provider can set it: sign in with the provider, give the new account that grade, then enforce. An `admin`
   still has access and can remove the provider with `DELETE`. Existing API keys of members stay valid: revoke those you do not want.
 - Changing the secret ends the sessions of the provider and requires `enforced: false`: sign in again, then enforce again. API
-  keys and invitations created by accounts of the provider stay valid until the provider is removed.
+  keys and invitations created by accounts of the provider stay valid until the provider is removed or its issuer or client id
+  changes.
 - A removed member who still has access at the provider can join again. Remove that access first.
 - The provider must be on the public internet, unless `APP_URL` is `http://localhost`. The secret is stored encrypted with
   `APP_TOKEN_KEY`; if that key changes, enter the secret again.
@@ -291,7 +292,7 @@ keys for the organization with `POST /api/orgs/{org}/api-keys {"name", "grade", 
 keys, `DELETE .../{id}` revokes one. UI: `<Keys grades={["owner", "member"]} />` from `./Keys`, without `grades` if there are no `orgs`.
 
 - A key can access records, flows and the runs it started. Accounts, passwords, members, keys, tasks and answering an `ask`
-  return 403. Admins cannot create keys.
+  return 403. No key has admin rights: without `orgs`, admins cannot create keys.
 - A key stops working when it is revoked or expires, or when its creator leaves the organization, loses the first grade,
   is blocked or gets another role. It stays invalid if that is reverted; create a new one. Runs it already started continue.
 - Changing the password does not revoke keys, except for the first reset by mail of an unconfirmed address (see "Accounts"). If an

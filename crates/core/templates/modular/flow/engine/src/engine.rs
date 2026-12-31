@@ -207,7 +207,7 @@ impl Engine {
             return Err(Fault::new(400, NO_ORG));
         }
         let run_id = new_id(self.now());
-        // A key is scoped to the organization and the API key it was sent with.
+        // An idempotency key is scoped to the caller (account or API key) and the organization.
         let whose = caller.org().map_or_else(|| caller.who(), |org| format!("{}:{org}", caller.who()));
         for race in 0..RACES {
             let mut tx = self.tx();

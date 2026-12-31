@@ -12,7 +12,8 @@ use crate::spec::{Kind, STARTER, Step, TIMEOUT};
 use crate::store::{Key, StoreError};
 use crate::tx::{Author, Tx};
 
-/// Marks `step` as failed with an unknown result that a person must check, and records `run.stuck`.
+/// Marks `step` as failed and records `run.stuck`, because its undo failed or its result is unknown.
+/// A person must check it.
 pub(crate) fn stuck(run_id: &str, run: &mut Run, step: &Step, tx: &mut Tx) {
     let (flow, org) = (&run.flow, run.org());
     tracing::error!(run = run_id, flow, step = step.name, org, "needs a person to look at it");

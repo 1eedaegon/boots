@@ -655,7 +655,8 @@ fn check_steps(
 }
 
 impl Step {
-    /// Whether `outcome` is possible. A timeout requires a waiting step.
+    /// Whether a signal, an answer or a handler can give `outcome`. `timeout` is not accepted: it
+    /// only results from expiry.
     pub fn takes(&self, outcome: Option<&str>) -> bool {
         outcome.map_or(self.then.is_empty(), |outcome| self.then.iter().any(|one| one == outcome))
     }

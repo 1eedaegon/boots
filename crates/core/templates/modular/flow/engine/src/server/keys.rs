@@ -139,7 +139,9 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
             (Some(_), Some(grade)) => api.known_grade(&grade).map(|()| grade)?,
             (Some(_), None) => return Err(Fault::new(400, "`grade` is required")),
             (None, Some(_)) => return Err(Fault::new(400, "a key has the role of its creator; leave out `grade`")),
-            (None, None) if caller.is_admin() => return Err(Fault::new(403, "an admin cannot create API keys")),
+            (None, None) if caller.is_admin() => {
+                return Err(Fault::new(403, "an admin cannot create a key for their own account"));
+            }
             (None, None) => caller.role.clone(),
         };
         if days.is_some_and(|days| !(1..=MOST_DAYS).contains(&days)) {

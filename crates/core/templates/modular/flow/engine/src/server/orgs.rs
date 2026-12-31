@@ -160,8 +160,8 @@ impl Api {
         caller.within(tx, Some(org)).await?.member.ok_or_else(no_org)
     }
 
-    /// Rejects callers that do not manage the organization. Returns the `manages` value of the
-    /// others.
+    /// Rejects callers that do not manage the organization. Otherwise returns the caller's
+    /// `manages` value.
     pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Since> {
         caller.still_signed_in(tx).await?;
         self.member_of(tx, caller, org).await?;

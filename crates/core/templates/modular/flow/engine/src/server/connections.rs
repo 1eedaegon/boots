@@ -219,7 +219,10 @@ pub(super) async fn connect(State(api): Shared, headers: HeaderMap, given: Given
         let secret = secret.ok_or_else(|| Fault::new(400, "`client_secret` is required for a new provider"))?;
         if new.enforced && caller.via.as_ref().is_none_or(|via| via.connection != id) {
             // Otherwise all members could be locked out.
-            return Err(Fault::new(409, "sign in with the current provider before enforcing it"));
+            return Err(Fault::new(
+                409,
+                "save the provider with `enforced: false` and sign in with it before enforcing it",
+            ));
         }
         let (issuer, client) = (new.issuer.clone(), new.client_id.clone());
         let (grade, enforced) = (new.grade.clone(), new.enforced);

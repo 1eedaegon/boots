@@ -7,7 +7,7 @@
 //!    or changed.
 //!
 //! A sign-in that someone else started or completed therefore has no effect. It works the same for
-//! desktop and mobile apps, which use a separate browser. No state is stored on the server during
+//! desktop and mobile apps, which use a separate browser. Nothing is written to the store during
 //! the flow.
 
 use std::collections::HashMap;
@@ -133,7 +133,7 @@ impl SignIns {
         used.insert(id.to_owned(), until).is_none()
     }
 
-    /// Whether the app has its own provider, which can confirm an address.
+    /// Whether the app offers a provider for all users, which can confirm an address.
     pub fn offers(&self) -> bool {
         !self.offered.is_empty()
     }

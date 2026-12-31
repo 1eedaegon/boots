@@ -320,7 +320,7 @@ impl Answer {
         self.body["state"].as_str().unwrap_or("not a run")
     }
 
-    /// The id of the record that the run created.
+    /// The id the run is about: `{id}` of the route, the record of the event, or a new id.
     pub fn about(&self) -> &str {
         self.body["about"].as_str().unwrap_or_default()
     }

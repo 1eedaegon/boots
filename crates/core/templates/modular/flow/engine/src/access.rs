@@ -192,7 +192,8 @@ pub(crate) async fn manages(tx: &mut Tx, top: &str, org: &str, account: &str) ->
         return Ok(None);
     }
     if let Some(provider) = found["provider"].as_str() {
-        // Accounts of a provider lose this when the organization removes the provider.
+        // Accounts of a provider lose this when the organization removes the provider or changes
+        // its issuer or client id.
         let connection = tx.get(&Key::new(CONNECTIONS, org)).await?.body.unwrap_or_default();
         if connection["origin"] != provider {
             return Ok(None);

@@ -39,8 +39,8 @@ const LONGEST_KEY: usize = 200;
 /// is checked again.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
-/// The routes of runs. A run has an organization, so `x-org` is not required. An organization in
-/// the path must match.
+/// The routes of runs. A run records its organization, if any, so `x-org` is not required. An
+/// organization in the path must match.
 pub(super) fn routes(routes: Routes, orgs: bool) -> Routes {
     routes
         .add_for(orgs, "GET", "/tasks", tasks)

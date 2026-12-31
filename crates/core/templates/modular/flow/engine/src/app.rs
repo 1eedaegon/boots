@@ -81,7 +81,7 @@ impl WebhookEvent {
     }
 }
 
-/// The result of reading a webhook.
+/// The result of reading a webhook. A hook that returns both types converts them with `.into()`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     Signal(Signal),
