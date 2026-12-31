@@ -17,9 +17,9 @@ use std::process::Command;
 /// The major versions of PostgreSQL that the engine is tested with.
 pub const POSTGRES_VERSIONS: RangeInclusive<u8> = 15..=19;
 pub(super) const POSTGRES_DEFAULT: u8 = 18;
-/// The first version whose image keeps its data in a folder for each version.
+/// The first version whose image stores its data in a directory per version.
 const POSTGRES_WITH_VERSIONED_DATA: u8 = 18;
-/// What Supabase runs, and the newest that RDS has.
+/// The version of Supabase, and the latest version on RDS.
 const POSTGRES_ON_SUPABASE: u8 = 17;
 const POSTGRES_NEWEST_ON_RDS: u8 = 18;
 
@@ -46,17 +46,17 @@ impl Backend {
         Self::Cloudflare,
     ];
 
-    /// Whether it runs an image from a registry.
+    /// Whether it needs an image from a registry.
     fn takes_image(self) -> bool {
         matches!(self, Self::Helm | Self::Kustomize | Self::Aws)
     }
 
-    /// Whether it is one provider's own, with files that only who chose it has.
+    /// Whether it belongs to a provider and has its own files in the workspace.
     fn is_stack(self) -> bool {
         matches!(self, Self::Aws | Self::Vercel | Self::Cloudflare)
     }
 
-    /// The version of PostgreSQL an app gets here unless another is chosen.
+    /// The default PostgreSQL version for this target.
     pub(super) fn usual_postgres(self) -> u8 {
         match self {
             Self::Vercel => POSTGRES_ON_SUPABASE,
@@ -64,12 +64,12 @@ impl Backend {
         }
     }
 
-    /// Whether an app such as `config` can run here.
+    /// Whether an app with this `config` can run on this target.
     pub(super) fn check(self, config: &Workspace) -> Result<()> {
         ensure!(config.api, "Deploying requires the API component");
         ensure!(
             config.flow || !self.is_stack(),
-            "aws, vercel and cloudflare are for a flow server, such as `boots app` makes"
+            "aws, vercel and cloudflare require a flow server, as created by `boots app`"
         );
         ensure!(
             config.web.is_some() || !matches!(self, Self::Vercel | Self::Cloudflare),
@@ -78,7 +78,7 @@ impl Backend {
         ensure!(
             self != Self::Aws
                 || config.postgres.unwrap_or(POSTGRES_DEFAULT) <= POSTGRES_NEWEST_ON_RDS,
-            "The newest PostgreSQL that Amazon RDS has is {POSTGRES_NEWEST_ON_RDS}"
+            "Amazon RDS supports PostgreSQL up to {POSTGRES_NEWEST_ON_RDS}"
         );
         Ok(())
     }
@@ -95,7 +95,7 @@ pub struct Deployment {
 }
 
 const IMAGE_PLACEHOLDER: &str = "boots-api-placeholder";
-/// The longest name of a Helm release, and what fits in the names made of it elsewhere.
+/// The maximum length of a Helm release name, which also fits the other targets.
 const LONGEST_RELEASE: usize = 53;
 
 impl Deployment {
@@ -125,7 +125,7 @@ impl Deployment {
         );
         ensure!(
             self.backend == Backend::Aws || self.region.is_none(),
-            "--region applies to AWS; vercel.json and wrangler.jsonc say where the others run"
+            "--region applies to AWS; for the others, set it in vercel.json or wrangler.jsonc"
         );
         ensure!(
             (self.backend == Backend::Systemd) == self.binary.is_some(),
@@ -156,7 +156,7 @@ pub fn deploy(root: &Path, config: &Workspace, request: &Deployment) -> Result<(
     }
 }
 
-/// `project` as the name of a release, a stack or a Worker.
+/// Converts `project` into a name for a release, a stack or a Worker.
 pub(super) fn resource_name(project: &str) -> String {
     if project.len() <= LONGEST_RELEASE {
         return project.to_owned();
@@ -189,13 +189,13 @@ fn files(backend: Backend) -> &'static [&'static str] {
     }
 }
 
-/// Where a template goes in the workspace.
+/// The path of a template in the workspace.
 fn place(file: &str) -> PathBuf {
     match file {
-        // Vercel looks for it at the root, and builds from there.
+        // Vercel expects it in the root directory and builds from there.
         "vercel/vercel.json" => "vercel.json".into(),
         "vercel/vercelignore" => ".vercelignore".into(),
-        // The web build copies it next to the pages, where Cloudflare looks for it.
+        // The web build copies it to the pages, where Cloudflare expects it.
         "cloudflare/headers" => "apps/client/web/public/_headers".into(),
         _ => Path::new("deploy").join(file),
     }
@@ -257,8 +257,8 @@ fn invoke(root: &Path, request: &Deployment, tool: &str, args: &[&str]) -> Resul
     }
 }
 
-/// Where the image of this version keeps its data. A volume anywhere else is
-/// gone with the container.
+/// The data directory of the image of this version. Data in other places is lost with the
+/// container.
 fn postgres_data(version: u8) -> &'static str {
     if version < POSTGRES_WITH_VERSIONED_DATA {
         "/var/lib/postgresql/data"
@@ -267,7 +267,7 @@ fn postgres_data(version: u8) -> &'static str {
     }
 }
 
-/// The major version of the PostgreSQL image that a Compose file runs, if any.
+/// The major version of the PostgreSQL image in a Compose file, if any.
 fn postgres_run_by(compose: &str) -> Option<u8> {
     let tag = compose
         .lines()
@@ -276,7 +276,7 @@ fn postgres_run_by(compose: &str) -> Option<u8> {
     tag[..digits].parse().ok()
 }
 
-/// Whether a volume is where versions on the other side of 18 keep their data.
+/// Whether a volume uses the data path of versions on the other side of 18.
 fn mounts_beside_data(compose: &str, version: u8) -> bool {
     let other = if version < POSTGRES_WITH_VERSIONED_DATA {
         POSTGRES_WITH_VERSIONED_DATA
@@ -317,12 +317,13 @@ fn compose(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> 
     )
 }
 
-/// What npm runs without having it installed.
+/// Runs a package with npx.
 fn npx() -> &'static str {
     if cfg!(windows) { "npx.cmd" } else { "npx" }
 }
 
-/// Brings the stack to what `deploy/aws/stack.yaml` says, with the image given, and tells its address.
+/// Creates or updates the stack in `deploy/aws/stack.yaml` with the given image and prints its
+/// address.
 fn aws(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
     let image = format!(
         "Image={}",
@@ -357,7 +358,7 @@ fn aws(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
     invoke(root, request, "aws", &[&tell[..], &region].concat())
 }
 
-/// Sends the workspace to Vercel, which builds the web app and the image itself.
+/// Uploads the workspace to Vercel, which builds the web app and the image.
 fn vercel(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
     let version = config.postgres.unwrap_or(POSTGRES_DEFAULT);
     if version != POSTGRES_ON_SUPABASE {
@@ -373,7 +374,8 @@ fn vercel(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
     )
 }
 
-/// Builds the web app here and sends it with the Worker and the image, which wrangler builds with Docker.
+/// Builds the web app locally and deploys it with the Worker and the image, which wrangler builds
+/// with Docker.
 fn cloudflare(root: &Path, config: &Workspace, request: &Deployment) -> Result<()> {
     if !request.dry_run {
         npm_install(root)?;
@@ -560,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn long_names_fit_where_they_go_and_stay_distinct() {
+    fn long_names_are_shortened_and_stay_distinct() {
         let (one, other) = ("a".repeat(63) + "b", "a".repeat(63) + "c");
         assert_eq!(resource_name("short"), "short");
         assert_eq!(resource_name(&one).len(), LONGEST_RELEASE);
@@ -568,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_beside_the_data_is_noticed() {
+    fn volumes_with_a_wrong_data_path_are_detected() {
         let compose = |mount: &str| format!("    volumes:\n      - \"db:{mount}\"\n");
         let (old, new) = ("/var/lib/postgresql/data", "/var/lib/postgresql");
         for (mount, version, beside) in [
@@ -590,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn the_postgres_of_a_compose_file_is_known_by_its_tag() {
+    fn postgres_version_is_read_from_the_compose_file() {
         for (image, version) in [
             ("postgres:18", Some(18)),
             ("postgres:17.2-alpine", Some(17)),

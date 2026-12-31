@@ -1,5 +1,4 @@
-//! What is asked of a provider of OpenID Connect: where it signs people in, the
-//! token for a code, and the keys that show that the token is its own.
+//! Requests to an OpenID Connect provider: its configuration, tokens, and signing keys.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -20,28 +19,28 @@ use url::form_urlencoded::{Serializer, byte_serialize};
 
 const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 const LARGEST_ANSWER: usize = 512 * 1024;
-/// The same for a provider that a user named.
+/// The same for providers configured by users.
 const LARGEST_OF_USERS: usize = 64 * 1024;
-/// How long what a provider says of itself is kept.
+/// How long the configuration of a provider is cached.
 const KEPT: Duration = Duration::from_secs(3600);
 const ASKED_AGAIN: Duration = Duration::from_secs(60);
-/// How many providers are kept at once.
+/// The maximum number of cached providers.
 const MOST_KEPT: usize = 500;
-/// How long it still serves if the provider does not answer.
+/// How long an expired configuration is used while the provider does not respond.
 const KEPT_AT_MOST: Duration = Duration::from_secs(24 * 3600);
-/// How long a provider that did not answer is not asked again what it says of itself.
+/// How long to wait before requesting the configuration again after a failure.
 const LEFT_ALONE: Duration = Duration::from_secs(10);
-/// How many requests go to providers at once and to one of them, and how long others wait for
-/// their turn. So one that does not answer does not hold up the rest.
+/// Limits on concurrent requests, in total and per provider, and how long others wait. A provider
+/// that does not respond does not block the others.
 const MOST_AT_ONCE: usize = 256;
 const MOST_TO_ONE: usize = 32;
-/// The same for a provider that a user named.
+/// The same for providers configured by users.
 const MOST_TO_ONE_OF_USERS: usize = 4;
 const MOST_KEYS: usize = 100;
 const WAITS: Duration = Duration::from_secs(5);
 const LONGEST_SUBJECT: usize = 255;
 
-/// Why it did not work, for the log.
+/// The error, for the log.
 type Outcome<T> = Result<T, String>;
 
 /// This app as a client of a provider.
@@ -52,21 +51,21 @@ pub(super) struct Provider {
     pub secret: String,
 }
 
-/// One sign-in: what is sent with it and has to come back.
+/// The values of one sign-in that are sent to the provider and must come back.
 pub(super) struct Asked<'a> {
-    /// Where the provider sends people back to.
+    /// The redirect URI.
     pub back: &'a str,
     pub nonce: &'a str,
     pub verifier: &'a str,
 }
 
-/// Who signed in, as the provider says.
+/// The user reported by the provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Identity {
     pub issuer: String,
     pub subject: String,
     pub email: Option<String>,
-    /// Whether the provider says that the email is theirs.
+    /// Whether the provider reports the email as verified.
     pub verified: bool,
 }
 
@@ -80,25 +79,25 @@ struct Discovery {
     token_endpoint_auth_methods_supported: Vec<String>,
 }
 
-/// What is kept of what it says.
+/// The cached part of the configuration.
 struct Known {
-    /// The page to sign in at, and where a code is traded.
+    /// The authorization and token endpoints.
     page: Url,
     token: Url,
-    /// Whether it takes the secret in the form.
+    /// Whether it expects the secret in the form body.
     in_form: bool,
     keys: JwkSet,
     since: Instant,
 }
 
-/// What is known of a provider, and when and why it could not be asked last.
+/// The configuration of a provider, and its last error.
 #[derive(Default)]
 struct Kept {
     known: Option<Arc<Known>>,
     failed: Option<(Instant, String)>,
 }
 
-/// A provider, and how many ask it at the moment.
+/// A provider and its number of active requests.
 struct Place {
     kept: Turn<Kept>,
     asking: Semaphore,
@@ -127,20 +126,19 @@ pub(super) struct Oidc {
     http: reqwest::Client,
     known: Mutex<HashMap<String, Arc<Place>>>,
     asking: Semaphore,
-    /// How soon its keys are asked for again if a token names one that is not known.
+    /// The minimum time between key requests caused by unknown key names.
     pub again: Duration,
-    /// Whether users say which providers there are. Then none is asked that only this
-    /// server can reach.
+    /// Whether users can configure providers. Then internal addresses are blocked.
     guarded: bool,
 }
 
 impl Oidc {
-    /// For the providers that the app names.
+    /// For providers configured by the app.
     pub fn new() -> Outcome<Self> {
         Self::asking(false)
     }
 
-    /// For those that users name.
+    /// For providers configured by users.
     pub fn guarded() -> Outcome<Self> {
         Self::asking(true)
     }
@@ -148,29 +146,29 @@ impl Oidc {
     fn asking(guarded: bool) -> Outcome<Self> {
         let mut http = reqwest::Client::builder().timeout(ANSWERS_WITHIN).redirect(Policy::none());
         if guarded {
-            // A proxy would look the names up itself.
+            // A proxy would resolve the names itself and bypass the check.
             http = http.no_proxy().dns_resolver(Arc::new(Public));
         }
         let http = http.build().map_err(|error| error.to_string())?;
         Ok(Self { http, known: Mutex::default(), asking: Semaphore::new(MOST_AT_ONCE), again: ASKED_AGAIN, guarded })
     }
 
-    /// Whether there is a provider at `issuer`.
+    /// Checks that there is a provider at `issuer`.
     pub async fn is_there(&self, issuer: &str) -> Outcome<()> {
         self.known(issuer, Duration::ZERO).await.map(|_| ())
     }
 
-    /// `address`, if it may be asked.
+    /// Returns `address` if requests to it are allowed.
     fn place(&self, address: &str) -> Outcome<Url> {
         let url = sound_url(address)?;
         let own = match url.host() {
-            // Other names are looked at when they are looked up.
+            // Other names are checked when they are resolved.
             Some(Host::Domain(_)) => url.scheme() != "https",
             Some(Host::Ipv4(ip)) => !is_public(ip.into()),
             Some(Host::Ipv6(ip)) => !is_public(ip.into()),
             None => true,
         };
-        if self.guarded && own { Err(format!("`{address}` is not an address on the internet")) } else { Ok(url) }
+        if self.guarded && own { Err(format!("`{address}` is not a public address")) } else { Ok(url) }
     }
 
     /// The page of the provider to sign in at.
@@ -189,7 +187,7 @@ impl Oidc {
         Ok(page.into())
     }
 
-    /// Who signed in, for the `code` that the provider sent them back with.
+    /// The user for the `code` from the redirect.
     pub async fn identity(&self, provider: &Provider, code: &str, asked: &Asked<'_>) -> Outcome<Identity> {
         let known = self.known(&provider.issuer, KEPT).await?;
         let mut fields = vec![
@@ -214,32 +212,31 @@ impl Oidc {
         self.shown_by(provider, &tokens.id_token, asked.nonce).await
     }
 
-    /// Who `token` is about, if the provider signed it for this app and this sign-in.
+    /// The user in `token`, if the provider signed it for this app and this sign-in.
     async fn shown_by(&self, provider: &Provider, token: &str, nonce: &str) -> Outcome<Identity> {
-        let header = decode_header(token).map_err(|error| format!("the token does not read: {error}"))?;
+        let header = decode_header(token).map_err(|error| format!("the token is invalid: {error}"))?;
         let mut known = self.known(&provider.issuer, KEPT).await?;
         if key_of(&known.keys, header.kid.as_deref()).is_none() {
             known = self.known(&provider.issuer, self.again).await?;
         }
-        let key =
-            key_of(&known.keys, header.kid.as_deref()).ok_or("the token is signed with a key it does not name")?;
-        let key = DecodingKey::from_jwk(key).map_err(|error| format!("the key does not read: {error}"))?;
+        let key = key_of(&known.keys, header.kid.as_deref()).ok_or("the token was signed with an unknown key")?;
+        let key = DecodingKey::from_jwk(key).map_err(|error| format!("the key is invalid: {error}"))?;
         let claims = claims(token, header.alg, &key, provider)?;
         if claims.nonce.as_deref() != Some(nonce) {
-            return Err("the token is of another sign-in".to_owned());
+            return Err("the token belongs to another sign-in".to_owned());
         }
         if claims.sub.is_empty() || claims.sub.len() > LONGEST_SUBJECT {
-            return Err("the token names nobody".to_owned());
+            return Err("the token has no subject".to_owned());
         }
-        // Some providers write it as text.
+        // Some providers send it as a string.
         let verified = claims.email_verified == Value::Bool(true) || claims.email_verified == "true";
         Ok(Identity { issuer: provider.issuer.clone(), subject: claims.sub, email: claims.email, verified })
     }
 
-    /// What the provider says of itself, no older than `most`.
+    /// The configuration of the provider, no older than `most`.
     async fn known(&self, issuer: &str, most: Duration) -> Outcome<Arc<Known>> {
         let place = self.place_of(issuer);
-        // One asks, and the others wait for what it learns.
+        // One task sends the request, and the others wait for its result.
         let mut kept = place.kept.lock().await;
         if let Some(known) = kept.known.as_ref().filter(|known| known.since.elapsed() < most) {
             return Ok(Arc::clone(known));
@@ -248,7 +245,8 @@ impl Oidc {
         let asked = match failed {
             Some(why) => Err(why),
             None => {
-                // Not having had a turn says nothing of the provider, so it is not remembered.
+                // A timeout while waiting for a slot is not a failure of the provider, so it is not
+                // cached.
                 let _turn = self.turn(&place).await?;
                 self.asked(issuer).await.inspect_err(|why| kept.failed = Some((Instant::now(), why.clone())))
             }
@@ -270,8 +268,8 @@ impl Oidc {
         Arc::clone(all.entry(issuer.to_owned()).or_insert_with(new))
     }
 
-    /// Waits until this provider may be asked. Those of one come first, so that a provider that
-    /// does not answer takes no more than its part of all.
+    /// Waits for a slot. The limit per provider is checked first, so that a slow provider only uses
+    /// its own share.
     async fn turn<'a>(&'a self, place: &'a Place) -> Outcome<(SemaphorePermit<'a>, SemaphorePermit<'a>)> {
         let both = async { Ok((place.asking.acquire().await?, self.asking.acquire().await?)) };
         let turn = tokio::time::timeout(WAITS, both).await.map_err(|_| "too many are signing in")?;
@@ -282,10 +280,10 @@ impl Oidc {
         let place = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let discovery: Discovery = self.answer(self.http.get(self.place(&place)?)).await?;
         if discovery.issuer != issuer {
-            return Err(format!("{issuer:?} says that it is another issuer"));
+            return Err(format!("{issuer:?} reports another issuer"));
         }
         let (page, token) = (self.place(&discovery.authorization_endpoint)?, self.place(&discovery.token_endpoint)?);
-        // Without a list, a provider takes the header.
+        // If the provider does not list its methods, the header is the default.
         let in_form = discovery.token_endpoint_auth_methods_supported.iter().any(|way| way == "client_secret_post");
         let keys: JwkSet = self.answer(self.http.get(self.place(&discovery.jwks_uri)?)).await?;
         if keys.keys.len() > MOST_KEYS {
@@ -295,8 +293,8 @@ impl Oidc {
     }
 
     async fn answer<T: DeserializeOwned>(&self, request: RequestBuilder) -> Outcome<T> {
-        // Without the address, which the error would hold.
-        let told = |error: reqwest::Error| format!("the provider does not answer: {}", error.without_url());
+        // Without the URL, which the error would contain.
+        let told = |error: reqwest::Error| format!("the provider is not reachable: {}", error.without_url());
         let mut response = request.header("accept", "application/json").send().await.map_err(told)?;
         let status = response.status();
         let largest = if self.guarded { LARGEST_OF_USERS } else { LARGEST_ANSWER };
@@ -304,19 +302,19 @@ impl Oidc {
         while let Some(chunk) = response.chunk().await.map_err(told)? {
             body.extend_from_slice(&chunk);
             if body.len() > largest {
-                return Err("the provider answers too much".to_owned());
+                return Err("the response of the provider is too large".to_owned());
             }
         }
         if !status.is_success() {
             let said: Value = serde_json::from_slice(&body).unwrap_or_default();
             let error: String = said["error"].as_str().unwrap_or_default().chars().take(100).collect();
-            return Err(format!("the provider answered {status} {error:?}"));
+            return Err(format!("the provider returned {status} {error:?}"));
         }
-        serde_json::from_slice(&body).map_err(|error| format!("the answer of the provider does not read: {error}"))
+        serde_json::from_slice(&body).map_err(|error| format!("the response of the provider is invalid: {error}"))
     }
 }
 
-/// The key called `kid`; without a name, the only one there is.
+/// The key named `kid`. Without a name, the only key.
 fn key_of<'a>(keys: &'a JwkSet, kid: Option<&str>) -> Option<&'a jsonwebtoken::jwk::Jwk> {
     match kid {
         Some(kid) => keys.find(kid),
@@ -325,7 +323,7 @@ fn key_of<'a>(keys: &'a JwkSet, kid: Option<&str>) -> Option<&'a jsonwebtoken::j
 }
 
 fn claims(token: &str, algorithm: Algorithm, key: &DecodingKey, provider: &Provider) -> Outcome<Claims> {
-    // A key that anyone can read must not be taken for a shared secret.
+    // A public key must never be used as a shared secret.
     if algorithm.family() == AlgorithmFamily::Hmac {
         return Err("the token is not signed with a key pair".to_owned());
     }
@@ -334,7 +332,7 @@ fn claims(token: &str, algorithm: Algorithm, key: &DecodingKey, provider: &Provi
     asks.set_issuer(&[&provider.issuer]);
     asks.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     asks.validate_nbf = true;
-    let claims = decode::<Claims>(token, key, &asks).map_err(|error| format!("the token does not hold: {error}"))?;
+    let claims = decode::<Claims>(token, key, &asks).map_err(|error| format!("the token is not valid: {error}"))?;
     let claims = claims.claims;
     let of_many = claims.aud.as_array().is_some_and(|all| all.len() > 1);
     let other = claims.azp.as_ref().is_some_and(|azp| *azp != provider.id);
@@ -344,8 +342,8 @@ fn claims(token: &str, algorithm: Algorithm, key: &DecodingKey, provider: &Provi
     Ok(claims)
 }
 
-/// Looks names up, and leaves out the addresses that are not on the internet, so that a
-/// name cannot lead to what only this server can reach.
+/// Resolves names and removes addresses that are not public, so that a name cannot point to an
+/// internal service.
 struct Public;
 
 impl Resolve for Public {
@@ -354,14 +352,14 @@ impl Resolve for Public {
             let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
             let public: Vec<SocketAddr> = found.filter(|address| is_public(address.ip())).collect();
             if public.is_empty() {
-                return Err(format!("`{}` is not on the internet", name.as_str()).into());
+                return Err(format!("`{}` is not a public host", name.as_str()).into());
             }
             Ok(Box::new(public.into_iter()) as Addrs)
         })
     }
 }
 
-/// Whether `ip` is an address that everyone on the internet reaches the same.
+/// Whether `ip` is a public address.
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -381,8 +379,8 @@ fn is_public(ip: IpAddr) -> bool {
             );
             !special
         }
-        // Of these, only 2000::/3 is on the internet. Some of it leads to addresses of
-        // the other kind (Teredo, 6to4) or is for examples.
+        // Only 2000::/3 is public. Parts of it map to other addresses (Teredo, 6to4) or are
+        // reserved for documentation.
         IpAddr::V6(ip) => {
             let [first, second, ..] = ip.segments();
             let special = first == 0x2002 || (first == 0x2001 && (second < 0x0200 || second == 0x0db8));
@@ -391,14 +389,14 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// `address`, if nobody on the way can read or change what is sent there.
+/// Returns `address` if the connection to it is encrypted or local.
 pub(super) fn sound_url(address: &str) -> Outcome<Url> {
     let url = Url::parse(address).map_err(|error| format!("`{address}` is not an address: {error}"))?;
     let here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if url.scheme() == "https" || (url.scheme() == "http" && here) {
         return Ok(url);
     }
-    Err(format!("`{address}` does not begin with https://"))
+    Err(format!("`{address}` does not start with https://"))
 }
 
 #[cfg(test)]
@@ -406,7 +404,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_addresses_on_the_internet_are_public() {
+    fn internal_addresses_are_not_public() {
         for ip in ["8.8.8.8", "1.1.1.1", "100.128.0.1", "172.32.0.1", "192.0.1.1", "2606:4700::1111", "2001:4860::8888"]
         {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
@@ -442,7 +440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn users_cannot_have_this_server_ask_what_only_it_can_reach() {
+    async fn user_providers_cannot_reach_internal_addresses() {
         let oidc = Oidc::guarded().unwrap();
         for own in [
             "https://127.0.0.1",
@@ -455,9 +453,9 @@ mod tests {
             "http://127.0.0.1:1",
         ] {
             let why = oidc.is_there(own).await.unwrap_err();
-            assert!(why.contains("not an address on the internet"), "{own}: {why}");
+            assert!(why.contains("not a public address"), "{own}: {why}");
         }
-        // A name that leads there.
+        // A name that resolves to it.
         assert!(Public.resolve("localhost".parse().unwrap()).await.is_err());
     }
 }

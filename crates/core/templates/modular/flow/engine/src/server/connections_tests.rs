@@ -1,4 +1,4 @@
-//! Organizations with a provider of their own.
+//! Tests for organizations with their own provider.
 
 use axum::http::header;
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ records:
 struct World {
     tester: Tester,
     fake: Fake,
-    /// Who made the organization, signed in with a password.
+    /// The creator of the organization, signed in with a password.
     owner: Client,
 }
 
@@ -38,7 +38,7 @@ impl World {
         format!("/orgs/{}/provider", self.owner.org())
     }
 
-    /// What connects the organization to the provider, with `more`.
+    /// A request body that connects the organization to the provider, with `more`.
     fn new_connection(&self, more: Value) -> Value {
         let mut new =
             json!({"issuer": self.fake.issuer, "client_id": "test", "client_secret": "a secret", "grade": "member"});
@@ -50,7 +50,7 @@ impl World {
         by.send("PUT", &self.at(), self.new_connection(more), None).await
     }
 
-    /// The token and the secret after `asks` signed in at the provider as `claims` say.
+    /// The token and the secret after `asks` signed in at the provider with `claims`.
     async fn back(&self, asks: &Client, claims: Value) -> Value {
         let name = format!("org-{}", self.owner.org());
         let begun = asks.post(&format!("/sso/{name}"), json!({})).await;
@@ -66,14 +66,14 @@ impl World {
         asks.post("/sso", self.back(asks, claims).await).await
     }
 
-    /// Who is let in with `claims`, asking for the organization.
+    /// The client signed in with `claims`, using the organization.
     async fn let_in(&self, asks: &Client, claims: Value) -> Client {
         let signed_in = self.sign_in(asks, claims).await;
         assert_eq!(signed_in.status, 200, "{signed_in:?}");
         asks.with(&signed_in).within(self.owner.org())
     }
 
-    /// The owner, by the provider, which everyone has to use from now on.
+    /// The owner signed in with the provider, which is now enforced.
     async fn enforced(&self) -> Client {
         assert_eq!(self.connect(&self.owner, json!({"grade": "member"})).await.status, 200);
         let owner = self.let_in(&self.owner, json!({"sub": "owner"})).await;
@@ -88,7 +88,7 @@ impl World {
 }
 
 #[tokio::test]
-async fn only_who_manages_the_organization_sets_its_provider() {
+async fn only_managers_can_set_the_provider() {
     let world = World::new(YAML).await;
     let member = world.tester.member(&world.owner, "member").await;
     let other = world.tester.org().await;
@@ -102,10 +102,10 @@ async fn only_who_manages_the_organization_sets_its_provider() {
     assert_eq!((&none.body["issuer"], &none.body["redirect_uri"]), (&Value::Null, &json!(back)));
     let set = world.connect(&world.owner, json!({})).await;
     assert_eq!((set.status, &set.body["issuer"]), (200, &json!(world.fake.issuer)));
-    assert!(!set.body.to_string().contains("a secret"), "it is told to nobody again");
+    assert!(!set.body.to_string().contains("a secret"), "the secret is not returned");
     let said = world.tester.admin().await.get("/events").await.body.to_string();
     assert!(said.contains("org.provider_set") && !said.contains("a secret"));
-    // The secret is kept if it is left out, but not for another client.
+    // A missing secret keeps the old one, except for another client.
     for (client, status) in [("test", 200), ("other", 400)] {
         let new = json!({"issuer": world.fake.issuer, "client_id": client, "grade": "member"});
         assert_eq!(world.owner.send("PUT", &world.at(), &new, None).await.status, status);
@@ -116,7 +116,7 @@ async fn only_who_manages_the_organization_sets_its_provider() {
 }
 
 #[tokio::test]
-async fn who_the_provider_lets_in_gets_at_that_organization_alone() {
+async fn provider_sessions_only_access_their_organization() {
     let world = World::new(YAML).await;
     world.connect(&world.owner, json!({"grade": "member"})).await;
     let anyone = world.owner.signed_out();
@@ -124,7 +124,7 @@ async fn who_the_provider_lets_in_gets_at_that_organization_alone() {
     assert_eq!(bob.post("/note", json!({"title": "a"})).await.status, 201);
     assert_eq!(bob.get("/orgs").await.body["items"].as_array().unwrap().len(), 1);
     assert_eq!(bob.get("/me").await.body["via"], json!(world.owner.org()));
-    // Nothing of the account, nor of another organization, nor a new one.
+    // No access to data of the account, other organizations, or creating a new one.
     for (method, path, body) in [
         ("GET", "/diary", json!(null)),
         ("POST", "/diary", json!({"title": "a"})),
@@ -138,38 +138,38 @@ async fn who_the_provider_lets_in_gets_at_that_organization_alone() {
     }
     let other = world.tester.org().await;
     assert_eq!(bob.within(other.org()).get("/note").await.status, 404);
-    // The same person the next time, and out of reach for the password.
+    // The same account on the next sign-in, without password access.
     assert_eq!(world.let_in(&anyone, json!({"sub": "bob"})).await.id, bob.id);
     world.tester.later("25h").await;
     assert_eq!(bob.get("/note").await.status, 401, "it holds for a day");
 }
 
 #[tokio::test]
-async fn an_email_that_the_provider_names_leads_to_no_account() {
+async fn provider_emails_do_not_match_accounts() {
     let world = World::new(YAML).await;
     let anyone = world.owner.signed_out();
     let ann = world.tester.sso(ANN).await;
     world.connect(&world.owner, json!({"grade": "owner"})).await;
     let eve = world.let_in(&anyone, json!({"sub": "eve", "email": ANN})).await;
     assert_ne!(eve.id, ann.id);
-    // Nor does the address lead to the account made for it.
+    // The address does not lead to the account that was created.
     let bob = world.let_in(&anyone, json!({"sub": "bob", "email": "bob@example.com"})).await;
     assert_ne!(world.tester.sso("bob@example.com").await.id, bob.id);
 }
 
 #[tokio::test]
-async fn no_account_of_before_becomes_that_of_an_identity() {
+async fn existing_accounts_are_not_linked_to_identities() {
     let world = World::new(YAML).await;
     world.connect(&world.owner, json!({})).await;
     let member = world.tester.member(&world.owner, "member").await;
-    // Whoever runs the provider could sign in to it later.
+    // The operator of the provider could sign in to it later.
     let via = world.let_in(&member, json!({"sub": "m"})).await;
     assert_ne!(via.id, member.id);
     assert_eq!(world.let_in(&world.owner.signed_out(), json!({"sub": "m"})).await.id, via.id);
-    // Nor is there a password to guess, or a session of theirs to end.
+    // There is no password to guess and no session to end.
     for guess in ["", PASSWORD] {
         let refused = via.post("/password", json!({"old": guess, "new": "another password"})).await;
-        assert!(refused.status == 403 && refused.error().contains("for itself alone"), "{refused:?}");
+        assert!(refused.status == 403 && refused.error().contains("only valid for your organization"), "{refused:?}");
     }
     for _ in 0..60 {
         let again = world.let_in(&member, json!({"sub": "m"})).await;
@@ -179,7 +179,7 @@ async fn no_account_of_before_becomes_that_of_an_identity() {
 }
 
 #[tokio::test]
-async fn what_they_made_ends_when_the_organization_leaves_the_provider() {
+async fn removing_the_provider_revokes_keys_and_invitations() {
     let world = World::new(YAML).await;
     world.connect(&world.owner, json!({"grade": "owner"})).await;
     let anyone = world.owner.signed_out();
@@ -187,21 +187,21 @@ async fn what_they_made_ends_when_the_organization_leaves_the_provider() {
     let made = bob.post(&format!("/orgs/{}/api-keys", bob.org()), json!({"name": "k", "grade": "member"})).await;
     let key = anyone.with_key(made.body["key"].as_str().unwrap());
     let invite = bob.post(&format!("/orgs/{}/invites", bob.org()), json!({"grade": "member"})).await;
-    // A new secret ends the session and not what they made.
+    // A new secret ends the session, but keys and invitations stay valid.
     world.connect(&world.owner, json!({"grade": "owner"})).await;
     assert_eq!((bob.get("/note").await.status, key.get("/note").await.status), (401, 200));
     world.owner.delete(&world.at()).await;
     assert_eq!(key.get("/note").await.status, 401);
     let joined = world.tester.customer().await.post("/join", json!({"code": invite.body["code"]})).await;
     assert_eq!(joined.status, 404);
-    // Nor again when it comes back and they do.
+    // They also stay invalid when the provider is added again and the user signs in.
     world.connect(&world.owner, json!({"grade": "owner"})).await;
     assert_eq!(world.let_in(&anyone, json!({"sub": "bob"})).await.id, bob.id);
     assert_eq!(key.get("/note").await.status, 401);
 }
 
 #[tokio::test]
-async fn once_enforced_a_password_does_not_get_into_the_organization() {
+async fn enforced_provider_blocks_password_sessions() {
     let world = World::new(YAML).await;
     let member = world.tester.member(&world.owner, "member").await;
     world.connect(&world.owner, json!({"grade": "member"})).await;
@@ -209,7 +209,7 @@ async fn once_enforced_a_password_does_not_get_into_the_organization() {
     assert_eq!(locked.status, 409, "the owner might be locked out");
     let owner = world.enforced().await;
     assert_ne!(owner.id, world.owner.id);
-    // Another secret might not work, and then nobody would get in.
+    // A new secret might be wrong, and then all members would be locked out.
     assert_eq!(world.connect(&owner, json!({"enforced": true})).await.status, 409);
     let org = owner.org();
     let in_path = format!("/orgs/{org}/note");
@@ -219,18 +219,18 @@ async fn once_enforced_a_password_does_not_get_into_the_organization() {
         }
         assert_eq!(owner.get(path).await.status, 200, "{path}");
     }
-    // They see that it is there and how to get in, and get at what is their own.
+    // They see that the provider exists and how to sign in, and can access their own data.
     assert_eq!(member.get("/orgs").await.body["items"][0]["provider"], json!("required"));
     assert_eq!(member.within("").get("/diary").await.status, 200);
     assert_eq!(world.let_in(&member, json!({"sub": "m"})).await.get("/note").await.status, 200);
-    // An admin of the app gets in, to help who is locked out.
+    // An app admin still has access, to help locked-out members.
     let admin = world.tester.admin().await;
     assert_eq!(admin.delete(&world.at()).await.status, 204);
     assert_eq!(member.get("/note").await.status, 200);
 }
 
 #[tokio::test]
-async fn a_handler_is_not_given_the_email_that_the_provider_names() {
+async fn handlers_do_not_get_provider_emails() {
     let yaml = format!("{YAML}flows:\n  who: {{on: POST /who, of: org, as: [member, owner], steps: {{see: }}}}\n");
     let app = App::new(&yaml).on("who.see", |cx: Cx| async move {
         let email = cx.email(cx.by()).await?.unwrap_or_else(|| "none".to_owned());
@@ -250,7 +250,7 @@ async fn a_handler_is_not_given_the_email_that_the_provider_names() {
 }
 
 #[tokio::test]
-async fn a_run_goes_on_for_who_the_provider_let_in() {
+async fn runs_of_provider_accounts_continue() {
     let yaml = format!(
         "{YAML}flows:\n  ok: {{on: POST /ok, of: org, as: [member, owner], steps: {{sure: {{ask: owner}}}}}}\n"
     );
@@ -268,7 +268,7 @@ async fn a_run_goes_on_for_who_the_provider_let_in() {
 }
 
 #[tokio::test]
-async fn sessions_end_with_the_connection_they_came_by() {
+async fn sessions_end_with_their_connection() {
     let world = World::new(YAML).await;
     world.connect(&world.owner, json!({"grade": "member"})).await;
     let anyone = world.owner.signed_out();
@@ -281,14 +281,14 @@ async fn sessions_end_with_the_connection_they_came_by() {
     assert_eq!(world.owner.delete(&world.at()).await.status, 204);
     assert_eq!(bob.get("/note").await.status, 401);
     assert_eq!(anyone.post("/sso", &late).await.status, 400);
-    // Sessions of before do not hold again with another connection to the same provider.
+    // Old sessions stay invalid after connecting to the same provider again.
     world.connect(&world.owner, json!({"grade": "member"})).await;
     assert_eq!(bob.get("/note").await.status, 401);
     assert_eq!(world.let_in(&anyone, json!({"sub": "bob"})).await.id, bob.id);
 }
 
 #[tokio::test]
-async fn who_is_blocked_is_not_let_in() {
+async fn blocked_accounts_cannot_sign_in_with_the_provider() {
     let world = World::new(YAML).await;
     world.connect(&world.owner, json!({"grade": "member"})).await;
     let anyone = world.owner.signed_out();
@@ -297,6 +297,6 @@ async fn who_is_blocked_is_not_let_in() {
     admin.patch(&format!("/accounts/{}", bob.id), json!({"blocked": true})).await;
     assert_eq!(bob.get("/note").await.status, 401);
     assert_eq!(world.sign_in(&anyone, json!({"sub": "bob"})).await.status, 403);
-    // A provider is not one of the app: nobody else is offered it.
+    // The provider of an organization is not offered to other users.
     assert_eq!(anyone.get("/sso").await.body["items"], json!([]));
 }

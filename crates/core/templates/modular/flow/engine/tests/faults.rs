@@ -1,4 +1,4 @@
-//! What goes wrong in a flow, and what is left of it.
+//! Failures in flows and their results.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -110,7 +110,7 @@ struct Place {
     admin: Client,
 }
 
-/// The app over each store there is.
+/// The app on each available store.
 async fn places() -> Vec<Place> {
     let mut testers = vec![Tester::new(app())];
     if let Ok(url) = std::env::var("TEST_DATABASE_URL") {
@@ -129,7 +129,7 @@ fn path(run: &flow::Answer) -> String {
 }
 
 #[tokio::test]
-async fn an_undo_that_fails_keeps_nothing_it_wrote() {
+async fn failed_undo_discards_its_writes() {
     for place in places().await {
         assert_eq!(place.customer.post("/half", json!({})).await.state(), "failed");
         assert_eq!(place.admin.get("/note/half").await.body["text"], "written");
@@ -141,7 +141,7 @@ async fn an_undo_that_fails_keeps_nothing_it_wrote() {
 }
 
 #[tokio::test]
-async fn an_undo_has_a_key_of_its_own() {
+async fn undo_uses_its_own_idempotency_key() {
     for place in places().await {
         let charged = place.customer.post("/charge", json!({})).await;
         assert_eq!((charged.state(), &charged.body["steps"]["pay"]["state"]), ("failed", &json!("undone")));
@@ -149,7 +149,7 @@ async fn an_undo_has_a_key_of_its_own() {
 }
 
 #[tokio::test]
-async fn only_time_makes_a_step_time_out() {
+async fn signals_cannot_use_the_timeout_outcome() {
     for place in places().await {
         let asked = place.customer.post("/ask", json!({})).await;
         let review = format!("{}/review", path(&asked));
@@ -157,7 +157,7 @@ async fn only_time_makes_a_step_time_out() {
         assert_eq!(place.customer.get(&path(&asked)).await.state(), "waiting");
         let told = json!({"name": "parcel.ready", "ref": "p1", "outcome": "timeout"});
         assert_eq!(place.admin.post("/signals", told).await.status, 400);
-        // Once it has, nobody is asked any more.
+        // After that, the task is gone.
         assert_eq!(place.clerk.get("/tasks").await.body["items"].as_array().unwrap().len(), 1);
         place.tester.later("2h").await;
         assert_eq!(place.customer.get(&path(&asked)).await.state(), "failed");
@@ -166,7 +166,7 @@ async fn only_time_makes_a_step_time_out() {
 }
 
 #[tokio::test]
-async fn a_signal_that_comes_too_late_is_told_of() {
+async fn late_signals_are_reported() {
     for place in places().await {
         let run = place.customer.post("/collect", json!({"code": "p1"})).await;
         place.tester.later("2h").await;
@@ -180,7 +180,7 @@ async fn a_signal_that_comes_too_late_is_told_of() {
 }
 
 #[tokio::test]
-async fn a_signal_for_a_run_that_failed_before_it_waited_is_told_of() {
+async fn signals_for_failed_runs_are_reported() {
     for place in places().await {
         let come = async || place.tester.signal(Signal::new("parcel.ready", "p2").to("ok")).await;
         let run = place.customer.post("/split", json!({"code": "p2"})).await;
@@ -189,7 +189,7 @@ async fn a_signal_for_a_run_that_failed_before_it_waited_is_told_of() {
         come().await;
         assert_eq!(place.admin.get("/note/late").await.body["text"], "ok");
     }
-    // The signal may also have been faster than the run.
+    // The signal may also have arrived before the run.
     for place in places().await {
         place.tester.signal(Signal::new("parcel.ready", "p2").to("ok")).await;
         assert_eq!(place.customer.post("/split", json!({"code": "p2"})).await.state(), "failed");
@@ -198,7 +198,7 @@ async fn a_signal_for_a_run_that_failed_before_it_waited_is_told_of() {
 }
 
 #[tokio::test]
-async fn what_cannot_be_kept_fails_the_run_instead_of_being_tried_for_ever() {
+async fn values_that_cannot_be_stored_fail_the_run() {
     for place in places().await {
         for how in ["out", "body", "id", "event"] {
             let run = place.customer.post("/odd", json!({"how": how})).await;
@@ -215,7 +215,7 @@ async fn what_cannot_be_kept_fails_the_run_instead_of_being_tried_for_ever() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn who_reads_events_as_they_come_misses_none() {
+async fn event_readers_miss_no_events() {
     for place in places().await {
         let writing = AtomicBool::new(true);
         let write = async {

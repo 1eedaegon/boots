@@ -3,28 +3,28 @@ import { DurableObject } from 'cloudflare:workers'
 const PORT = 8080
 /** 1/4 vCPU and 1 GiB; `standard-1` and on have more. */
 const SIZE = 'basic'
-/** How long the server runs on after the last request. */
+/** How long the server keeps running after the last request. */
 const RUNS_ON_MS = 10 * 60_000
-/** How often it is asked whether it is up, and how many times. */
+/** The interval and number of startup checks. */
 const LOOK_AGAIN_MS = 200
 const LOOKS = 100
-/** How long a server with another image or other secrets has to finish what it does. It takes up to 10 seconds. */
+/** How long an outdated server has to finish its requests. It needs up to 10 seconds. */
 const LAST_WORDS_MS = 15_000
 const SIGTERM = 15
 
 interface Env {
   SERVER: DurableObjectNamespace<Server>
-  /** The secrets, which the server gets as its environment. */
+  /** The secrets, passed to the server as environment variables. */
   [setting: string]: unknown
 }
 
-/** Tells one setup from another without telling what is in it. */
+/** A hash of the setup, which does not reveal its content. */
 async function fingerprint(setup: unknown): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(setup)))
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/** The container the server runs in. */
+/** The container of the server. */
 export class Server extends DurableObject<Env> {
   private up = false
   private starting?: Promise<void>
@@ -32,7 +32,7 @@ export class Server extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     const container = ctx.container
-    // This object may be made anew while its container runs.
+    // This object can be recreated while its container is running.
     if (container?.running) void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(RUNS_ON_MS))
   }
 
@@ -58,7 +58,7 @@ export class Server extends DurableObject<Env> {
   private async stopOutdated(container: Container, setup: string): Promise<void> {
     if (!container.running) return
     const info = await container.inspect()
-    // Without an image it is only just starting.
+    // Without an image it is still starting.
     if (!info?.image || info.labels.setup === setup) return
     container.signal(SIGTERM)
     const stopped = container.monitor().catch((error: unknown) => console.error('the old server stopped:', error))
@@ -66,12 +66,12 @@ export class Server extends DurableObject<Env> {
     if (container.running) await container.destroy()
   }
 
-  /** Starts the server if it does not run, and waits until it answers. */
+  /** Starts the server if it is not running, and waits until it responds. */
   private async start(): Promise<void> {
     const container = this.container()
     if (container.running && this.up) return
     this.up = false
-    // A deployment or a new secret makes this object anew, so it is asked here once for each.
+    // A deployment or a new secret recreates this object, so this runs once for each.
     const image = container.images.base
     const settings = Object.entries(this.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
     const setup = await fingerprint([image, ...settings.sort(([one], [other]) => (one < other ? -1 : 1))])
@@ -91,7 +91,7 @@ export class Server extends DurableObject<Env> {
           return
         }
       } catch {
-        // It does not listen yet.
+        // It is not listening yet.
       }
       await scheduler.wait(LOOK_AGAIN_MS)
     }

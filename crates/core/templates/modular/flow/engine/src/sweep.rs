@@ -1,5 +1,5 @@
-//! What is done every second or so beside the requests: what is due, what runs `every` so
-//! often, the sums of usage, and removing what `keep` in `app.yaml` says is not kept.
+//! Periodic work: due runs, `every` flows, usage sums, and removing old data according to `keep` in
+//! `app.yaml`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,25 +13,24 @@ use crate::steps::new_run;
 use crate::store::{Old, What};
 use crate::usage::HOUR_MS;
 
-/// How many records of what was used are added up together, and how often in one sweep.
+/// How many usage records are summed per batch, and the number of batches per sweep.
 const ADDED_TOGETHER: i64 = 5_000;
 const MOST_ADDED: usize = 20;
-/// How many of each kind are removed in one sweep.
+/// The maximum number of removed items of each kind per sweep.
 const REMOVED_TOGETHER: i64 = 1_000;
-/// How long nothing is looked for once nothing was left to remove.
+/// How long to pause after nothing was left to remove.
 const TIDY_AGAIN_MS: i64 = 60_000;
-/// How long it is still known that there was something. By then no work is under way that saw it,
-/// so none takes something new under the same id for it.
+/// How long ids and versions of removed documents are kept. By then no active transaction can have
+/// read the old document.
 const FORGOTTEN_MS: i64 = 24 * HOUR_MS;
-/// How far the clocks of servers may be apart.
+/// The maximum clock difference between servers.
 const APART_MS: i64 = HOUR_MS;
-/// Kinds of the server that hold for less than the shortest time `keep.keys` may say:
-/// invitations, wrong passwords and letters, as counted.
+/// Internal kinds that are valid for less than the minimum of `keep.keys`: invitations, failed
+/// sign-ins and letter counters.
 const PASSING: [&str; 3] = ["_invite", "_failures", "_sent"];
 
 impl Engine {
-    /// Takes up what is due: runs a crash cut short, waits that ran out, and
-    /// flows that run `every` so often.
+    /// Processes due work: interrupted runs, expired waits, and `every` flows.
     pub(crate) async fn sweep(self: &Arc<Self>) -> Fallible<()> {
         let now = self.now();
         self.take_up(self.store.due(now, 100).await?);
@@ -39,7 +38,7 @@ impl Engine {
             let Trigger::Every(period) = flow.on else {
                 continue;
             };
-            // One id for each stretch of time, so that one process starts it.
+            // One id per period, so that only one process starts it.
             let run_id = format!("every-{name}-{}", now / period);
             let mut tx = self.tx();
             if load(&mut tx, &run_id).await?.is_none() {
@@ -51,7 +50,7 @@ impl Engine {
         self.tidy(now).await
     }
 
-    /// Adds up what was used since the last time, a part at a time.
+    /// Sums new usage records in batches.
     async fn add_up(&self) -> Fallible<()> {
         for _ in 0..MOST_ADDED {
             if self.store.add_up(self.now(), ADDED_TOGETHER).await? < ADDED_TOGETHER {
@@ -61,7 +60,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Removes a part of what is not kept any more. Several servers may do so at once.
+    /// Removes a batch of old data. Several servers can do this at once.
     async fn tidy(&self, now: i64) -> Fallible<()> {
         if now < self.tidied.load(Ordering::SeqCst) {
             return Ok(());
@@ -74,12 +73,12 @@ impl Engine {
         Ok(())
     }
 
-    /// What is removed, and from before when.
+    /// What to remove, and the cutoff time.
     fn not_kept(&self, now: i64) -> Vec<(What<'_>, i64)> {
         let keep = &self.spec.keep;
         let mut old = Vec::new();
         if let Some(runs) = keep.runs {
-            // That it is there shows that such a flow ran, until its next time comes.
+            // This run marks that the flow ran in its period, so it is needed until the next one.
             let longer: Vec<(&str, i64)> = self.every().filter(|(_, needed)| *needed > runs).collect();
             old.extend(longer.iter().map(|(flow, needed)| (What::RunsOf(flow), now - needed)));
             old.push((What::Docs(RUNS, longer.iter().map(|(flow, _)| *flow).collect()), now - runs));
@@ -99,7 +98,7 @@ impl Engine {
         old
     }
 
-    /// The flows that run `every` so often, and how long a run of each is needed.
+    /// The `every` flows, and how long a run of each is needed.
     fn every(&self) -> impl Iterator<Item = (&str, i64)> {
         self.spec.flows.iter().filter_map(|(name, flow)| match flow.on {
             Trigger::Every(period) => Some((name.as_str(), period.saturating_add(APART_MS))),

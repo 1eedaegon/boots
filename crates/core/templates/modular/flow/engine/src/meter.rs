@@ -1,4 +1,4 @@
-//! What the app counts of itself, in the text format of Prometheus.
+//! Metrics of the app in the text format of Prometheus.
 
 use std::sync::LazyLock;
 
@@ -10,10 +10,10 @@ use crate::run::{Run, State};
 /// In seconds. Most requests take milliseconds; a `call` step up to a minute.
 const TIMES: [f64; 11] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0];
 
-/// Of the whole process, as it is counted where no engine is at hand.
+/// For the whole process, because lost races are counted where no engine is available.
 pub(crate) static RACES_LOST: LazyLock<IntCounter> = LazyLock::new(|| {
     let name = "flow_races_total";
-    IntCounter::new(name, "Commits done over, since others changed the same at once").expect("the name is sound")
+    IntCounter::new(name, "Commits repeated because of concurrent changes").expect("valid metric name")
 });
 
 pub(crate) struct Meter {
@@ -22,7 +22,7 @@ pub(crate) struct Meter {
     pub seconds: HistogramVec,
     runs: IntCounterVec,
     pub retries: IntCounterVec,
-    /// Looked up when they are asked for.
+    /// Updated when the metrics are requested.
     pub overdue: IntGauge,
     pub database: IntGauge,
 }
@@ -30,19 +30,18 @@ pub(crate) struct Meter {
 impl Meter {
     pub fn new() -> Self {
         let counter = |name: &str, help: &str, labels: &[&str]| {
-            IntCounterVec::new(Opts::new(name, help), labels).expect("the names are sound")
+            IntCounterVec::new(Opts::new(name, help), labels).expect("valid metric names")
         };
-        let gauge = |name: &str, help: &str| IntGauge::new(name, help).expect("the name is sound");
-        let times =
-            HistogramOpts::new("flow_request_seconds", "How long requests took to answer").buckets(TIMES.into());
+        let gauge = |name: &str, help: &str| IntGauge::new(name, help).expect("valid metric name");
+        let times = HistogramOpts::new("flow_request_seconds", "Request duration").buckets(TIMES.into());
         let meter = Self {
             registry: Registry::new(),
             requests: counter("flow_requests_total", "Requests answered", &["method", "route", "status"]),
-            seconds: HistogramVec::new(times, &["method", "route"]).expect("the names are sound"),
+            seconds: HistogramVec::new(times, &["method", "route"]).expect("valid metric names"),
             runs: counter("flow_runs_total", "Runs that ended", &["flow", "result"]),
-            retries: counter("flow_retries_total", "Calls made again after they failed", &["flow", "step"]),
+            retries: counter("flow_retries_total", "Retried calls", &["flow", "step"]),
             overdue: gauge("flow_runs_overdue", "Runs due for more than 30 s, at most 1000"),
-            database: gauge("flow_database_up", "Whether the database answered just now"),
+            database: gauge("flow_database_up", "Whether the database is reachable"),
         };
         let all: [Box<dyn Collector>; 7] = [
             Box::new(meter.requests.clone()),
@@ -54,7 +53,7 @@ impl Meter {
             Box::new(RACES_LOST.clone()),
         ];
         for one in all {
-            meter.registry.register(one).expect("each is there once");
+            meter.registry.register(one).expect("each metric is registered once");
         }
         meter
     }

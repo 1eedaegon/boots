@@ -1,6 +1,6 @@
 # The server and its database, in the default VPC of the account and region. ECS Express Mode runs
-# the image behind an HTTPS address of its own, and RDS keeps the data. The least it runs, whether
-# or not anyone uses it, is one small task, a load balancer and a small database.
+# the image behind an HTTPS address, and RDS stores the data. Minimum cost, even without traffic:
+# one small task, a load balancer and a small database.
 AWSTemplateFormatVersion: "2010-09-09"
 Description: {{project_name}}, its server and database
 Parameters:
@@ -90,7 +90,7 @@ Resources:
       AllocatedStorage: "20"
       StorageType: gp3
       StorageEncrypted: true
-      # Days. An account on the free plan may be allowed fewer.
+      # In days. The free plan may allow fewer.
       BackupRetentionPeriod: 7
       PubliclyAccessible: false
       DBName: app
@@ -98,7 +98,7 @@ Resources:
       MasterUserPassword: !Sub "{{resolve:secretsmanager:${DatabasePassword}:SecretString}}"
       VPCSecurityGroups: [!GetAtt DatabaseGroup.GroupId]
 
-  # What starts the task: it pulls the image and hands over the secrets.
+  # Starts the task: pulls the image and passes the secrets.
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
@@ -123,7 +123,7 @@ Resources:
                   - !If [HasAdmin, !Ref AdminLogin, !Ref AWS::NoValue]
                   - !If [HasMail, !Ref MailServer, !Ref AWS::NoValue]
                   - !If [HasGoogle, !Ref GoogleSecret, !Ref AWS::NoValue]
-  # What lets Express Mode make the load balancer, its certificate and the scaling.
+  # Allows Express Mode to create the load balancer, its certificate and the scaling.
   InfrastructureRole:
     Type: AWS::IAM::Role
     Properties:
@@ -144,7 +144,7 @@ Resources:
       HealthCheckPath: /health
       Cpu: "256"
       Memory: "512"
-      # Each task opens up to 10 connections, and twice as many tasks run while a new image comes in.
+      # Each task opens up to 10 connections, and twice as many tasks run during a deployment.
       ScalingTarget: { MinTaskCount: 1, MaxTaskCount: 3 }
       NetworkConfiguration:
         SecurityGroups: [!GetAtt ServerGroup.GroupId]

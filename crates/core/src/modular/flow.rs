@@ -1,12 +1,11 @@
-//! A workspace whose backend is a set of flows: the engine that runs them, a
-//! sample app, and one UI that the web, desktop and mobile apps share.
+//! Generates an app: the flow engine, a sample app, and one UI for web, desktop and mobile.
 
 use super::{Component, Workspace, deploy::resource_name, generate::copy_tree, upgrade};
 use crate::TemplateEngine;
 use anyhow::Result;
 use std::path::Path;
 
-/// Where the engine is copied to. `boots upgrade` replaces it with a newer version.
+/// The directory of the engine. `boots upgrade` replaces it with a newer version.
 pub(super) const ENGINE_PATH: &str = "crates/flow";
 
 const WEB_STAGE: &str = "FROM node:26-slim AS web
@@ -21,7 +20,7 @@ const WEB_COPY: &str = "COPY --from=web /app/apps/client/web/dist /web
 ENV WEB_DIR=/web
 ";
 
-/// Writes the engine and the files at the root.
+/// Writes the engine and the files in the root directory.
 pub(super) fn render_base(root: &Path, config: &Workspace, engine: &TemplateEngine) -> Result<()> {
     let mut engine = engine.clone();
     let web = config.web.is_some();
@@ -34,7 +33,7 @@ pub(super) fn render_base(root: &Path, config: &Workspace, engine: &TemplateEngi
     upgrade::write_sums(root, config)
 }
 
-/// Writes over a component what is different in a workspace of flows.
+/// Overwrites the files of a component that differ in an app.
 pub(super) fn render_component(
     dest: &Path,
     component: Component,

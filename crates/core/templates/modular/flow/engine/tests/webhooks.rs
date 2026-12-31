@@ -1,4 +1,4 @@
-//! Webhooks that start flows, over memory and (with TEST_DATABASE_URL) over PostgreSQL.
+//! Tests for webhooks that start flows, in memory and (with TEST_DATABASE_URL) on PostgreSQL.
 
 use flow::{App, Client, Cx, Reply, Result, Signed, Tester, Value, WebhookEvent, json};
 
@@ -14,7 +14,7 @@ flows:
     steps: { write: }
 ";
 
-/// Webhooks may arrive out of order, so an older change does not replace a newer one.
+/// Webhooks can arrive out of order. An older change must not replace a newer one.
 async fn write(cx: Cx) -> Result {
     let event: Value = cx.input()?;
     let was: Option<Value> = cx.get("plan", cx.id()).await?;
@@ -53,7 +53,7 @@ async fn plan(client: &Client) -> (String, i64) {
 }
 
 #[tokio::test]
-async fn a_canceled_subscription_changes_the_plan() {
+async fn canceled_subscriptions_change_the_plan() {
     for tester in testers().await {
         let customer = tester.customer().await;
         tester.webhook("stripe", event("evt_1", "active", 1)).await;
@@ -64,7 +64,7 @@ async fn a_canceled_subscription_changes_the_plan() {
 }
 
 #[tokio::test]
-async fn a_cancellation_that_arrives_first_is_the_final_state() {
+async fn cancellation_that_arrives_first_is_final() {
     for tester in testers().await {
         tester.webhook("stripe", event("evt_2", "canceled", 2)).await;
         tester.webhook("stripe", event("evt_1", "active", 1)).await;
@@ -73,12 +73,12 @@ async fn a_cancellation_that_arrives_first_is_the_final_state() {
 }
 
 #[tokio::test]
-async fn the_same_webhook_sent_20_times_at_once_starts_the_flow_once() {
+async fn concurrent_duplicate_webhooks_start_one_run() {
     for tester in testers().await {
         let sent = (0..20).map(|_| tester.webhook("stripe", event("evt_1", "active", 1)));
         futures_util::future::join_all(sent).await;
         assert_eq!(plan(&tester.customer().await).await, ("active".to_owned(), 1));
-        // Another hook may use the same id.
+        // Ids are scoped to the webhook.
         tester.webhook("other", event("evt_1", "active", 1)).await;
         assert_eq!(plan(&tester.customer().await).await, ("active".to_owned(), 2));
     }

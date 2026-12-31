@@ -1,9 +1,8 @@
-//! Organizations over HTTP: made, joined with an invitation, and managed by
-//! members of the first grade.
+//! Organizations over HTTP: creating, joining with an invitation, and management by members with
+//! the first grade.
 //!
-//! A membership is kept twice, by account and by organization, so that each can
-//! list its own. Both are written in one commit, together with how many members
-//! of each grade the organization has.
+//! Each membership is stored twice, by account and by organization, so that both can be listed.
+//! Both are written in one commit together with the number of members per grade.
 
 use std::collections::BTreeMap;
 
@@ -34,19 +33,19 @@ const MEMBERS: &str = "_member";
 /// Invitations by the hash of their code, owned by the organization.
 pub(crate) const INVITES: &str = "_invite";
 const INVITE_DAYS: i64 = 7;
-/// What a code begins with, so that one found somewhere is known for what it is.
+/// The prefix of a code, so that leaked ones are recognizable.
 const CODE: &str = "inv_";
 const LONGEST_NAME: usize = 80;
-/// How many invitations an account may have mailed in a day.
+/// The maximum number of mailed invitations per sending account and day.
 const MOST_MAILED: u64 = 50;
-/// How many an address gets in a day from all organizations together.
+/// The maximum number per address and day, across all organizations.
 const MOST_TO_ONE: u64 = 20;
 
-/// An organization as it is kept.
+/// A stored organization.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Org {
     name: String,
-    /// How many members have each grade.
+    /// The number of members per grade.
     #[serde(default)]
     members: BTreeMap<String, i64>,
 }
@@ -54,24 +53,25 @@ struct Org {
 #[derive(Serialize, Deserialize)]
 struct Invite {
     grade: String,
-    /// Who made it, and since when they managed the organization. It holds until
-    /// they do not, and not again if they do later.
+    /// The creator, and their `manages` value. The invitation becomes invalid when that changes,
+    /// permanently.
     by: String,
     since: Since,
     until: i64,
-    /// Where it is mailed, and what its code is made from with the key of the app.
+    /// The recipient, and the seed for the code. The code is derived from it with the key of the
+    /// app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed: Option<String>,
 }
 
-/// The code of an invitation made from `seed`.
+/// The invitation code derived from `seed`.
 fn code_of(signer: &Signer, seed: &str) -> String {
     format!("{CODE}{}", signer.signature("invite", seed))
 }
 
-/// Where the invitation `id` is mailed, and its link; none if it does not hold any more.
+/// The recipient and the link of the invitation `id`, or none if it is no longer valid.
 pub(super) async fn invited(tx: &mut Tx, signer: &Signer, id: &str) -> Fallible<Option<(String, Letter, String)>> {
     let kept = tx.get(&Key::new(INVITES, id)).await?;
     let invite = kept.body.and_then(|body| serde_json::from_value::<Invite>(body).ok());
@@ -108,7 +108,7 @@ fn no_org() -> Fault {
 
 async fn org_doc(tx: &mut Tx, id: &str) -> Fallible<Org> {
     let kept = tx.get(&Key::new(ORGS, id)).await?.body.ok_or_else(no_org)?;
-    serde_json::from_value(kept).map_err(|error| Fault::new(500, format!("organization {id} does not read: {error}")))
+    serde_json::from_value(kept).map_err(|error| Fault::new(500, format!("organization {id} is invalid: {error}")))
 }
 
 async fn put_org(tx: &mut Tx, id: &str, org: &Org) -> Fallible<()> {
@@ -127,19 +127,19 @@ pub(super) fn tell(tx: &mut Tx, what: &str, org: &str, data: Value, caller: &Cal
 pub(super) fn sound_name(name: &str) -> Fallible<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > LONGEST_NAME {
-        return Err(Fault::new(400, format!("a name has 1 to {LONGEST_NAME} characters")));
+        return Err(Fault::new(400, format!("a name must have 1 to {LONGEST_NAME} characters")));
     }
-    // It is written in mail, where a new line could pass for words of the app.
+    // The name appears in mail, where a line break could make it look like text of the app.
     if name.contains(char::is_control) {
-        return Err(Fault::new(400, "a name is one line of text"));
+        return Err(Fault::new(400, "a name must be a single line"));
     }
     Ok(name.to_owned())
 }
 
 impl Api {
-    /// Turns away whoever did not show that the address of the account is theirs, if this
-    /// app has a way to. Whom it belongs to may get the account later, and would then be in
-    /// organizations with people that someone else chose.
+    /// Rejects accounts with an unconfirmed address, if the app can confirm addresses. The owner of
+    /// the address could get the account later and would then be in organizations chosen by someone
+    /// else.
     async fn shown_theirs(&self, tx: &mut Tx, caller: &Caller) -> Fallible<()> {
         if caller.is_admin() || !(self.auth.links || self.sign_ins.as_ref().is_some_and(|sign_ins| sign_ins.offers())) {
             return Ok(());
@@ -150,23 +150,23 @@ impl Api {
         Err(Fault::new(403, "confirm your email address first"))
     }
 
-    /// The grade whoever makes an organization has, which manages it.
+    /// The grade of the creator of an organization, which can manage it.
     pub fn top(&self) -> &str {
         &self.engine.spec.grades[0]
     }
 
-    /// `caller` within the organization of the path, by what they are in it in `tx`.
+    /// `caller` with their membership in the organization of the path, read in `tx`.
     async fn member_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Member> {
         caller.within(tx, Some(org)).await?.member.ok_or_else(no_org)
     }
 
-    /// Turns away who does not manage the organization.
-    /// Says since when others do, as `manages`.
+    /// Rejects callers that do not manage the organization. Returns the `manages` value of the
+    /// others.
     pub async fn manager_of(&self, tx: &mut Tx, caller: &Caller, org: &str) -> Fallible<Since> {
         caller.still_signed_in(tx).await?;
         self.member_of(tx, caller, org).await?;
         let since = manages(tx, self.top(), org, &caller.account).await?;
-        since.ok_or_else(|| Fault::new(403, format!("this is for: {}", self.top())))
+        since.ok_or_else(|| Fault::new(403, format!("only for: {}", self.top())))
     }
 
     pub fn known_grade(&self, grade: &str) -> Fallible<()> {
@@ -177,10 +177,11 @@ impl Api {
         Err(Fault::new(400, no_such("grade", grade, grades.iter())))
     }
 
-    /// Makes `account` a member of this grade, or no member any more.
+    /// Sets the grade of `account`, or removes the membership.
     pub(super) async fn set_grade(&self, tx: &mut Tx, org: &str, account: &str, grade: Option<&str>) -> Fallible<()> {
         let was = grade_of(tx, org, account).await?;
-        // Read and written each time, so that two who go at once do not both find the other there.
+        // Always read and written, so that concurrent removals conflict and one member with the
+        // first grade remains.
         let mut kept = org_doc(tx, org).await?;
         if let Some(was) = &was {
             *kept.members.entry(was.clone()).or_default() -= 1;
@@ -190,7 +191,7 @@ impl Api {
         }
         let top = self.top();
         if was.as_deref() == Some(top) && kept.members.get(top).is_none_or(|count| *count < 1) {
-            return Err(Fault::new(409, format!("this is the last {top}: give another member that grade first")));
+            return Err(Fault::new(409, format!("this is the last {top}; give another member that grade first")));
         }
         kept.members.retain(|_, count| *count > 0);
         put_org(tx, org, &kept).await?;
@@ -226,7 +227,7 @@ struct Graded {
     grade: String,
 }
 
-/// The caller's organizations; every one for an admin.
+/// The organizations of the caller, or all for an admin.
 async fn orgs(State(api): Shared, headers: HeaderMap, Query(page): Query<Page>) -> Answered {
     let caller = api.auth.anyone(&headers).await?;
     let seen = |id: &str, org: &Doc, grade: &Value, connection: Option<&Doc>| {
@@ -270,7 +271,7 @@ async fn create(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answere
     Ok((StatusCode::CREATED, Json(json!({"id": id, "name": name, "grade": api.top()}))).into_response())
 }
 
-/// An organization, with how many members it has of each grade.
+/// An organization with its number of members per grade.
 async fn org(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
     let (caller, id) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     let mut tx = api.engine.tx();
@@ -331,7 +332,7 @@ async fn change_member(State(api): Shared, headers: HeaderMap, given: Given, byt
     Ok(Json(json!({"id": id, "grade": grade})).into_response())
 }
 
-/// Takes a member out. Anyone may leave; others are removed by who manages.
+/// Removes a member. Members can remove themselves; managers can remove others.
 async fn remove_member(State(api): Shared, headers: HeaderMap, given: Given) -> Answered {
     let caller = api.auth.anyone(&headers).await?;
     let (org, id) = (place(&given, "org"), place(&given, "p1"));
@@ -363,15 +364,15 @@ fn seen_invite(id: &str, invite: Option<&Value>) -> Value {
     json!({"id": id, "grade": field("grade"), "until": field("until"), "email": field("email")})
 }
 
-/// Makes a code that one person joins with. It is told here and not kept. With an
-/// `email`, it is mailed there as well.
+/// Creates an invitation code for one person. It is returned once and not stored. With an `email`,
+/// it is also mailed.
 async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     let (caller, org) = (api.auth.anyone(&headers).await?, place(&given, "org"));
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct New {
         grade: String,
-        /// Where to mail it, if it is to be mailed.
+        /// The recipient, if it should be mailed.
         email: Option<String>,
     }
     let seed = secret("")?;
@@ -387,9 +388,9 @@ async fn invite(State(api): Shared, headers: HeaderMap, given: Given, bytes: Byt
             api.auth.sends_links()?;
             let sender = Account::read(&tx.get(&Key::new(ACCOUNTS, &caller.account)).await?)?;
             if !sender.confirmed {
-                return Err(Fault::new(403, "confirm your own address before you invite by mail"));
+                return Err(Fault::new(403, "confirm your email address before you invite by mail"));
             }
-            // By organization, so that one does not use up what another may send.
+            // Per organization, so that one organization cannot use up the limit of another.
             count_to(&mut tx, &format!("invite {org}"), email).await?;
             count(&mut tx, &format!("invites to {email}"), MOST_TO_ONE, DAY_MS).await?;
             count(&mut tx, &format!("invites by {}", caller.account), MOST_MAILED, DAY_MS).await?;
@@ -427,7 +428,7 @@ async fn revoke(State(api): Shared, headers: HeaderMap, given: Given) -> Answere
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Joins the organization that a code is for. The code is used up with it.
+/// Joins the organization of a code and invalidates the code.
 async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -440,8 +441,9 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     let work = |mut tx: Tx| async move {
         caller.still_signed_in(&mut tx).await?;
         api.shown_theirs(&mut tx, caller).await?;
-        // The same for one that never was, is used up, ran out or was made by who may not any more.
-        let gone = || Fault::new(404, "this invitation does not hold; ask for a new one");
+        // The same error for unknown, used and expired codes, and for codes whose creator can no
+        // longer invite.
+        let gone = || Fault::new(404, "this invitation is not valid; ask for a new one");
         let kept = tx.get(key).await?;
         let invite = kept.body.and_then(|body| serde_json::from_value::<Invite>(body).ok()).ok_or_else(gone)?;
         let id = kept.owner;
@@ -450,7 +452,7 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
             return Err(gone());
         }
         if grade_of(&mut tx, &id, &caller.account).await?.is_some() {
-            return Err(Fault::new(409, "you are a member already"));
+            return Err(Fault::new(409, "you are already a member"));
         }
         tx.put(key.clone(), &id, None, None).await?;
         api.set_grade(&mut tx, &id, &caller.account, Some(&invite.grade)).await?;
@@ -462,15 +464,14 @@ async fn join(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answered 
     Ok((StatusCode::CREATED, Json(joined)).into_response())
 }
 
-/// 32 random bytes as text, after `prefix`, by which one found somewhere is known
-/// for what it is.
+/// 32 random bytes as text, after a recognizable `prefix`.
 pub(super) fn secret(prefix: &str) -> Fallible<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| Fault::new(500, error.to_string()))?;
     Ok(format!("{prefix}{}", super::base64url(&bytes)))
 }
 
-/// What stands for a secret in the store.
+/// The stored hash of a secret.
 pub(super) fn hash(code: &str) -> String {
     Sha256::digest(code.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }

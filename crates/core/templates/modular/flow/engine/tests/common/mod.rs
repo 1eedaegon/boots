@@ -1,5 +1,4 @@
-//! A small shop that uses everything a flow can do, and a payment service of
-//! our own that fails when told to.
+//! A small shop that uses all features of flows, and a payment service that fails on request.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,7 +7,7 @@ use flow::{App, Cx, Reply, Result, Value, broken, json, refuse};
 
 pub const YAML: &str = include_str!("../shop.yaml");
 
-/// What the payment service did, by idempotency key.
+/// The calls of the payment service, by idempotency key.
 #[derive(Clone, Default)]
 pub struct Bank(Arc<Mutex<HashMap<String, u32>>>);
 
@@ -21,7 +20,7 @@ impl Bank {
     }
 
     #[allow(dead_code, reason = "only some tests look at it")]
-    /// How many keys starting with `what` were called, and how often in all.
+    /// The number of keys that start with `what`, and the total number of calls.
     pub fn calls(&self, what: &str) -> (usize, u32) {
         let calls = self.0.lock().unwrap();
         let found = calls.iter().filter(|(key, _)| key.starts_with(what));
@@ -64,8 +63,7 @@ pub fn shop(bank: &Bank) -> App {
             Ok(Reply::done())
         })
         .on("leave.go", |cx: Cx| async move {
-            // One of the two stays. Neither writes what the other does, and at
-            // first there is no record of either.
+            // One of the two must stay. They write different records, and neither exists at first.
             for who in ["ann", "bob"] {
                 let gone: Option<Value> = cx.get("total", &format!("{}-{who}", cx.param("day"))).await?;
                 if gone.is_some() {
@@ -116,7 +114,7 @@ async fn reserve(cx: Cx) -> Result {
     let (item, count) = (input["item"].as_str().unwrap_or(""), input["count"].as_i64().unwrap_or(0));
     let mut found: Value = cx.get("item", item).await?.ok_or_else(|| refuse("we do not sell this"))?;
     let left = found["stock"].as_i64().unwrap_or(0) - count;
-    // Written first, to see that a refusal keeps nothing of it.
+    // Written first, to check that a refusal discards it.
     found["stock"] = json!(left);
     cx.put("item", item, found).await?;
     cx.put("order", cx.id(), json!({"item": item, "count": count, "state": "reserved"})).await?;

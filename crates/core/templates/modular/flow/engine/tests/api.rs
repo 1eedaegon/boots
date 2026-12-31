@@ -1,4 +1,4 @@
-//! Who may do what over HTTP, and what is told when they may not.
+//! Permissions over HTTP, and the error responses.
 
 mod common;
 
@@ -16,7 +16,7 @@ async fn two() -> (Tester, Client, Client) {
 }
 
 #[tokio::test]
-async fn a_record_is_its_owners() {
+async fn records_belong_to_their_owner() {
     let (tester, one, other) = two().await;
     let made = one.post("/note", json!({"title": "mine", "stars": 3})).await;
     assert_eq!((made.status, &made.body["owner"]), (201, &json!(one.id)));
@@ -44,12 +44,12 @@ async fn a_record_is_its_owners() {
 }
 
 #[tokio::test]
-async fn what_does_not_fit_is_turned_down_with_every_reason() {
+async fn invalid_input_is_rejected_with_all_reasons() {
     let (_tester, one, _) = two().await;
     let made = one.post("/note", json!({"done": "yes", "state": "closed", "color": 1})).await;
     assert_eq!(made.status, 400);
     for reason in
-        ["`done` is not true or false", "`state` is not yours to set", "`color` is not a field", "`title` is missing"]
+        ["`done` is not true or false", "`state` is read-only", "`color` is not a field", "`title` is missing"]
     {
         assert!(made.error().contains(reason), "{reason}: {}", made.error());
     }
@@ -61,7 +61,7 @@ async fn what_does_not_fit_is_turned_down_with_every_reason() {
 }
 
 #[tokio::test]
-async fn a_flow_about_a_record_is_for_who_may_see_it() {
+async fn flows_about_a_record_require_access_to_it() {
     let (tester, one, other) = two().await;
     let clerk = tester.someone("clerk").await;
     let item = clerk.post("/item", json!({"name": "tea", "stock": 9})).await;
@@ -73,7 +73,7 @@ async fn a_flow_about_a_record_is_for_who_may_see_it() {
 }
 
 #[tokio::test]
-async fn what_everyone_may_read_is_still_not_theirs_to_act_on() {
+async fn read_access_does_not_allow_flows_on_a_record() {
     let (tester, one, other) = two().await;
     let clerk = tester.someone("clerk").await;
     let item = clerk.post("/item", json!({"name": "tea", "stock": 9})).await;
@@ -81,7 +81,7 @@ async fn what_everyone_may_read_is_still_not_theirs_to_act_on() {
     assert_eq!(one.get(&format!("/item/{item}")).await.status, 200);
     assert_eq!(one.post(&format!("/item/{item}/drop"), json!({})).await.status, 404);
     assert_eq!(clerk.post(&format!("/item/{item}/drop"), json!({})).await.status, 200);
-    // `any` is said where that is meant, and is for what the caller may read.
+    // `any` must be set explicitly, and allows every record the caller can read.
     let post = one.post("/post", json!({"text": "hi"})).await;
     let like = format!("/post/{}/like", post.body["id"].as_str().unwrap());
     assert_eq!(other.post(&like, json!({})).await.status, 404);
@@ -89,16 +89,16 @@ async fn what_everyone_may_read_is_still_not_theirs_to_act_on() {
 }
 
 #[tokio::test]
-async fn who_starts_a_run_does_not_approve_it_but_may_be_asked_to_confirm() {
+async fn starters_cannot_approve_but_can_confirm() {
     let (tester, one, other) = two().await;
     let (clerk, second) = (tester.someone("clerk").await, tester.someone("clerk").await);
     let raise = clerk.post("/raise", json!({})).await;
     let run = format!("/runs/{}", raise.body["id"].as_str().unwrap());
-    assert_eq!(clerk.post(&format!("{run}/approve"), json!({})).await.error(), "this is for another clerk to answer");
+    assert_eq!(clerk.post(&format!("{run}/approve"), json!({})).await.error(), "another clerk has to answer");
     assert_eq!(clerk.get("/tasks").await.body["items"], json!([]));
     assert_eq!(second.get("/tasks").await.body["items"].as_array().unwrap().len(), 1);
     assert_eq!(second.post(&format!("{run}/approve"), json!({})).await.state(), "waiting");
-    // Who approved it still sees it; one more clerk has no reason to.
+    // The approver still sees it. Another clerk does not.
     assert_eq!(second.get(&run).await.status, 200);
     assert_eq!(tester.someone("clerk").await.get(&run).await.status, 404);
     assert_eq!(second.post(&format!("{run}/confirm"), json!({})).await.status, 403);
@@ -110,7 +110,7 @@ async fn who_starts_a_run_does_not_approve_it_but_may_be_asked_to_confirm() {
 }
 
 #[tokio::test]
-async fn records_are_found_by_what_is_in_them() {
+async fn records_can_be_filtered_by_fields() {
     let (_tester, one, other) = two().await;
     for (title, stars) in [("a", 1), ("b", 2), ("a", 2)] {
         one.post("/note", json!({"title": title, "stars": stars})).await;
@@ -127,13 +127,13 @@ async fn records_are_found_by_what_is_in_them() {
 }
 
 #[tokio::test]
-async fn every_task_is_reached_page_by_page() {
+async fn tasks_are_paginated() {
     let (tester, _, _) = two().await;
     let (clerk, second) = (tester.someone("clerk").await, tester.someone("clerk").await);
     for n in 0..5 {
         let raise = clerk.post("/raise", json!({})).await;
         if n % 2 == 0 {
-            // Now it asks the one who started it.
+            // Now it waits for the starter.
             second.post(&format!("/runs/{}/approve", raise.body["id"].as_str().unwrap()), json!({})).await;
         }
     }
@@ -150,7 +150,7 @@ async fn every_task_is_reached_page_by_page() {
 }
 
 #[tokio::test]
-async fn a_step_may_know_the_email_of_an_account_but_not_its_password() {
+async fn handlers_can_read_emails_but_not_passwords() {
     let (_tester, one, _) = two().await;
     let told = one.post("/whoami", json!({})).await;
     let email = one.get("/me").await.body["email"].clone();
@@ -158,7 +158,7 @@ async fn a_step_may_know_the_email_of_an_account_but_not_its_password() {
 }
 
 #[tokio::test]
-async fn a_number_keeps_to_its_bounds() {
+async fn numbers_are_checked_against_their_range() {
     let (_tester, one, _) = two().await;
     for (count, why) in [(0, "less than 1"), (-5, "less than 1"), (101, "more than 100")] {
         let bought = one.post("/buy", json!({"item": "x", "count": count})).await;
@@ -169,7 +169,7 @@ async fn a_number_keeps_to_its_bounds() {
 }
 
 #[tokio::test]
-async fn signing_out_ends_one_token_and_a_new_password_the_others() {
+async fn logout_revokes_one_token_and_password_change_the_others() {
     let (_tester, one, _) = two().await;
     let me = json!({"email": "out@b.example", "password": "long enough 1"});
     let (first, second) = (one.post("/signup", &me).await, one.post("/login", &me).await);
@@ -179,18 +179,18 @@ async fn signing_out_ends_one_token_and_a_new_password_the_others() {
     let changed = second.post("/password", json!({"old": "long enough 1", "new": "long enough 2"})).await;
     assert_eq!((changed.status, second.get("/me").await.status), (200, 401));
     let third = one.with(&changed);
-    // One who has a token only does not find the password by it.
+    // A stolen token cannot be used to guess the password.
     let guess = async || third.post("/password", json!({"old": "a wrong one", "new": "long enough 3"})).await.status;
     let guesses = [guess().await, guess().await, guess().await, guess().await, guess().await, guess().await];
     assert_eq!((guesses[0], guesses[5]), (403, 429));
-    // Nor do they keep the owner from changing it.
+    // It cannot be used to block the owner from changing it either.
     let owner = one.with(&one.post("/login", json!({"email": "out@b.example", "password": "long enough 2"})).await);
     let changed = owner.post("/password", json!({"old": "long enough 2", "new": "long enough 3"})).await;
     assert_eq!((changed.status, third.get("/me").await.status), (200, 401));
 }
 
 #[tokio::test]
-async fn who_guesses_does_not_lock_out_who_signed_in_before() {
+async fn failed_guesses_do_not_lock_out_known_devices() {
     let (_tester, one, _) = two().await;
     let me = json!({"email": "known@b.example", "password": "long enough 1"});
     let device = one.post("/signup", &me).await.body["device"].clone();
@@ -200,14 +200,14 @@ async fn who_guesses_does_not_lock_out_who_signed_in_before() {
     assert_eq!(one.post("/login", &me).await.status, 429);
     let known = json!({"email": "known@b.example", "password": "long enough 1", "device": device});
     assert_eq!(one.post("/login", &known).await.status, 200);
-    // A new password ends that for the devices of before.
+    // A new password also invalidates earlier device tokens.
     let owner = one.with(&one.post("/login", &known).await);
     let changed = owner.post("/password", json!({"old": "long enough 1", "new": "long enough 2"})).await;
     let was = json!({"email": "known@b.example", "password": "long enough 2", "device": device});
     assert_eq!(one.post("/login", &was).await.status, 429);
     let is = json!({"email": "known@b.example", "password": "long enough 2", "device": changed.body["device"]});
     assert_eq!(one.post("/login", &is).await.status, 200);
-    // It is no use for another account, nor for guessing without end.
+    // It does not work for another account or for unlimited guessing.
     let other = json!({"email": "other@b.example", "password": "a wrong one", "device": device});
     for _ in 0..5 {
         one.post("/login", &other).await;
@@ -216,7 +216,7 @@ async fn who_guesses_does_not_lock_out_who_signed_in_before() {
 }
 
 #[tokio::test]
-async fn only_an_admin_looks_after_accounts() {
+async fn only_admins_manage_accounts() {
     let (tester, one, other) = two().await;
     let admin = tester.admin().await;
     for path in ["/accounts", "/events"] {
@@ -229,16 +229,16 @@ async fn only_an_admin_looks_after_accounts() {
     let changed = admin.patch(&path, json!({"role": "clerk"})).await;
     assert_eq!(changed.body["role"], "clerk");
     assert!(changed.body.get("password").is_none(), "{changed:?}");
-    // It holds for the token they have already.
+    // It applies to their existing token.
     assert_eq!(other.post("/item", json!({"name": "a", "stock": 1})).await.status, 201);
     admin.patch(&path, json!({"blocked": true})).await;
     assert_eq!(other.get("/me").await.status, 401);
 }
 
 #[tokio::test]
-async fn signing_in_takes_the_right_password_and_slows_down_who_guesses() {
+async fn wrong_passwords_are_rejected_and_delayed() {
     let (_tester, one, _) = two().await;
-    // Sent with a token too, which these do not look at.
+    // These ignore the token that is sent.
     let sign_up =
         async |email: &str, password: &str| one.post("/signup", json!({"email": email, "password": password})).await;
     let sign_in =
@@ -250,10 +250,10 @@ async fn signing_in_takes_the_right_password_and_slows_down_who_guesses() {
     assert_eq!(sign_up("a@B.example", "long enough 2").await.status, 409);
     assert_eq!(sign_in("long enough 1").await.status, 200);
     for _ in 0..5 {
-        assert_eq!(sign_in("wrong password").await.error(), "the email or the password is not right");
+        assert_eq!(sign_in("wrong password").await.error(), "wrong email or password");
     }
     assert_eq!(sign_in("long enough 1").await.status, 429);
-    // It does not help to guess all at once.
+    // Concurrent guesses are counted too.
     let sign_in =
         async |password: &str| one.post("/login", json!({"email": "c@d.example", "password": password})).await;
     let guesses = futures_util::future::join_all((0..20).map(|_| sign_in("wrong password"))).await;
@@ -261,7 +261,7 @@ async fn signing_in_takes_the_right_password_and_slows_down_who_guesses() {
 }
 
 #[test]
-fn every_problem_of_the_manifest_is_told_at_once() {
+fn all_problems_of_the_manifest_are_reported() {
     let problems = App::new(
         "
 name: bad
@@ -284,30 +284,30 @@ flows:
     .unwrap_err()
     .join("\n");
     for told in [
-        "records.Note: a name is lowercase",
+        "records.Note: a name must consist of lowercase",
         "records.Note.fields.title: `string` is not a type",
-        "records.runs: the API uses this name itself",
-        "records.runs.fields.id: every record has its own `id`",
-        "records.runs.fields.limit: lists are asked for with that word",
+        "records.runs: this name is reserved by the API",
+        "records.runs.fields.id: every record already has `id`",
+        "records.runs.fields.limit: this is a query parameter of lists",
         "flows.a.as: no role `king` (there is: customer, admin)",
-        "flows.a: the route has `{id}`: say `about: <record>`",
-        "flows.a.steps.three.ask: whoever signs up has this role",
+        "flows.a: the route has `{id}`: add `about: <record>`",
+        "flows.a.steps.three.ask: every new account has this role",
         "flows.a.steps.one.after: no outcome of `two` `nope` (there is: ok)",
         "flows.a.steps.three.after: no step `four`",
-        "flows.a.steps.three: a step is one of",
-        "one, two wait for each other in a circle",
-        "flows.b.on: a flow changes things",
+        "flows.a.steps.three: a step can only have one of",
+        "one, two depend on each other in a cycle",
+        "flows.b.on: flows change data",
         "flows.b.steps.s: `retry` is for `call` steps",
-        "flows.b.steps.s: `timeout` is what",
-        "flows.c.on: say how often",
-        "flows.c.steps.s.of: say which step's field",
+        "flows.b.steps.s: `timeout` is the outcome of",
+        "flows.c.on: add an interval",
+        "flows.c.steps.s.of: add the step and field",
     ] {
         assert!(problems.contains(told), "not told: {told}\n\n{problems}");
     }
 }
 
 #[test]
-fn a_step_without_a_handler_is_told_with_the_line_to_add() {
+fn missing_handlers_are_reported_with_the_line_to_add() {
     let problems =
         App::new(YAML).on("buy.nothing", |_| async { Ok(flow::Reply::done()) }).check().unwrap_err().join("\n");
     assert!(

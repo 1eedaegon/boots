@@ -189,8 +189,7 @@ pub fn test(root: &Path, config: &Workspace, native: bool) -> Result<()> {
     Ok(())
 }
 
-/// Installs what the clients of a workspace share, if it is not there yet or
-/// their manifests have changed since.
+/// Installs the shared npm packages of the clients if they are missing or a manifest has changed.
 pub(super) fn npm_install(root: &Path) -> Result<()> {
     let changed = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
     let installed = changed(&root.join("node_modules/.package-lock.json"));

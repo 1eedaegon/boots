@@ -1,4 +1,4 @@
-//! What is logged and counted of requests, and what is not.
+//! Tests for logs, metrics and readiness.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -31,7 +31,7 @@ flows:
   hold: {on: POST /hold, as: user, steps: {order: , paid: {after: order, wait: paid, of: order.ref, then: [ok, no]}}}
 ";
 
-/// What is logged meanwhile.
+/// Captures log output.
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -56,8 +56,8 @@ impl<'a> MakeWriter<'a> for Log {
 
 impl Log {
     fn new() -> (Self, tracing::subscriber::DefaultGuard) {
-        // `tracing` remembers for all threads which spans nobody wants. With this one, which wants all,
-        // tests that run at the same time do not turn off each other's.
+        // `tracing` caches globally which spans are enabled. This global subscriber enables all of
+        // them, so that parallel tests do not disable each other's spans.
         static ALL: Once = Once::new();
         ALL.call_once(|| {
             let all = tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(std::io::sink);
@@ -72,7 +72,7 @@ impl Log {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// The lines that say `message`.
+    /// The lines with this `message`.
     fn lines(&self, message: &str) -> Vec<Value> {
         let all = self.text();
         let all = all.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
@@ -80,7 +80,7 @@ impl Log {
     }
 }
 
-/// Fails the first time.
+/// An app whose call fails on the first attempt.
 fn app() -> App {
     let failed = Arc::new(AtomicBool::new(false));
     let reads = |body: Value| Some(Signal::new("paid", body["ref"].as_str()?).with(body));
@@ -97,7 +97,7 @@ fn app() -> App {
 }
 
 #[tokio::test]
-async fn no_secret_is_logged() {
+async fn secrets_are_not_logged() {
     let (log, _guard) = Log::new();
     let tester = Tester::new(app());
     let ann = tester.org().await;
@@ -120,7 +120,7 @@ async fn no_secret_is_logged() {
     for outcome in ["ok", "no"] {
         tester.signal(Signal::new("paid", "x").to(outcome).with(json!({"card": "4242 4242"}))).await;
     }
-    assert_eq!(log.lines("ignored a signal that came before, otherwise").len(), 1);
+    assert_eq!(log.lines("ignored a repeated signal with a different outcome").len(), 1);
     tester.post_hook("pay", ("stripe-signature", "t=1,v1=c0ffee"), "{\"card\": \"4242 4242\"}").await;
 
     let more = [&signed_up.body["token"], &invite.body["code"]];
@@ -134,7 +134,7 @@ async fn no_secret_is_logged() {
 }
 
 #[tokio::test]
-async fn what_a_request_brings_about_is_logged_with_its_id() {
+async fn background_work_is_logged_with_the_request_id() {
     let (log, _guard) = Log::new();
     let tester = Tester::new(app());
     let ann = tester.org().await;
@@ -156,7 +156,7 @@ async fn what_a_request_brings_about_is_logged_with_its_id() {
         (&json!("pay"), &json!("charge"), &json!(ann.org()))
     );
     assert_eq!(fields["error"], "the line was cut");
-    // In a span of their own, as the request was answered before.
+    // In a separate span, because the request was answered before.
     for line in [failed, &log.lines("the handler is at it")[1]] {
         assert_eq!(line["spans"][0], json!({"name": "work", "request": "from-the-proxy.1"}), "{line}");
     }
@@ -165,13 +165,13 @@ async fn what_a_request_brings_about_is_logged_with_its_id() {
     let handler = &log.lines("the handler is at it")[1]["spans"][1];
     assert_eq!((&handler["name"], &handler["run"], &handler["attempt"]), (&json!("step"), &fields["run"], &json!(2)));
 
-    // One that is no id is not taken into the log.
+    // A request id with other characters is replaced.
     let answer = tester.router.clone().oneshot(ask("{\"level\": \"x\"}")).await.unwrap();
     assert!(!answer.headers()["x-request-id"].to_str().unwrap().contains("level"));
 }
 
 #[tokio::test]
-async fn what_is_counted_is_served_apart_from_the_app() {
+async fn metrics_are_not_a_route_of_the_app() {
     let tester = Tester::new(app());
     let ann = tester.org().await;
     ann.post("/pay", json!({"card": "1"})).await;
@@ -199,7 +199,7 @@ async fn what_is_counted_is_served_apart_from_the_app() {
     assert!(!text.contains("made-up"));
 }
 
-/// A database that can be cut off.
+/// A store that can be disconnected.
 #[derive(Default)]
 struct Cut(Memory, AtomicBool);
 
@@ -252,11 +252,11 @@ impl Store for Cut {
 }
 
 #[tokio::test]
-async fn the_server_is_ready_while_its_database_answers() {
+async fn ready_depends_on_the_database() {
     let store = Arc::new(Cut::default());
     let tester = Tester::with(app(), Arc::<Cut>::clone(&store));
     let status = async |path: &str| {
-        // Longer than an answer counts.
+        // Longer than the result is cached.
         tokio::time::sleep(requests::COUNTS_FOR).await;
         let request = Request::get(path).body(Body::empty()).unwrap();
         tester.router.clone().oneshot(request).await.unwrap().status()
@@ -270,7 +270,7 @@ async fn the_server_is_ready_while_its_database_answers() {
 }
 
 #[tokio::test]
-async fn an_org_that_is_not_an_id_is_not_logged() {
+async fn invalid_organization_ids_are_not_logged() {
     let (log, _guard) = Log::new();
     let tester = Tester::new(app());
     for request in
@@ -282,7 +282,7 @@ async fn an_org_that_is_not_an_id_is_not_logged() {
 }
 
 #[tokio::test]
-async fn a_request_that_was_cancelled_is_logged_and_counted() {
+async fn cancelled_requests_are_logged_and_counted() {
     let (log, _guard) = Log::new();
     let tester = Tester::new(app());
     let slow = Router::new().route("/slow", get(|| async { tokio::time::sleep(Duration::from_secs(60)).await }));
@@ -294,7 +294,7 @@ async fn a_request_that_was_cancelled_is_logged_and_counted() {
 }
 
 #[tokio::test]
-async fn an_app_keeps_its_own_ready_route() {
+async fn custom_ready_route_replaces_the_default() {
     async fn never() -> StatusCode {
         panic!("no handler is run")
     }
@@ -312,7 +312,7 @@ async fn an_app_keeps_its_own_ready_route() {
 }
 
 #[test]
-fn libraries_are_quiet_unless_they_are_named() {
+fn library_logs_need_an_explicit_target() {
     let logs = |asked: Option<&str>, target: &str, level: tracing::Level| {
         logs::filter(asked).unwrap().would_enable(target, &level)
     };

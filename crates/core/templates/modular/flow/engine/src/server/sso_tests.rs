@@ -1,4 +1,4 @@
-//! Signing in with a provider, against one that runs here.
+//! Tests for sign-in with a provider, using a local provider.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ use crate::sso::Sso;
 pub(super) const ANN: &str = "ann@example.com";
 pub(super) const PASSWORD: &str = "a long password";
 
-/// A key pair of a provider, and what it publishes of it.
+/// A key pair of the provider and its published form.
 struct Pair {
     key: EncodingKey,
     public: Jwk,
@@ -46,7 +46,7 @@ impl Pair {
     }
 }
 
-/// What someone was let in with: the address they were asked at, and the token for the code.
+/// A completed authorization: the redirect URI and the token for the code.
 struct Grant {
     asked: HashMap<String, String>,
     token: String,
@@ -56,14 +56,14 @@ pub(super) struct Provides {
     pub issuer: String,
     pair: Mutex<Pair>,
     grants: Mutex<HashMap<String, Grant>>,
-    /// Whether it takes the secret in the form rather than in a header.
+    /// Whether it expects the secret in the form instead of a header.
     in_form: bool,
-    /// How often it was asked for a token, and what it says of itself.
+    /// The number of token and configuration requests.
     tokens: AtomicUsize,
     looks: AtomicUsize,
-    /// Whether it answers nothing but errors.
+    /// Whether it only returns errors.
     down: AtomicBool,
-    /// Whether it takes codes and never answers.
+    /// Whether token requests hang.
     pub mute: AtomicBool,
 }
 
@@ -104,7 +104,7 @@ async fn discovery(State(fake): State<Fake>) -> Result<Json<Value>, StatusCode> 
     })))
 }
 
-/// Gives the token for a code, once, to who asked for it and shows it.
+/// Exchanges a code for its token, once, for the right client.
 async fn token(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> (StatusCode, Json<Value>) {
     fake.tokens.fetch_add(1, Ordering::SeqCst);
     if fake.mute.load(Ordering::SeqCst) {
@@ -129,8 +129,7 @@ async fn token(State(fake): State<Fake>, headers: HeaderMap, body: Bytes) -> (St
 }
 
 impl Provides {
-    /// Lets someone in at `page` with a token that says `claims` besides the usual, and
-    /// returns what the browser comes back with.
+    /// Authorizes at `page` with a token containing `claims` and returns the redirect parameters.
     pub fn lets_in(&self, page: &str, claims: &Value) -> String {
         let asked = asked_at(page);
         let mut said = json!({
@@ -176,7 +175,7 @@ async fn begun(anyone: &Client) -> (String, String) {
     (said("url"), said("secret"))
 }
 
-/// Where the browser is sent on to, or how it is turned away.
+/// The redirect target or the error.
 async fn onward(anyone: &Client, answer: &str) -> Result<String, u16> {
     let path = format!("/sso/fake/callback?{answer}");
     let response = anyone.asked("GET", &path, &Value::Null, None).await;
@@ -189,7 +188,7 @@ async fn traded(anyone: &Client, onward: &str, secret: &str) -> Answer {
     anyone.post("/sso", json!({"token": token, "secret": secret})).await
 }
 
-/// All of it: who is signed in, or why nobody is.
+/// A complete sign-in: the account or the error.
 async fn through(anyone: &Client, fake: &Provides, claims: Value) -> Result<Answer, String> {
     let (page, secret) = begun(anyone).await;
     let onward = onward(anyone, &fake.lets_in(&page, &claims)).await.unwrap();
@@ -205,7 +204,7 @@ fn id(answer: &Answer) -> &str {
 }
 
 #[tokio::test]
-async fn someone_new_gets_an_account_and_has_it_the_next_time() {
+async fn first_sign_in_creates_an_account_that_is_reused() {
     for in_form in [true, false] {
         let fake = provider(in_form).await;
         let tester = Tester::new(app("", &fake));
@@ -214,12 +213,12 @@ async fn someone_new_gets_an_account_and_has_it_the_next_time() {
         let first = through(&anyone, &fake, json!({})).await.unwrap();
         assert_eq!((first.status, &first.body["account"]["confirmed"]), (200, &json!(true)));
         assert_eq!(anyone.with(&first).get("/me").await.body["email"], json!(ANN));
-        // It is the same person even if the provider has another address for them by now.
+        // Still the same account if the provider reports another address later.
         let again = through(&anyone, &fake, json!({"email": "ann@example.org"})).await.unwrap();
         assert_eq!(id(&again), id(&first));
         let other = through(&anyone, &fake, json!({"sub": "2", "email": "bob@example.com"})).await.unwrap();
         assert_ne!(id(&other), id(&first));
-        // There is no password to sign in with.
+        // The account has no password.
         for password in ["", PASSWORD] {
             assert_eq!(anyone.post("/login", json!({"email": ANN, "password": password})).await.status, 401);
         }
@@ -227,7 +226,7 @@ async fn someone_new_gets_an_account_and_has_it_the_next_time() {
 }
 
 #[tokio::test]
-async fn an_account_whose_address_is_confirmed_is_kept_as_it_is() {
+async fn confirmed_accounts_are_linked_unchanged() {
     let (tester, fake, anyone) = open("").await;
     let ann = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
     ann.post("/me/confirm", json!({"token": tester.link(ANN, "confirm").unwrap()})).await;
@@ -238,7 +237,7 @@ async fn an_account_whose_address_is_confirmed_is_kept_as_it_is() {
 }
 
 #[tokio::test]
-async fn whoever_signed_up_with_the_address_before_is_put_out() {
+async fn unconfirmed_accounts_lose_password_and_sessions_when_linked() {
     let (_tester, fake, anyone) = open("").await;
     let eve = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
     let made = eve.post("/api-keys", json!({"name": "later"})).await;
@@ -252,10 +251,10 @@ async fn whoever_signed_up_with_the_address_before_is_put_out() {
 }
 
 #[tokio::test]
-async fn nothing_changes_until_who_began_it_trades_the_token() {
+async fn accounts_change_only_after_the_token_exchange() {
     let (_tester, fake, anyone) = open("").await;
     let bob = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
-    // A page that someone else opened for them has them come back signed in at the provider.
+    // A sign-in started by an attacker and completed by the victim.
     let (page, _) = begun(&anyone).await;
     onward(&anyone, &fake.lets_in(&page, &json!({}))).await.unwrap();
     assert_eq!(bob.get("/me").await.body["confirmed"], json!(false));
@@ -263,14 +262,14 @@ async fn nothing_changes_until_who_began_it_trades_the_token() {
 }
 
 #[tokio::test]
-async fn an_address_is_confirmed_before_the_account_is_in_an_organization() {
+async fn joining_an_organization_requires_a_confirmed_address() {
     let (tester, fake, anyone) = open("orgs: [owner, member]\n").await;
     let owner = tester.org().await;
     let code = || async {
         let invites = format!("/orgs/{}/invites", owner.org());
         json!({"code": owner.post(&invites, json!({"grade": "member"})).await.body["code"]})
     };
-    // Whoever signs up with the address of another cannot have them in an organization.
+    // Signing up with someone else's address must not bring them into an organization.
     let eve = anyone.with(&anyone.post("/signup", json!({"email": ANN, "password": PASSWORD})).await);
     assert_eq!(eve.post("/orgs", json!({"name": "trap"})).await.status, 403);
     assert_eq!(eve.post("/join", code().await).await.status, 403);
@@ -281,17 +280,17 @@ async fn an_address_is_confirmed_before_the_account_is_in_an_organization() {
 }
 
 #[tokio::test]
-async fn no_provider_opens_the_account_of_an_admin_by_its_email() {
+async fn admin_accounts_are_not_matched_by_email() {
     let (tester, fake, anyone) = open("").await;
     let account = json!({"email": ANN, "password": PASSWORD, "role": "admin"});
     assert_eq!(tester.admin().await.post("/accounts", account).await.status, 201);
-    assert!(through(&anyone, &fake, json!({})).await.unwrap_err().contains("an admin"));
+    assert!(through(&anyone, &fake, json!({})).await.unwrap_err().contains("admin accounts"));
     // It keeps its password.
     assert_eq!(anyone.post("/login", json!({"email": ANN, "password": PASSWORD})).await.status, 200);
 }
 
 #[tokio::test]
-async fn an_address_that_the_provider_does_not_vouch_for_counts_for_nothing() {
+async fn unverified_provider_emails_are_refused() {
     let (_tester, fake, anyone) = open("").await;
     for claims in [
         json!({"email_verified": false}),
@@ -301,16 +300,16 @@ async fn an_address_that_the_provider_does_not_vouch_for_counts_for_nothing() {
         json!({"email": "x<ann@example.com>"}),
     ] {
         let why = through(&anyone, &fake, claims.clone()).await.unwrap_err();
-        assert!(why.contains("does not say"), "{claims}: {why}");
+        assert!(why.contains("not verified"), "{claims}: {why}");
     }
     assert_eq!(through(&anyone, &fake, json!({"email_verified": "true"})).await.unwrap().status, 200);
 }
 
 #[tokio::test]
-async fn a_token_that_is_not_for_this_sign_in_signs_nobody_in() {
+async fn tokens_of_other_sign_ins_are_rejected() {
     let (_tester, fake, anyone) = open("").await;
     for claims in [
-        json!({"nonce": "of another"}),
+        json!({"nonce": "to another"}),
         json!({"nonce": null}),
         json!({"aud": "another app"}),
         json!({"aud": ["test", "another app"]}),
@@ -327,7 +326,7 @@ async fn a_token_that_is_not_for_this_sign_in_signs_nobody_in() {
 }
 
 #[tokio::test]
-async fn a_token_that_the_provider_did_not_sign_signs_nobody_in() {
+async fn tokens_with_invalid_signatures_are_rejected() {
     let (_tester, fake, anyone) = open("").await;
     let claims = |asked: &HashMap<String, String>| {
         json!({"iss": fake.issuer, "aud": "test", "sub": "1", "nonce": asked["nonce"], "email": ANN,
@@ -337,7 +336,7 @@ async fn a_token_that_the_provider_did_not_sign_signs_nobody_in() {
         // Another key under the same name, and under one that is not known.
         &|claims| Pair::new("one").sign(claims),
         &|claims| Pair::new("two").sign(claims),
-        // Not signed at all, and with what everyone can read as the secret.
+        // Unsigned, and signed with the public key as a shared secret.
         &|claims| {
             let part = |value: &Value| super::base64url(value.to_string().as_bytes());
             format!("{}.{}.", part(&json!({"alg": "none"})), part(claims))
@@ -358,12 +357,12 @@ async fn a_token_that_the_provider_did_not_sign_signs_nobody_in() {
 }
 
 #[tokio::test]
-async fn an_answer_counts_only_for_what_was_asked_here() {
+async fn responses_need_a_state_signed_by_this_app() {
     let (tester, fake, anyone) = open("").await;
     let (page, _) = begun(&anyone).await;
     let answer = fake.lets_in(&page, &json!({}));
     let state = asked_at(&page)["state"].clone();
-    // Another state than was signed, none, and one signed for something else.
+    // A wrong state, a missing one, and one signed for another purpose.
     let other = answer.replace("state=fake.web", "state=fake.app");
     for odd in [other.as_str(), "code=x", "code=x&state=fake.web.9999999999999.a.b.c", ""] {
         assert_eq!(onward(&anyone, odd).await, Err(400), "{odd}");
@@ -372,16 +371,16 @@ async fn an_answer_counts_only_for_what_was_asked_here() {
     assert_eq!(error(onward(&anyone, &format!("error=access_denied&state={state}")).await), "cancelled");
     assert_eq!(error(onward(&anyone, &format!("{answer}&iss=https://example.com")).await), "failed");
     assert_eq!(error(onward(&anyone, &format!("code=made-up&state={state}")).await), "failed");
-    // One sign-in has the provider asked once.
+    // Each sign-in sends one request to the provider.
     assert_eq!(error(onward(&anyone, &answer).await), "failed", "it was answered before");
     assert_eq!(fake.tokens.load(Ordering::SeqCst), 1);
     let answer = fake.lets_in(&begun(&anyone).await.0, &json!({}));
     tester.later("11m").await;
-    assert_eq!(error(onward(&anyone, &answer).await), "failed", "it took too long");
+    assert_eq!(error(onward(&anyone, &answer).await), "failed", "timed out");
 }
 
 #[tokio::test]
-async fn an_answer_counts_only_where_its_provider_sends_people_back_to() {
+async fn responses_must_use_the_redirect_uri_of_their_provider() {
     let (fake, other) = (provider(false).await, provider(false).await);
     let anyone =
         Tester::new(app("", &fake).sso(Sso::new("other", "Other", &other.issuer))).customer().await.signed_out();
@@ -392,7 +391,7 @@ async fn an_answer_counts_only_where_its_provider_sends_people_back_to() {
 }
 
 #[tokio::test]
-async fn what_the_browser_comes_back_with_is_worth_nothing_without_the_secret() {
+async fn browser_token_is_useless_without_the_secret() {
     let (tester, fake, anyone) = open("").await;
     let (page, secret) = begun(&anyone).await;
     let (_, others) = begun(&anyone).await;
@@ -402,7 +401,7 @@ async fn what_the_browser_comes_back_with_is_worth_nothing_without_the_secret() 
     }
     let signed_in = traded(&anyone, &back, &secret).await;
     assert_eq!(signed_in.status, 200);
-    // A session is no such token, nor the other way round.
+    // A session token is not accepted here, nor the reverse.
     let session = signed_in.body["token"].as_str().unwrap();
     assert_eq!(anyone.post("/sso", json!({"token": session, "secret": secret})).await.status, 400);
     assert_eq!(anyone.with_key(back.rsplit_once('=').unwrap().1).get("/me").await.status, 401);
@@ -411,7 +410,7 @@ async fn what_the_browser_comes_back_with_is_worth_nothing_without_the_secret() 
 }
 
 #[tokio::test]
-async fn who_is_blocked_or_has_no_account_where_only_admins_open_them_stays_out() {
+async fn blocked_or_unknown_users_cannot_sign_in_when_signup_is_closed() {
     let (tester, fake, anyone) = open("signup: closed\n").await;
     assert!(through(&anyone, &fake, json!({})).await.unwrap_err().contains("ask an admin"));
     let admin = tester.admin().await;
@@ -419,7 +418,7 @@ async fn who_is_blocked_or_has_no_account_where_only_admins_open_them_stays_out(
     let opened = admin.post("/accounts", account).await;
     let signed_in = through(&anyone, &fake, json!({})).await.unwrap();
     assert_eq!(id(&signed_in), opened.body["id"].as_str().unwrap());
-    // Between coming back and trading, and after.
+    // Between the redirect and the exchange, and afterwards.
     let (page, secret) = begun(&anyone).await;
     let back = onward(&anyone, &fake.lets_in(&page, &json!({}))).await.unwrap();
     admin.patch(&format!("/accounts/{}", id(&signed_in)), json!({"blocked": true})).await;
@@ -430,14 +429,14 @@ async fn who_is_blocked_or_has_no_account_where_only_admins_open_them_stays_out(
 }
 
 #[tokio::test]
-async fn two_at_once_get_one_account() {
+async fn concurrent_sign_ins_create_one_account() {
     let (_tester, fake, anyone) = open("").await;
     let (one, other) = tokio::join!(through(&anyone, &fake, json!({})), through(&anyone, &fake, json!({})));
     assert_eq!(id(&one.unwrap()), id(&other.unwrap()));
 }
 
 #[tokio::test]
-async fn an_installed_app_is_opened_by_its_scheme() {
+async fn installed_apps_are_opened_by_their_scheme() {
     let (_tester, fake, anyone) = open("").await;
     let begun = anyone.post("/sso/fake", json!({"app": true})).await;
     let back = onward(&anyone, &fake.lets_in(begun.body["url"].as_str().unwrap(), &json!({}))).await.unwrap();
@@ -445,7 +444,7 @@ async fn an_installed_app_is_opened_by_its_scheme() {
     let signed_in = anyone.post("/sso", json!({"token": token, "secret": begun.body["secret"]})).await;
     assert_eq!(signed_in.status, 200);
 
-    // Or by an address that its domain gives to it.
+    // Or by an address linked to the app by its domain.
     let linked = app("", &fake).app_link("https://app.test/open");
     let anyone = Tester::new(linked).customer().await;
     let begun = anyone.post("/sso/fake", json!({"app": true})).await;
@@ -458,7 +457,7 @@ async fn an_installed_app_is_opened_by_its_scheme() {
 }
 
 #[tokio::test]
-async fn new_keys_of_a_provider_are_asked_for() {
+async fn rotated_provider_keys_are_fetched() {
     let fake = provider(false).await;
     let mut oidc = Oidc::new().unwrap();
     let by = Provider { issuer: fake.issuer.clone(), id: "test".to_owned(), secret: "a secret".to_owned() };
@@ -466,7 +465,7 @@ async fn new_keys_of_a_provider_are_asked_for() {
     let page = oidc.page(&by, "s", &asked).await.unwrap();
     *fake.pair.lock().unwrap() = Pair::new("two");
     let code = |answer: String| answer.split(['=', '&']).nth(1).unwrap().to_owned();
-    // Not for each token that names another key, though.
+    // But not for every token with an unknown key.
     assert!(oidc.identity(&by, &code(fake.lets_in(&page, &json!({}))), &asked).await.is_err());
     oidc.again = Duration::ZERO;
     let who = oidc.identity(&by, &code(fake.lets_in(&page, &json!({}))), &asked).await.unwrap();
@@ -474,7 +473,7 @@ async fn new_keys_of_a_provider_are_asked_for() {
 }
 
 #[tokio::test]
-async fn a_provider_is_asked_once_for_many_and_not_at_once_again_if_it_fails() {
+async fn provider_requests_are_shared_and_failures_are_cached() {
     let fake = provider(false).await;
     let mut oidc = Oidc::new().unwrap();
     let by = Provider { issuer: fake.issuer.clone(), id: "test".to_owned(), secret: "a secret".to_owned() };
@@ -489,18 +488,18 @@ async fn a_provider_is_asked_once_for_many_and_not_at_once_again_if_it_fails() {
     oidc = Oidc::new().unwrap();
     let (one, other) = tokio::join!(oidc.page(&by, "s", &asked), oidc.page(&by, "s", &asked));
     assert_eq!((one.is_ok(), other.is_ok(), looks()), (true, true, 2));
-    // What it said before serves on while it fails.
+    // The cached configuration is used while requests fail.
     fake.down.store(true, Ordering::SeqCst);
     oidc.again = Duration::ZERO;
     *fake.pair.lock().unwrap() = Pair::new("two");
     let page = oidc.page(&by, "s", &asked).await.unwrap();
     let code = fake.lets_in(&page, &json!({})).split(['=', '&']).nth(1).unwrap().to_owned();
-    assert!(oidc.identity(&by, &code, &asked).await.unwrap_err().contains("a key it does not name"));
+    assert!(oidc.identity(&by, &code, &asked).await.unwrap_err().contains("an unknown key"));
     assert_eq!(looks(), 3);
 }
 
 #[tokio::test]
-async fn a_provider_that_does_not_answer_does_not_hold_up_another() {
+async fn slow_providers_do_not_block_others() {
     let (mute, fake, oidc) = (provider(false).await, provider(false).await, Arc::new(Oidc::new().unwrap()));
     mute.mute.store(true, Ordering::SeqCst);
     let by =
@@ -521,7 +520,7 @@ async fn a_provider_that_does_not_answer_does_not_hold_up_another() {
 }
 
 #[test]
-fn a_provider_is_only_asked_over_tls() {
+fn providers_require_tls() {
     for sound in ["https://accounts.example.com", "http://localhost:9000/a", "http://127.0.0.1:1", "http://[::1]:1"] {
         assert!(sound_url(sound).is_ok(), "{sound}");
     }

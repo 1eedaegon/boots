@@ -6,7 +6,8 @@ fn project_info() -> &'static str {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
-    // An address that opens the app goes to the window there is, not to a second one.
+    // If the app is opened by an address while running, the address is passed to the existing
+    // window.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
         use tauri::Manager;
@@ -19,7 +20,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![project_info])
         .setup(|_app| {
-            // Elsewhere, installing the app does this.
+            // On other systems the installer does this.
             #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;

@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Without signing in, so only for this machine.
+/// Without authentication, so only on localhost.
 fn routes(server: Server) -> axum::Router {
     let reads = server.clone();
     let record = move |Path((owner, key)): Path<(String, String)>| async move {
@@ -64,7 +64,7 @@ impl Serving {
         Err("the server does not answer".into())
     }
 
-    /// As a crash would: SIGKILL, with requests under way.
+    /// SIGKILL with active requests, like a crash.
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -77,7 +77,7 @@ impl Drop for Serving {
     }
 }
 
-/// Whether it was recorded, and new; an error if it may be either.
+/// Whether the record was new, or an error if that is unknown.
 async fn record(client: &reqwest::Client, owner: &str, key: u64) -> Outcome<bool> {
     let answer = client.post(format!("http://{ADDRESS}/load/{owner}/{key}")).send().await?.error_for_status()?;
     Ok(answer.text().await? == "true")
@@ -87,7 +87,7 @@ async fn used(owner: &str) -> Outcome<u64> {
     Ok(reqwest::get(format!("http://{ADDRESS}/load/{owner}")).await?.error_for_status()?.text().await?.parse()?)
 }
 
-/// Records for `time` with `at_once` requests at a time, and says how long each took.
+/// Records usage for `time` with `at_once` concurrent requests and prints the latencies.
 async fn load(owner: &str, at_once: usize, time: Duration) -> Outcome<Vec<Duration>> {
     let (next, client) = (Arc::new(AtomicU64::new(0)), reqwest::Client::new());
     let until = Instant::now() + time;
@@ -136,7 +136,7 @@ async fn measure() -> Outcome<()> {
     killed(serving, &format!("load-{run}-killed")).await
 }
 
-/// Kills the server while it records, sends all of it again and looks at the total.
+/// Kills the server under load, sends everything again and checks the total.
 async fn killed(mut serving: Serving, owner: &str) -> Outcome<()> {
     let (next, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     let answered = Arc::new(Mutex::new(Vec::new()));

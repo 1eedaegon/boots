@@ -1,10 +1,9 @@
-//! API keys, for programs. A key gets at records, flows and the runs it started,
-//! and at nothing that is for a person: accounts, members, keys, or what a step
-//! asks.
+//! API keys for programs. A key can access records, flows and the runs it started, but not
+//! accounts, members, keys or `ask` steps.
 //!
-//! It is bound to an organization and a grade in it or, in an app without
-//! organizations, to the account and the role of whoever made it. It holds as
-//! long as its maker may make it, since they may have kept a copy.
+//! It has an organization and a grade in it or, in an app without organizations, the account and
+//! role of its creator. It is valid only while its creator could create it, since they may have
+//! kept a copy.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -24,10 +23,10 @@ use crate::engine::{Fallible, Fault};
 use crate::store::{Key, Listed};
 use crate::tx::{Author, Tx};
 
-/// What each begins with, so that tools that look for leaked secrets know one.
+/// The prefix of a key, so that secret scanners recognize it.
 pub(super) const PREFIX: &str = "boots_key_";
 const MOST_DAYS: i64 = 3_650;
-/// How many an organization or an account may have.
+/// The maximum number of keys per organization or account.
 const MOST_KEYS: i64 = 100;
 
 pub(super) fn routes(routes: Routes, orgs: bool) -> Routes {
@@ -40,7 +39,7 @@ fn seen(key: &ApiKey, id: &str) -> Value {
 }
 
 impl Auth {
-    /// Who sends a request, be it a person or a program with an API key.
+    /// The caller of a request: a person or an API key.
     pub async fn caller_or_key(&self, headers: &HeaderMap) -> Fallible<Caller> {
         let Some(key) = bearer(headers).filter(|given| given.starts_with(PREFIX)) else {
             return self.anyone(headers).await;
@@ -50,15 +49,15 @@ impl Auth {
         Ok(caller)
     }
 
-    /// The same for what is of an organization, or of an account if not `of_org`.
-    /// A key names its organization itself, but not another than the request does.
+    /// The same for data of an organization, or of an account if not `of_org`. A key implies its
+    /// organization, and the request must not name another one.
     pub async fn key_in(&self, headers: &HeaderMap, of_org: bool, org: Option<&str>) -> Fallible<Option<Caller>> {
         let Some(key) = bearer(headers).filter(|given| given.starts_with(PREFIX)) else {
             return Ok(None);
         };
         let caller = self.key_caller(key).await?;
         if caller.member.is_some() != of_org {
-            return Err(Fault::new(403, "this key does not get at that: it is bound to an organization or an account"));
+            return Err(Fault::new(403, "this key has no access to that: it belongs to an organization or an account"));
         }
         if of_org {
             its_own(&caller, headers, org)?;
@@ -78,15 +77,15 @@ impl Auth {
         if kept.used != Some(today) {
             let used = ApiKey { used: Some(today), ..kept };
             tx.put(at, &doc.owner, Some(text(&used)?), None).await?;
-            // If another request was first, or the key was revoked meanwhile, that stands.
+            // If another request changed it, or the key was revoked in between, that change is
+            // kept.
             tx.commit().await?;
         }
         Ok(caller)
     }
 }
 
-/// Turns a key away if the request names, by its path or `x-org`, another
-/// organization than that of the key.
+/// Rejects a key if the path or `x-org` names another organization than its own.
 fn its_own(caller: &Caller, headers: &HeaderMap, org: Option<&str>) -> Fallible<()> {
     let named = org.or_else(|| headers.get(IN_ORG).map(|named| named.to_str().unwrap_or_default()));
     if named.is_some() && named != caller.org() { Err(missing("organization")) } else { Ok(()) }
@@ -96,8 +95,8 @@ fn text(key: &ApiKey) -> Fallible<Value> {
     serde_json::to_value(key).map_err(|error| Fault::new(500, error.to_string()))
 }
 
-/// Whose keys a request is about: those of the organization in the path or of the
-/// caller, and since when they may make them.
+/// The owner of the keys: the organization in the path or the caller. Also returns their `manages`
+/// or `standing` value.
 async fn owner(api: &Api, tx: &mut Tx, caller: &Caller, org: Option<&str>) -> Fallible<(String, Since)> {
     match org {
         Some(org) => api.manager_of(tx, caller, org).await.map(|since| (org.to_owned(), since)),
@@ -118,15 +117,15 @@ async fn keys(State(api): Shared, headers: HeaderMap, given: Given, Query(page):
     Ok(page.of(seen.collect()))
 }
 
-/// Makes a key, which is told here and not kept.
+/// Creates a key. It is returned once and not stored.
 async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes) -> Answered {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct New {
         name: String,
-        /// Needed for an organization; else it is the role of the account.
+        /// Required for an organization. Otherwise the role of the account is used.
         grade: Option<String>,
-        /// For how long it holds; for good if left out.
+        /// Validity in days; unlimited if missing.
         days: Option<i64>,
     }
     let caller = api.auth.anyone(&headers).await?;
@@ -138,17 +137,17 @@ async fn make(State(api): Shared, headers: HeaderMap, given: Given, bytes: Bytes
         let New { name, grade, days } = body(bytes)?;
         let grade = match (org, grade) {
             (Some(_), Some(grade)) => api.known_grade(&grade).map(|()| grade)?,
-            (Some(_), None) => return Err(Fault::new(400, "say the `grade` the key has")),
-            (None, Some(_)) => return Err(Fault::new(400, "a key has the role of whoever makes it")),
-            (None, None) if caller.is_admin() => return Err(Fault::new(403, "a key cannot be an admin's")),
+            (Some(_), None) => return Err(Fault::new(400, "`grade` is required")),
+            (None, Some(_)) => return Err(Fault::new(400, "a key has the role of its creator; leave out `grade`")),
+            (None, None) if caller.is_admin() => return Err(Fault::new(403, "an admin cannot create API keys")),
             (None, None) => caller.role.clone(),
         };
         if days.is_some_and(|days| !(1..=MOST_DAYS).contains(&days)) {
-            return Err(Fault::new(400, format!("`days` is from 1 to {MOST_DAYS}")));
+            return Err(Fault::new(400, format!("`days` must be 1 to {MOST_DAYS}")));
         }
         let there = Listed { kind: API_KEYS, owner: Some(&owner), limit: MOST_KEYS, ..Listed::default() };
         if i64::try_from(api.engine.store.list(there).await?.len()).is_ok_and(|count| count >= MOST_KEYS) {
-            return Err(Fault::new(409, format!("there are {MOST_KEYS} keys already; revoke one first")));
+            return Err(Fault::new(409, format!("there are already {MOST_KEYS} keys; revoke one first")));
         }
         let made = ApiKey {
             name: sound_name(&name)?,

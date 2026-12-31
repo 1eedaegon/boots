@@ -1,7 +1,7 @@
-//! Where the log goes: to standard error, and with the feature `otel` to a collector as well.
+//! Log output: to standard error and, with the feature `otel`, traces to a collector.
 //!
-//! `RUST_LOG` says what is logged (`info` if it is not set, or such as `warn,flow=debug`), and
-//! `LOG_FORMAT=json` that each line is an object.
+//! `RUST_LOG` sets the level (default `info`; per crate: `warn,flow=debug`). `LOG_FORMAT=json`
+//! writes one JSON object per line.
 
 use std::io::IsTerminal;
 
@@ -13,8 +13,8 @@ use tracing_subscriber::{Layer, Registry, fmt};
 
 use super::{Outcome, var};
 
-/// What libraries log below this is only of use to their makers, and may hold what was sent. It
-/// is logged if `RUST_LOG` names the library.
+/// Libraries whose log lines below `warn` are hidden: they are mostly of internal interest and can
+/// contain request data. Name a library in `RUST_LOG` to see them.
 const LIBRARIES: [&str; 10] = [
     "h2",
     "hyper",
@@ -30,10 +30,10 @@ const LIBRARIES: [&str; 10] = [
 
 type Out = Box<dyn Layer<Registry> + Send + Sync>;
 
-/// Sends what is left when the server stops.
+/// Sends the remaining spans when the server stops.
 pub(super) struct Sending(#[cfg(feature = "otel")] Option<opentelemetry_sdk::trace::SdkTracerProvider>);
 
-/// Has the log written from now on, unless the app has set that up itself.
+/// Starts logging, unless the app has installed its own subscriber.
 pub(super) fn start(name: &str) -> Outcome<Sending> {
     let filter = filter(var("RUST_LOG").as_deref())?;
     let (spans, sending) = exported(name)?;
@@ -43,7 +43,7 @@ pub(super) fn start(name: &str) -> Outcome<Sending> {
         .with(filter)
         .try_init();
     if !cfg!(feature = "otel") && var(ENDPOINT).is_some() {
-        tracing::warn!("{ENDPOINT} is set, but `flow` is built without its feature `otel`: it sends no traces");
+        tracing::warn!("{ENDPOINT} is set, but no traces are sent: `flow` is built without the feature `otel`");
     }
     Ok(sending)
 }
@@ -69,7 +69,7 @@ fn exported(_: &str) -> Outcome<(Option<Out>, Sending)> {
     Ok((None, Sending()))
 }
 
-/// Where a collector takes spans. The library reads the rest of `OTEL_*` as well.
+/// The address of the collector. The library also reads the other `OTEL_*` variables.
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 #[cfg(feature = "otel")]

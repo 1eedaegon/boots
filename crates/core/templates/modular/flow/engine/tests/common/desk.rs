@@ -1,4 +1,4 @@
-//! An app of organizations whose handlers try to reach what is not theirs.
+//! An app with organizations whose handlers try to access data of other organizations.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 
 pub const YAML: &str = include_str!("../desk.yaml");
 
-/// Holds the step `think.long` until a test did something meanwhile.
+/// Blocks the step `think.long` until the test has done something.
 #[derive(Default)]
 pub struct Held {
     began: Notify,
@@ -16,7 +16,7 @@ pub struct Held {
 
 #[allow(dead_code, reason = "only some tests hold it")]
 impl Held {
-    /// Does `work` while the step is under way, and then lets it go on.
+    /// Runs `work` while the step is active, then releases it.
     pub async fn meanwhile<T>(&self, work: impl Future<Output = T>) -> T {
         self.began.notified().await;
         let done = work.await;
@@ -78,7 +78,7 @@ fn desk_held(held: Option<Arc<Held>>) -> App {
         })
 }
 
-/// Tries to get at the project that the input names, by each way there is.
+/// Tries every way to access the project in the input.
 async fn reach(cx: Cx) -> Result {
     let input: Value = cx.input()?;
     let id = input["project"].as_str().unwrap_or_default();
@@ -116,7 +116,7 @@ async fn over(app: App) -> Tester {
     }
 }
 
-/// The id of a new project named `x`, made by `who`.
+/// The id of a new project named `x`, created by `who`.
 pub async fn project(who: &Client) -> String {
     let made = who.post("/project", json!({"name": "x"})).await;
     assert_eq!(made.status, 201, "{made:?}");

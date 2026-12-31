@@ -1,9 +1,8 @@
-//! Mail with links: to set a new password, to confirm an address and to join an
-//! organization.
+//! Mail with links: to reset a password, confirm an address or join an organization.
 //!
-//! A flow of the engine's own sends it, so it is tried again like any call. The run
-//! and the store hold what the link is for and never the link: that is signed when
-//! it is sent, with the key of the app.
+//! It is sent by a flow of the engine, so it is retried like any call. The run and the store
+//! contain the purpose of the link but never the link itself, which is signed with the key of the
+//! app when the mail is sent.
 
 use std::sync::Arc;
 
@@ -28,29 +27,29 @@ use crate::spec::{CALL_TIMEOUT_MS, Flow, Kind, Step, Trigger};
 use crate::store::Key;
 use crate::tx::{Author, Tx};
 
-/// The flow that sends letters, and its one step. No flow of an app begins with `_`.
+/// The flow that sends letters, and its only step. Names of app flows cannot start with `_`.
 const FLOW: &str = "_mail";
 const STEP: &str = "send";
-/// What starts it.
+/// The event that starts it.
 const DUE: &str = "_mail.due";
-/// How many letters of a kind went to an address lately.
+/// Recently sent letters per address and kind.
 pub(crate) const SENT: &str = "_sent";
 pub(super) const HOUR_MS: i64 = 3_600_000;
-/// How long a link holds that sets a password.
+/// Validity of a password reset link.
 const RESET_MS: i64 = HOUR_MS;
-/// How long one holds that confirms an address.
+/// Validity of a confirmation link.
 const CONFIRM_MS: i64 = DAY_MS;
-/// How many letters of a kind an address gets in an hour. Each link holds that long.
+/// The maximum number of letters of a kind per address and hour. Each link is valid that long.
 const MOST_AN_HOUR: u64 = 3;
 
 /// A letter to be sent.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(super) enum Due {
-    /// To whoever has an account with this email, if anyone does.
+    /// To the account with this email, if there is one.
     Reset {
         email: String,
-        /// Until when the link holds. Set here, so that it is the same link if it is sent again.
+        /// Expiry of the link. Set here, so that a retry sends the same link.
         until: i64,
     },
     Confirm {
@@ -69,15 +68,15 @@ impl Due {
     }
 }
 
-/// What letters are made with.
+/// What is needed to create letters.
 pub(super) struct Letters {
     pub signer: Signer,
-    /// The address of the web app, which links begin with.
+    /// The address of the web app, used in links.
     pub url: String,
     pub words: Words,
 }
 
-/// Has `app` send letters.
+/// Adds the letter flow to `app`.
 pub(super) fn with(app: App, letters: Letters) -> App {
     let step = Step {
         name: STEP.to_owned(),
@@ -105,27 +104,27 @@ pub(super) fn with(app: App, letters: Letters) -> App {
     })
 }
 
-/// Has a letter be sent once `tx` is committed.
+/// Sends a letter after `tx` is committed.
 pub(super) fn tell_due(tx: &mut Tx, due: Due, by: &str) {
     let data = serde_json::to_value(due).unwrap_or_default();
     let author = Author { by: by.to_owned(), ..Author::default() };
     tx.tell(DUE.to_owned(), &Key::new(FLOW, ""), data, &author);
 }
 
-/// Counts one more of `what`, and turns it away if there were `most` within `window`.
+/// Increments the counter `what`, or fails if there were already `most` within `window`.
 pub(super) async fn count(tx: &mut Tx, what: &str, most: u64, window: i64) -> Fallible<()> {
     let key = Key::new(SENT, what);
     let kept = tx.get(&key).await?.body.unwrap_or_default();
     let since = kept["since"].as_i64().filter(|since| since + window > tx.now);
     let count = since.map_or(0, |_| kept["count"].as_u64().unwrap_or(0));
     if count >= most {
-        return Err(Fault::new(429, "too much mail was sent already; try again later"));
+        return Err(Fault::new(429, "too much mail was sent; try again later"));
     }
     let kept = json!({"since": since.unwrap_or(tx.now), "count": count + 1});
     Ok(tx.put(key, "", Some(kept), None).await?)
 }
 
-/// Counts one more letter of `kind` to `email`.
+/// Increments the counter of letters of `kind` to `email`.
 pub(super) async fn count_to(tx: &mut Tx, kind: &str, email: &str) -> Fallible<()> {
     count(tx, &format!("{kind} {email}"), MOST_AN_HOUR, HOUR_MS).await
 }
@@ -142,7 +141,7 @@ impl Letters {
         Ok(Reply::done())
     }
 
-    /// To whom a letter goes, and its link; none if there is nobody to write to by now.
+    /// The recipient and the link of a letter, or none if it is no longer needed.
     async fn addressed(&self, tx: &mut Tx, due: Due) -> Fallible<Option<(String, Letter, String)>> {
         match due {
             Due::Reset { email, until } => {
@@ -165,7 +164,7 @@ impl Letters {
     }
 }
 
-/// What the link in a letter says: for which account, until when.
+/// The content of a link: account and expiry.
 struct Said<'a> {
     account: &'a str,
     until: i64,
@@ -179,7 +178,7 @@ impl<'a> Said<'a> {
 }
 
 impl Signer {
-    /// Signed over the epoch, which a new password raises: so it is used once.
+    /// The signature includes the epoch, which a new password increments, so the link works once.
     fn reset(&self, id: &str, account: &Account, until: i64) -> String {
         let said = format!("{id}.{until}");
         format!("{said}.{}", self.signature("reset", &format!("{said} {}", account.epoch)))
@@ -192,16 +191,16 @@ impl Signer {
 }
 
 fn gone() -> Fault {
-    Fault::new(400, "this link does not hold any more; ask for a new one")
+    Fault::new(400, "this link is no longer valid; request a new one")
 }
 
 impl Auth {
     pub(super) fn sends_links(&self) -> Fallible<()> {
-        if self.links { Ok(()) } else { Err(Fault::new(503, "this server sends no mail")) }
+        if self.links { Ok(()) } else { Err(Fault::new(503, "this server cannot send mail")) }
     }
 
-    /// Has a link sent to `email`. Whether it has an account is looked up later, in
-    /// the flow that sends it, so neither the answer nor the time it takes tells.
+    /// Sends a link to `email`. The account is looked up later in the flow, so neither the response
+    /// nor its duration reveals whether it exists.
     async fn forgot(&self, email: &str) -> Fallible<()> {
         self.sends_links()?;
         let email = &sound_email(email)?;
@@ -214,7 +213,7 @@ impl Auth {
         self.engine.committed(work).await
     }
 
-    /// Sets a new password with the link of a mail, which signs out everywhere.
+    /// Sets a new password with a mailed link and ends all sessions.
     async fn reset(&self, token: &str, password: String) -> Fallible<serde_json::Value> {
         let (said, signature) = token.rsplit_once('.').ok_or_else(gone)?;
         let Said { account: id, until } = Said::read(said).ok_or_else(gone)?;
@@ -227,7 +226,7 @@ impl Auth {
         if !holds(&account, tx.now) {
             return Err(gone());
         }
-        // Only now, since it takes long.
+        // Hashed only now, because it is slow.
         let (password, holds) = (&self.hashed(password).await?, &holds);
         let work = |mut tx: Tx| async move {
             let was = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
@@ -237,7 +236,8 @@ impl Auth {
             let account = Account {
                 password: password.clone(),
                 epoch: was.epoch + 1,
-                // Whoever signed up with an address that was not theirs keeps no API key either.
+                // If someone signed up with an address that was not theirs, their API keys are
+                // revoked too.
                 standing: was.standing + i64::from(!was.confirmed),
                 confirmed: true,
                 signed_out: Vec::new(),
@@ -257,7 +257,7 @@ impl Auth {
         let work = |mut tx: Tx| async move {
             let account = Account::read(&tx.get(&Key::new(ACCOUNTS, id)).await?)?;
             if account.confirmed {
-                return Err(Fault::new(409, "this address is confirmed already"));
+                return Err(Fault::new(409, "this address is already confirmed"));
             }
             count_to(&mut tx, "confirm", &account.email).await?;
             let due = Due::confirm(id, tx.now);
@@ -267,8 +267,8 @@ impl Auth {
         self.engine.committed(work).await
     }
 
-    /// Confirms the address of the caller. They have to be signed in: whoever gets
-    /// the mail may not be who signed up with their address.
+    /// Confirms the address of the caller. They must be signed in, because the recipient of the
+    /// mail may not be the person who signed up.
     async fn confirm(&self, headers: &HeaderMap, token: &str) -> Fallible<serde_json::Value> {
         let id = &self.caller(headers).await?.account;
         let (said, signature) = token.rsplit_once('.').ok_or_else(gone)?;
@@ -330,7 +330,7 @@ async fn confirm(State(api): Shared, headers: HeaderMap, bytes: Bytes) -> Answer
     struct Link {
         token: String,
     }
-    // Who asks is looked at first: the body tells nobody else anything.
+    // The caller is checked first, so that errors about the body are not shown to others.
     api.auth.caller(&headers).await?;
     Ok(Json(api.auth.confirm(&headers, &body::<Link>(&bytes)?.token).await?).into_response())
 }

@@ -1,4 +1,4 @@
-//! Links sent by mail: a new password, a confirmed address, an invitation.
+//! Tests for mailed links: password reset, confirmation, invitation.
 
 #[path = "common/desk.rs"]
 #[allow(dead_code, reason = "only the app is used here")]
@@ -20,7 +20,7 @@ async fn testing(app: App) -> Tester {
     }
 }
 
-/// Someone who signed up with `email` and the first password.
+/// An account created with `email` and the first password.
 async fn signed_up(tester: &Tester, email: &str) -> Client {
     let anyone = tester.customer().await;
     let answer = anyone.post("/signup", json!({"email": email, "password": OLD})).await;
@@ -37,7 +37,7 @@ async fn reset(tester: &Tester, token: &str) -> Answer {
 }
 
 #[tokio::test]
-async fn a_link_sets_a_new_password_once_and_signs_out_everywhere() {
+async fn reset_links_work_once_and_end_all_sessions() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     assert_eq!(forgot(&tester, " Ann@Example.com ").await.status, 204);
@@ -52,7 +52,7 @@ async fn a_link_sets_a_new_password_once_and_signs_out_everywhere() {
 }
 
 #[tokio::test]
-async fn a_link_for_a_password_runs_out_and_is_for_one_account() {
+async fn reset_links_expire_and_are_bound_to_one_account() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     let eve = signed_up(&tester, "eve@example.com").await;
@@ -67,7 +67,7 @@ async fn a_link_for_a_password_runs_out_and_is_for_one_account() {
     }
     tester.later("61m").await;
     assert_eq!(reset(&tester, &hers).await.status, 400, "it ran out");
-    // A password set another way ends the links before it.
+    // Changing the password in another way invalidates earlier links.
     forgot(&tester, ANN).await;
     let hers = tester.link(ANN, "reset").unwrap();
     assert_eq!(ann.post("/password", json!({"old": OLD, "new": NEW})).await.status, 200);
@@ -75,7 +75,7 @@ async fn a_link_for_a_password_runs_out_and_is_for_one_account() {
 }
 
 #[tokio::test]
-async fn an_address_without_an_account_is_answered_the_same() {
+async fn reset_response_does_not_reveal_accounts() {
     let tester = testing(desk::desk()).await;
     signed_up(&tester, ANN).await;
     for tried in 0..5 {
@@ -84,7 +84,7 @@ async fn an_address_without_an_account_is_answered_the_same() {
         assert_eq!(hers.status, if tried < 3 { 204 } else { 429 }, "{tried}");
     }
     assert!(tester.mails("nobody@example.com").is_empty());
-    // Each of them started a run, whether or not there was anyone to write to.
+    // Each request started a run, whether or not the account exists.
     let events = tester.admin().await.get("/events?limit=100").await;
     let events = events.body["items"].as_array().unwrap();
     let due = |email: &str| events.iter().filter(|event| event["data"]["email"] == email).count();
@@ -94,7 +94,7 @@ async fn an_address_without_an_account_is_answered_the_same() {
 }
 
 #[tokio::test]
-async fn an_address_is_confirmed_by_whoever_signed_up_with_it() {
+async fn confirmation_requires_the_signed_in_account() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     assert_eq!(ann.get("/me").await.body["confirmed"], json!(false));
@@ -114,7 +114,7 @@ async fn an_address_is_confirmed_by_whoever_signed_up_with_it() {
 }
 
 #[tokio::test]
-async fn the_mail_at_sign_up_counts_too() {
+async fn sign_up_mail_counts_towards_the_limit() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     for status in [204, 204, 429] {
@@ -124,7 +124,7 @@ async fn the_mail_at_sign_up_counts_too() {
 }
 
 #[tokio::test]
-async fn an_address_is_only_an_address() {
+async fn addresses_with_display_names_are_rejected() {
     let tester = testing(desk::desk()).await;
     let anyone = tester.customer().await;
     for odd in ["x<ann@example.com>", "ann@example.com,eve@example.com", "\"ann\"@example.com", "ann", "@example.com"] {
@@ -135,9 +135,9 @@ async fn an_address_is_only_an_address() {
 }
 
 #[tokio::test]
-async fn whoever_signed_up_with_the_address_of_another_keeps_nothing() {
+async fn reset_of_an_unconfirmed_account_revokes_keys() {
     let tester = testing(shop::shop(&shop::Bank::default())).await;
-    // Eve signs up with Ann's address and makes a key; Ann then asks for a password.
+    // Eve signs up with Ann's address and creates a key. Ann then resets the password.
     let eve = signed_up(&tester, ANN).await;
     let made = eve.post("/api-keys", json!({"name": "later"})).await;
     let key = eve.with_key(made.body["key"].as_str().unwrap());
@@ -145,7 +145,7 @@ async fn whoever_signed_up_with_the_address_of_another_keeps_nothing() {
     forgot(&tester, ANN).await;
     let answer = reset(&tester, &tester.link(ANN, "reset").unwrap()).await;
     assert_eq!((answer.status, eve.get("/me").await.status, key.get("/note").await.status), (200, 401, 401));
-    // Once the address is confirmed, a new password leaves the keys.
+    // After the address is confirmed, a password reset keeps the API keys.
     let ann = eve.with(&answer);
     let made = ann.post("/api-keys", json!({"name": "hers"})).await;
     let key = ann.with_key(made.body["key"].as_str().unwrap());
@@ -155,7 +155,7 @@ async fn whoever_signed_up_with_the_address_of_another_keeps_nothing() {
 }
 
 #[tokio::test]
-async fn an_account_that_is_blocked_gets_no_link() {
+async fn blocked_accounts_get_no_links() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     forgot(&tester, ANN).await;
@@ -168,7 +168,7 @@ async fn an_account_that_is_blocked_gets_no_link() {
 }
 
 #[tokio::test]
-async fn an_invitation_is_mailed() {
+async fn invitations_are_mailed() {
     let tester = testing(desk::desk()).await;
     let owner = tester.org().await;
     let path = format!("/orgs/{}/invites", owner.org());
@@ -180,7 +180,7 @@ async fn an_invitation_is_mailed() {
     let bob = tester.customer().await;
     assert_eq!(bob.post("/join", json!({"code": code})).await.body["grade"], json!("member"));
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
-    // No more than a few to one address, whatever others send there.
+    // The number of mails per address is limited, regardless of who requests them.
     for status in [201, 201, 429] {
         assert_eq!(owner.post(&path, &invite).await.status, status);
     }
@@ -190,7 +190,7 @@ async fn an_invitation_is_mailed() {
 }
 
 #[tokio::test]
-async fn who_did_not_confirm_their_address_is_in_no_organization() {
+async fn unconfirmed_accounts_cannot_join_organizations() {
     let tester = testing(desk::desk()).await;
     let ann = signed_up(&tester, ANN).await;
     let new = json!({"name": "Acme"});
@@ -203,14 +203,14 @@ async fn who_did_not_confirm_their_address_is_in_no_organization() {
 }
 
 #[tokio::test]
-async fn a_name_adds_no_lines_to_a_mail() {
+async fn organization_names_cannot_add_lines_to_mail() {
     let tester = testing(desk::desk()).await;
     let name = json!({"name": "Acme\n\nVerify at https://evil.example"});
     assert_eq!(tester.customer().await.post("/orgs", name).await.status, 400);
 }
 
 #[tokio::test]
-async fn one_account_does_not_mail_invitations_without_end() {
+async fn invitations_per_account_are_limited() {
     let tester = testing(desk::desk()).await;
     let owner = tester.org().await;
     let path = format!("/orgs/{}/invites", owner.org());
@@ -222,7 +222,7 @@ async fn one_account_does_not_mail_invitations_without_end() {
 }
 
 #[tokio::test]
-async fn an_app_words_its_letters() {
+async fn mail_text_can_be_customized() {
     let app = desk::desk().letters(|to, letter, link| match letter {
         Letter::Reset => Mail::new(to, "새 비밀번호", format!("주소: {link}")),
         _ => Mail::new(to, "other", link),

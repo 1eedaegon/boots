@@ -1,5 +1,5 @@
-// The web app on Cloudflare's network, and the server in one container behind /api. The database is
-// yours: any PostgreSQL that can be reached over the internet.
+// Workers serves the web app, and one container runs the server behind /api. The database is
+// your own PostgreSQL, reachable from the internet.
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "{{deployment_name}}",
@@ -15,14 +15,14 @@
       "class_name": "Server",
       "scheduling_policy": "durable_object",
       "images": { "base": { "dockerfile": "../../Dockerfile", "build_context": "../.." } }
-      // Each request asks the database several times, so keep the two close to each other.
+      // Each request needs several database queries, so run the container close to the database.
       // "constraints": { "regions": ["WEUR"] }
     }
   ],
   "durable_objects": { "bindings": [{ "name": "SERVER", "class_name": "Server" }] },
   "exports": { "Server": { "type": "durable-object", "storage": "sqlite" } },
-  // Every minute, which keeps the server running for timers, `every` flows and retries. Without it
-  // the container stops 10 minutes after the last request, and those go on with the next one.
+  // Runs every minute and keeps the server running for timers, `every` flows and retries. Without it
+  // the container stops 10 minutes after the last request, and those continue only after the next one.
   "triggers": { "crons": ["* * * * *"] },
   "secrets": { "required": ["DATABASE_URL", "APP_TOKEN_KEY"] },
   "observability": { "enabled": true }

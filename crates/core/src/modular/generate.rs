@@ -12,7 +12,7 @@ pub fn generate(base: &Path, config: &Workspace) -> Result<PathBuf> {
     };
     let config = Workspace {
         lib: config.lib || config.api && !config.flow,
-        // The desktop and mobile apps of flows show the web app.
+        // The desktop and mobile apps use the web app.
         web: config
             .web
             .or((config.flow && (config.desktop || config.mobile)).then_some(Web::Vite)),
@@ -326,7 +326,7 @@ pub(super) fn copy_tree(dest: &Path, prefix: &str, engine: &TemplateEngine) -> R
         {
             continue;
         }
-        // Named so that neither git nor cargo takes them for its own here.
+        // Renamed so that git and cargo ignore them in this repository.
         let relative = match relative {
             "ignore" | "env.native" => format!(".{relative}"),
             relative => relative.to_owned(),

@@ -1,7 +1,7 @@
-//! Providers that people may sign in with instead of a password.
+//! Sign-in providers.
 
-/// A provider of OpenID Connect, such as Google. It is offered once the environment
-/// has the id and the secret of the app there: `SSO_<NAME>_ID` and `SSO_<NAME>_SECRET`.
+/// An OpenID Connect provider, such as Google. It is enabled when `SSO_<NAME>_ID` and
+/// `SSO_<NAME>_SECRET` are set.
 #[derive(Debug, Clone)]
 pub struct Sso {
     pub(crate) name: String,
@@ -10,8 +10,8 @@ pub struct Sso {
 }
 
 impl Sso {
-    /// `name` is lowercase, as in `/api/sso/<name>`; `label` is what people read;
-    /// `issuer` is the address that `/.well-known/openid-configuration` comes after.
+    /// `name` is lowercase and used in `/api/sso/<name>`. `label` is shown to users. `issuer` is
+    /// the base address of `/.well-known/openid-configuration`.
     pub fn new(name: &str, label: &str, issuer: &str) -> Self {
         Self { name: name.to_owned(), label: label.to_owned(), issuer: issuer.to_owned() }
     }

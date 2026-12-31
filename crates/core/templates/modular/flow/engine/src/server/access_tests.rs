@@ -1,5 +1,5 @@
-//! Who gets at what, for every route there is and everyone who may ask. A route
-//! that is not in the table fails the test.
+//! Access checks for every route and every kind of caller. A route that is missing in the table
+//! fails the test.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,11 +21,11 @@ use crate::usage::{Usage, UsageHour};
 #[path = "../../tests/common/desk.rs"]
 mod desk;
 
-/// Those who ask, in the order of the columns below. The key is one of the first
-/// organization with the grade of a member.
+/// The callers, in the order of the columns below. The key belongs to the first organization and
+/// has the grade of a member.
 const WHO: [&str; 8] = ["owner", "member", "viewer", "owner of another", "of none", "put out", "admin", "key"];
 
-/// What each is answered at `method path` when it is for the first organization.
+/// The expected status of `method path` for each caller, for data of the first organization.
 fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
     let anyone = |status| [status; 8];
     let all = |status| [status, status, status, status, status, status, status, 403];
@@ -86,7 +86,7 @@ fn expected(method: &str, path: &str) -> Option<[u16; 8]> {
     })
 }
 
-/// Two organizations, everyone who asks and something of each kind.
+/// Two organizations, all callers and one item of each kind.
 struct World {
     tester: Tester,
     org: String,
@@ -110,7 +110,7 @@ impl World {
         Self { tester, org, asking }
     }
 
-    /// `path` with something new of the first organization in its places, and a body.
+    /// `path` with ids of new data of the first organization, and a body.
     async fn filled(&self, path: &str) -> (String, Value) {
         let owner = &self.asking[0];
         let id = |answer: super::Answer| answer.body["id"].as_str().unwrap_or_else(|| panic!("{answer:?}")).to_owned();
@@ -162,7 +162,7 @@ fn every_route() -> Vec<(String, String)> {
 }
 
 #[test]
-fn what_is_of_an_organization_is_in_the_openapi_document() {
+fn openapi_contains_routes_of_organizations() {
     let spec = desk::desk().check().unwrap();
     let document = schema::openapi(&spec);
     let shape = |path: &str| {
@@ -176,7 +176,7 @@ fn what_is_of_an_organization_is_in_the_openapi_document() {
             methods.as_object().unwrap().keys().map(|method| (method.to_uppercase(), shape(&path["/api".len()..])))
         })
         .collect();
-    // Not told of for any app.
+    // Not listed in OpenAPI.
     let left_out = |path: &str| path.ends_with("/history") || path.contains("/tasks") || path.contains("/runs/");
     for (method, path) in every_route().iter().filter(|(_, path)| path.starts_with("/orgs") && !left_out(path)) {
         assert!(told.contains(&(method.clone(), shape(path))), "{method} {path}");
@@ -185,7 +185,7 @@ fn what_is_of_an_organization_is_in_the_openapi_document() {
 }
 
 #[tokio::test]
-async fn a_route_of_the_app_takes_a_key_for_its_own_organization_only() {
+async fn custom_routes_accept_keys_only_for_their_organization() {
     let tester = Tester::new(desk::desk());
     let (owner, other) = (tester.org().await, tester.org().await);
     let made = owner.post(&format!("/orgs/{}/api-keys", owner.org()), json!({"name": "k", "grade": "member"})).await;
@@ -203,7 +203,7 @@ async fn a_route_of_the_app_takes_a_key_for_its_own_organization_only() {
 }
 
 #[tokio::test]
-async fn a_key_is_kept_nowhere_as_it_is() {
+async fn api_keys_are_not_stored_in_plain_text() {
     let store = Arc::new(Memory::default());
     let tester = Tester::with(desk::desk(), Arc::<Memory>::clone(&store));
     let owner = tester.org().await;
@@ -219,7 +219,7 @@ async fn a_key_is_kept_nowhere_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_link_that_is_mailed_is_kept_nowhere() {
+async fn mailed_links_are_not_stored() {
     let store = Arc::new(Memory::default());
     let tester = Tester::with(desk::desk(), Arc::<Memory>::clone(&store));
     let owner = tester.org().await;
@@ -236,20 +236,21 @@ async fn a_link_that_is_mailed_is_kept_nowhere() {
     }
 }
 
-/// Asks as `client`, and says only how it was answered: a watched run goes on.
+/// Sends the request as `client` and returns only the status, since the response of a watched run
+/// does not end.
 async fn status(client: &Client, method: &str, path: &str, body: &Value) -> u16 {
     let body = if method == "GET" || method == "DELETE" { &Value::Null } else { body };
     client.asked(method, path, body, None).await.status().as_u16()
 }
 
-/// What is answered otherwise than the table says.
+/// The differences from the table.
 async fn wrong_at(method: &str, route: &str) -> Vec<String> {
     let Some(expected) = expected(method, route) else {
-        return vec![format!("{method} {route}: say in the table who gets at it")];
+        return vec![format!("{method} {route}: add its access to the table")];
     };
     let mut wrong = Vec::new();
     for (nth, expected) in expected.into_iter().enumerate() {
-        // Anew each time: some requests change who is what.
+        // New data for each request, because some requests change memberships or roles.
         let world = World::new().await;
         let (path, body) = world.filled(route).await;
         let got = status(&world.asking[nth], method, &path, &body).await;
@@ -261,7 +262,7 @@ async fn wrong_at(method: &str, route: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn everyone_gets_at_what_is_theirs_and_at_nothing_else() {
+async fn callers_have_exactly_the_access_in_the_table() {
     let mut checking = JoinSet::new();
     for (method, route) in every_route() {
         checking.spawn(async move { wrong_at(&method, &route).await });
@@ -271,7 +272,7 @@ async fn everyone_gets_at_what_is_theirs_and_at_nothing_else() {
 }
 
 #[tokio::test]
-async fn what_is_of_an_organization_is_not_found_from_another() {
+async fn data_of_other_organizations_is_not_found() {
     let world = World::new().await;
     let other = &world.asking[3];
     let own = other.get("/orgs").await.body["items"][0]["id"].as_str().unwrap().to_owned();
@@ -283,7 +284,7 @@ async fn what_is_of_an_organization_is_not_found_from_another() {
         let (path, body) = world.filled(route).await;
         let path = path.replace(&world.org, &own);
         assert_eq!(status(&other, method, &path, &body).await, 404, "{method} {route}");
-        // It is not told either that it is there.
+        // The response does not reveal that it exists.
         let made_up = path.split('/').map(|part| if part.len() > 20 && part != own { "made-up" } else { part });
         let made_up = made_up.collect::<Vec<_>>().join("/");
         let body = if method == "GET" || method == "DELETE" { Value::Null } else { body };
@@ -294,9 +295,9 @@ async fn what_is_of_an_organization_is_not_found_from_another() {
 }
 
 #[tokio::test]
-async fn nobody_gets_at_anything_without_signing_in_or_saying_where() {
+async fn requests_without_sign_in_or_organization_are_rejected() {
     let world = World::new().await;
-    // Signals are signed another way, and turned away the same.
+    // Signals use another signature, and are rejected in the same way.
     let open = [
         "/openapi.json",
         "/signup",
@@ -323,7 +324,7 @@ async fn nobody_gets_at_anything_without_signing_in_or_saying_where() {
     }
 }
 
-/// Puts someone out of an organization right before a project is first written.
+/// Removes a member right before a project is first written.
 struct PutsOut {
     store: Arc<Memory>,
     membership: Mutex<Option<Key>>,
@@ -373,7 +374,7 @@ impl Store for PutsOut {
 }
 
 #[tokio::test]
-async fn a_record_is_not_written_by_someone_put_out_meanwhile() {
+async fn members_removed_during_a_request_cannot_write() {
     let store = Arc::new(PutsOut { store: Arc::default(), membership: Mutex::default() });
     let tester = Tester::with(desk::desk(), Arc::<PutsOut>::clone(&store));
     let owner = tester.org().await;
@@ -385,7 +386,7 @@ async fn a_record_is_not_written_by_someone_put_out_meanwhile() {
 }
 
 #[tokio::test]
-async fn who_is_put_out_while_watching_hears_no_more() {
+async fn removed_members_stop_receiving_run_updates() {
     let world = World::new().await;
     let (owner, member) = (&world.asking[0], &world.asking[1]);
     let started = member.asked("POST", "/slow", &json!({}), None).await;

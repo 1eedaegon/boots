@@ -1,12 +1,12 @@
-//! Runs what `app.yaml` says with the handlers of the app.
+//! Runs the flows of `app.yaml` with the handlers of the app.
 //!
-//! You should not need to read this crate to write an app: AGENTS.md says all
-//! there is to know. What is public here is [`App`], [`Cx`], [`Reply`],
-//! [`Result`], [`refuse`], [`Mail`] and, with the feature `server`, `main` and `Tester`.
+//! AGENTS.md documents what you need to write an app. The public API of this crate is [`App`],
+//! [`Cx`], [`Reply`], [`Result`], [`refuse`], [`Mail`] and, with the feature `server`, `main` and
+//! `Tester`.
 
-#![cfg_attr(not(feature = "server"), allow(dead_code, reason = "handlers are written against the types alone"))]
+#![cfg_attr(not(feature = "server"), allow(dead_code, reason = "handlers only need the types"))]
 
-// The tests inside share an app with those outside.
+// Unit tests and integration tests share an app.
 #[cfg(test)]
 extern crate self as flow;
 
@@ -42,8 +42,8 @@ pub use mail::{Mail, Mailer};
 pub use serde_json::{Value, json};
 pub use sso::Sso;
 pub use store::{Memory, Store};
-/// For what handlers log: `use flow::tracing;` and `tracing::info!(count, "sent")`. The run, flow and
-/// step are there already.
+/// For logging in handlers: `use flow::tracing;` and `tracing::info!(count, "sent")`. The run, flow
+/// and step are added automatically.
 pub use tracing;
 pub use usage::{Usage, UsageHour};
 

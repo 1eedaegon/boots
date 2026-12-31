@@ -1,5 +1,5 @@
-//! What runs send while they go, to whoever watches them from this process.
-//! Nothing of it is kept once the run stops working.
+//! Live output of runs for clients that watch them in this process. It is discarded when the run
+//! stops working.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-/// How many things a watcher may be behind before it misses some.
+/// How many messages a watcher can lag behind before it misses some.
 const BUFFER: usize = 1_024;
-/// How much of what was sent is told again to one who comes late.
+/// How many past messages a new watcher receives.
 const MOST_KEPT: usize = 20_000;
 
-/// What was sent, and its place in the order of all that was.
+/// A message and its sequence number.
 pub(crate) type Numbered = (u64, Value);
 
 struct Live {
@@ -38,7 +38,7 @@ impl Lives {
     pub fn send(&self, run_id: &str, value: Value) {
         if let Ok(mut lives) = self.runs.lock() {
             let live = lives.entry(run_id.to_owned()).or_default();
-            // Counted under the lock, so that the numbers go up for each watcher.
+            // Numbered under the lock, so that the numbers increase for each watcher.
             let value = (self.count.fetch_add(1, Ordering::SeqCst) + 1, value);
             let _ = live.sender.send(value.clone());
             if live.sent.len() < MOST_KEPT {
@@ -47,9 +47,9 @@ impl Lives {
         }
     }
 
-    /// What was sent so far, and what will be: together, everything once. The
-    /// receiver closes when the run stops working. Who watches again skips what
-    /// they have by its number.
+    /// The messages so far and a receiver for the next ones, without gaps or duplicates. The
+    /// receiver closes when the run stops working. A reconnecting client skips known messages by
+    /// number.
     pub fn watch(&self, run_id: &str) -> (Vec<Numbered>, broadcast::Receiver<Numbered>) {
         let Ok(mut lives) = self.runs.lock() else {
             return (Vec::new(), broadcast::channel(1).1);
@@ -59,14 +59,14 @@ impl Lives {
         (live.sent.clone(), live.sender.subscribe())
     }
 
-    /// Lets go of the run, which tells its watchers to look at it anew.
+    /// Removes the run. Its watchers then read its state again.
     pub fn close(&self, run_id: &str) {
         if let Ok(mut lives) = self.runs.lock() {
             lives.remove(run_id);
         }
     }
 
-    /// Lets go of every watcher, as the process stops.
+    /// Disconnects all watchers when the process stops.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut lives) = self.runs.lock() {
@@ -86,7 +86,7 @@ mod tests {
     use super::Lives;
 
     #[test]
-    fn who_watches_again_can_tell_what_they_have() {
+    fn reconnecting_clients_skip_known_messages() {
         let lives = Lives::default();
         lives.send("run", json!("a"));
         let (sent, mut live) = lives.watch("run");
@@ -95,7 +95,7 @@ mod tests {
         assert!(heard.0 > sent[0].0);
         let (again, _) = lives.watch("run");
         assert_eq!(again, [sent[0].clone(), heard.clone()]);
-        // The count goes on when the run stops here and begins again.
+        // The numbering continues when the run stops here and starts again.
         lives.close("run");
         lives.send("run", json!("c"));
         assert!(lives.watch("run").0[0].0 > heard.0);

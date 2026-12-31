@@ -1,4 +1,4 @@
-//! An app: what `app.yaml` says, and the handlers that do the work of its steps.
+//! An app: `app.yaml` and the handlers of its steps.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,22 +16,21 @@ use crate::sso::Sso;
 
 pub(crate) type Handler = Arc<dyn Fn(Cx) -> BoxFuture<'static, Result> + Send + Sync>;
 
-/// Words a letter, given to whom it goes and its link.
+/// Writes a mail, given the recipient, the kind of letter and its link.
 pub(crate) type Words = Arc<dyn Fn(&str, &Letter, &str) -> Mail + Send + Sync>;
 
 pub(crate) type Reads = Arc<dyn Fn(Value) -> Option<Incoming> + Send + Sync>;
 
-/// How a service signs what it sends, and the environment variable that holds
-/// the secret it signs with.
+/// The signature scheme of a service, and the environment variable with its secret.
 #[derive(Debug, Clone)]
 pub enum Signed {
-    /// Standard Webhooks, as Polar, Resend, OpenAI and Svix do.
+    /// Standard Webhooks, used by Polar, Resend, OpenAI and Svix.
     Standard(&'static str),
     Stripe(&'static str),
     Paddle(&'static str),
 }
 
-/// What a `wait: <name>` step waits for: that `name` came about `reference`.
+/// The input a `wait: <name>` step waits for: `name` with this `reference`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signal {
     pub(crate) name: String,
@@ -45,12 +44,12 @@ impl Signal {
         Self { name: name.to_owned(), reference: reference.to_owned(), outcome: None, data: Value::Null }
     }
 
-    /// Came out as `outcome`, one of the step's `then`.
+    /// Sets the outcome, one of the step's `then`.
     pub fn to(self, outcome: &str) -> Self {
         Self { outcome: Some(outcome.to_owned()), ..self }
     }
 
-    /// Hands `data` to the steps after.
+    /// Passes `data` to later steps.
     pub fn with(self, data: impl Serialize) -> Self {
         Self { data: serde_json::to_value(data).unwrap_or_default(), ..self }
     }
@@ -82,7 +81,7 @@ impl WebhookEvent {
     }
 }
 
-/// What a webhook means. Convert either type with `.into()` if a hook returns both.
+/// The result of reading a webhook.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     Signal(Signal),
@@ -110,7 +109,7 @@ pub struct App {
     pub(crate) sso: Vec<Sso>,
     pub(crate) link: Option<String>,
     words: Option<Words>,
-    /// Flows of the engine's own, which are not in app.yaml.
+    /// Flows of the engine, which are not in app.yaml.
     built_in: Vec<(String, Flow, String, Handler)>,
 }
 
@@ -128,8 +127,8 @@ impl App {
         }
     }
 
-    /// Does the step `step` (`<flow>.<step>`, or `<flow>.<step>.undo`) with `handler`,
-    /// an `async fn(Cx) -> flow::Result`.
+    /// Registers `handler`, an `async fn(Cx) -> flow::Result`, for the step `<flow>.<step>` or
+    /// `<flow>.<step>.undo`.
     pub fn on<F, Fut>(mut self, step: &str, handler: F) -> Self
     where
         F: Fn(Cx) -> Fut + Send + Sync + 'static,
@@ -139,9 +138,9 @@ impl App {
         self
     }
 
-    /// Takes what a service sends to `POST /api/hooks/<name>`, once its signature
-    /// is found right. `reads` returns a [`Signal`] to end a `wait`, a [`WebhookEvent`]
-    /// to start flows, or `None` to ignore it.
+    /// Accepts requests of a service at `POST /api/hooks/<name>` with a valid signature. `reads`
+    /// returns a [`Signal`] to end a `wait`, a [`WebhookEvent`] to start flows, or `None` to ignore
+    /// it.
     pub fn hook<F, T>(mut self, name: &str, signed: Signed, reads: F) -> Self
     where
         F: Fn(Value) -> Option<T> + Send + Sync + 'static,
@@ -151,32 +150,31 @@ impl App {
         self
     }
 
-    /// Sends mail with `mailer` rather than over SMTP, such as through a service's API.
+    /// Sends mail with `mailer` instead of SMTP, for example through a service's API.
     pub fn mailer(self, mailer: impl Mailer) -> Self {
         Self { mailer: Some(Arc::new(mailer)), ..self }
     }
 
-    /// Lets people sign in with a provider: `.sso(Sso::google())`.
+    /// Enables sign-in with a provider: `.sso(Sso::google())`.
     pub fn sso(mut self, provider: Sso) -> Self {
         self.sso.push(provider);
         self
     }
 
-    /// What opens the desktop and mobile apps when signing in with a provider leads back
-    /// to them: a scheme, such as `com.example.app`, or an address, such as
-    /// `https://example.com/open`. Any app on a device can register a scheme; the address
-    /// opens only the app that its domain names.
+    /// Opens the desktop and mobile apps after sign-in with a provider: a scheme, such as
+    /// `com.example.app`, or an address, such as `https://example.com/open`. Any app on a device
+    /// can register a scheme. An address only opens the app that its domain lists.
     pub fn app_link(self, link: &str) -> Self {
         Self { link: Some(link.to_owned()), ..self }
     }
 
-    /// Words the mail that the app sends of its own accord: `words` is given the
-    /// address, what the mail is for and the link to put in it.
+    /// Sets the text of mail sent by the engine. `words` gets the recipient, the kind of letter and
+    /// the link to include.
     pub fn letters(self, words: impl Fn(&str, &Letter, &str) -> Mail + Send + Sync + 'static) -> Self {
         Self { words: Some(Arc::new(words)), ..self }
     }
 
-    /// The words of the app, or those of the engine with the app's name in them.
+    /// The app's mail text, or the default with the app's name.
     pub(crate) fn words(&self) -> Words {
         self.words.clone().unwrap_or_else(|| {
             let name = self.name();
@@ -184,7 +182,7 @@ impl App {
         })
     }
 
-    /// The one in `app.yaml`.
+    /// The name in `app.yaml`.
     pub(crate) fn name(&self) -> String {
         Spec::parse(&self.yaml).map(|spec| spec.name).unwrap_or_default()
     }
@@ -193,7 +191,7 @@ impl App {
         Spec::parse(&self.yaml).is_ok_and(|spec| !spec.grades.is_empty())
     }
 
-    /// Adds a flow of the engine's own with one step.
+    /// Adds an engine flow with one step.
     pub(crate) fn built_in<F, Fut>(mut self, name: &str, flow: Flow, step: &str, handler: F) -> Self
     where
         F: Fn(Cx) -> Fut + Send + Sync + 'static,
@@ -204,7 +202,7 @@ impl App {
         self
     }
 
-    /// What is ready to run, with the engine's own flows.
+    /// The checked app, including the engine's own flows.
     pub(crate) fn ready(mut self) -> std::result::Result<(Spec, HashMap<String, Handler>), Vec<String>> {
         let built_in = std::mem::take(&mut self.built_in);
         let (mut spec, mut handlers) = self.checked()?;
@@ -215,8 +213,8 @@ impl App {
         Ok((spec, handlers))
     }
 
-    /// The app checked: every problem of `app.yaml`, every step without a handler
-    /// and every handler without a step, or what is ready to run.
+    /// Checks the app. Returns all problems of `app.yaml`, steps without a handler and handlers
+    /// without a step, or the app ready to run.
     pub(crate) fn checked(self) -> std::result::Result<(Spec, HashMap<String, Handler>), Vec<String>> {
         let spec = Spec::parse(&self.yaml)?;
         let needed = spec.handlers();
@@ -237,7 +235,7 @@ impl App {
         if problems.is_empty() { Ok((spec, self.handlers)) } else { Err(problems) }
     }
 
-    /// The same check, for a test of its own or a tool.
+    /// The same check, for tests and tools.
     pub fn check(self) -> std::result::Result<Spec, Vec<String>> {
         self.checked().map(|(spec, _)| spec)
     }

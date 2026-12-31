@@ -1,4 +1,4 @@
-//! Which database an app runs on, and where: chosen when it is made or later.
+//! Tests for the PostgreSQL version and the deploy target.
 
 #[allow(dead_code)]
 mod common;
@@ -7,7 +7,7 @@ use common::{TempProject, project_path, run_boots_command};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// An app made with `args`, and what `boots.toml` says of it.
+/// Creates an app with `args` and returns the content of `boots.toml`.
 fn app(temp: &TempProject, name: &str, args: &[&str]) -> (PathBuf, String) {
     let made = run_boots_command(&[&["app", name], args].concat(), temp.path());
     assert!(made.success, "{}", made.stderr);
@@ -21,9 +21,9 @@ fn compose(project: &Path) -> String {
 }
 
 #[test]
-fn postgres_is_chosen_with_the_volume_that_keeps_its_data() {
-    // The image keeps its data elsewhere from 18 on; on the wrong path it is
-    // lost with the container.
+fn postgres_version_sets_the_volume_path() {
+    // The data directory of the image changed in 18. With the wrong path, data
+    // is lost with the container.
     for (version, volume) in [
         ("15", "- postgres:/var/lib/postgresql/data\n"),
         ("17", "- postgres:/var/lib/postgresql/data\n"),
@@ -49,7 +49,7 @@ fn postgres_is_chosen_with_the_volume_that_keeps_its_data() {
 }
 
 #[test]
-fn a_version_that_does_not_fit_makes_nothing() {
+fn unsupported_versions_create_no_files() {
     for (args, told) in [
         (&["app", "a", "--postgres", "14"][..], "15"),
         (
@@ -69,7 +69,7 @@ fn a_version_that_does_not_fit_makes_nothing() {
 }
 
 #[test]
-fn another_major_version_is_not_started_on_the_data_of_the_last() {
+fn compose_refuses_another_major_version() {
     let temp = TempProject::new();
     let (project, config) = app(&temp, "moved", &[]);
     fs::write(
@@ -82,7 +82,7 @@ fn another_major_version_is_not_started_on_the_data_of_the_last() {
     assert!(!moved.success);
     assert!(moved.stderr.contains("pg_dump"), "{}", moved.stderr);
 
-    // The image alone is not enough: 17 keeps its data elsewhere.
+    // Changing only the image is not enough: 17 uses another data directory.
     fs::write(
         project.join("boots.toml"),
         config.replace("postgres = 18", "postgres = 17"),
@@ -107,7 +107,7 @@ fn another_major_version_is_not_started_on_the_data_of_the_last() {
     )
     .unwrap();
 
-    // Once the file says the same, or runs no database of its own, it goes on.
+    // It continues if the file has the same version or no database.
     for image in ["postgres:19.1-alpine", "example/other:1"] {
         fs::write(&file, compose(&project).replace("postgres:18", image)).unwrap();
         let same = run_boots_command(&args, &project);
@@ -116,7 +116,7 @@ fn another_major_version_is_not_started_on_the_data_of_the_last() {
 }
 
 #[test]
-fn where_it_runs_is_kept_and_may_be_overruled() {
+fn deploy_target_is_stored_and_can_be_overridden() {
     let temp = TempProject::new();
     let (project, config) = app(&temp, "placed", &["--deploy", "vercel"]);
     assert!(config.contains("deploy = \"vercel\"\n"), "{config}");
@@ -139,7 +139,7 @@ fn where_it_runs_is_kept_and_may_be_overruled() {
 }
 
 #[test]
-fn only_the_stack_that_was_chosen_leaves_files() {
+fn only_files_of_the_selected_stack_are_created() {
     let temp = TempProject::new();
     let files = [
         ("aws", &["deploy/aws/stack.yaml"][..]),
@@ -164,7 +164,7 @@ fn only_the_stack_that_was_chosen_leaves_files() {
         }
         for file in own {
             let text = fs::read_to_string(project.join(file)).unwrap();
-            // What is left in braces is for AWS to fill in.
+            // The remaining braces are filled in by AWS.
             let left = text.replace("{{resolve:secretsmanager:", "");
             assert!(!left.contains("{{"), "{file}: {text}");
         }
@@ -172,7 +172,7 @@ fn only_the_stack_that_was_chosen_leaves_files() {
 }
 
 #[test]
-fn each_stack_gets_a_postgres_that_it_has() {
+fn each_stack_gets_a_supported_postgres_version() {
     let temp = TempProject::new();
     let (_, config) = app(&temp, "supa", &["--deploy", "vercel"]);
     assert!(config.contains("postgres = 17\n"), "{config}");
@@ -192,7 +192,7 @@ fn each_stack_gets_a_postgres_that_it_has() {
 }
 
 #[test]
-fn a_stack_is_for_an_app_it_can_run() {
+fn stacks_require_a_supported_app() {
     let temp = TempProject::new();
     for (args, told) in [
         (&["--server", "api", "--deploy", "aws"][..], "flow"),
@@ -204,7 +204,7 @@ fn a_stack_is_for_an_app_it_can_run() {
         assert!(refused.stderr.contains(told), "{}", refused.stderr);
         assert!(!project_path(&temp, "a").exists());
     }
-    // The desktop app brings the web app with it.
+    // The desktop app includes the web app.
     let desktop = [
         "init",
         "b",
@@ -219,7 +219,7 @@ fn a_stack_is_for_an_app_it_can_run() {
 }
 
 #[test]
-fn options_of_another_backend_are_refused() {
+fn options_of_other_backends_are_rejected() {
     let temp = TempProject::new();
     let (project, _) = app(&temp, "strict", &[]);
     let image = ["--image", "docker.io/org/strict-api:v1"];
@@ -242,7 +242,7 @@ fn options_of_another_backend_are_refused() {
     }
 }
 
-/// Runs `boots deploy` with `args` in `project` where each of `tools` only tells what it was asked.
+/// Runs `boots deploy` with `args` in `project` with `tools` replaced by scripts that print their arguments.
 #[cfg(unix)]
 fn deployed(temp: &TempProject, project: &Path, tools: &[&str], args: &[&str]) -> String {
     use std::os::unix::fs::PermissionsExt;
@@ -270,7 +270,7 @@ fn deployed(temp: &TempProject, project: &Path, tools: &[&str], args: &[&str]) -
 
 #[cfg(unix)]
 #[test]
-fn aws_gets_the_image_and_tells_the_address() {
+fn aws_deploys_the_image_and_prints_the_address() {
     let temp = TempProject::new();
     let (project, _) = app(&temp, "cloudy", &["--deploy", "aws"]);
     let image = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/cloudy-api:v1";
@@ -290,7 +290,7 @@ fn aws_gets_the_image_and_tells_the_address() {
     assert!(readme.contains("--stack-name cloudy "), "{readme}");
     assert!(!readme.contains("{{"), "{readme}");
 
-    // The task gets its secrets by reference, never in the open.
+    // The task gets its secrets by reference, not in plain text.
     let stack = fs::read_to_string(project.join("deploy/aws/stack.yaml")).unwrap();
     for secret in ["PGPASSWORD", "APP_TOKEN_KEY", "APP_ADMIN"] {
         assert!(
@@ -302,7 +302,7 @@ fn aws_gets_the_image_and_tells_the_address() {
 
 #[cfg(unix)]
 #[test]
-fn cloudflare_gets_the_web_app_built_first() {
+fn cloudflare_builds_the_web_app_first() {
     let temp = TempProject::new();
     let (project, _) = app(&temp, "edge", &["--deploy", "cloudflare"]);
     let asked = deployed(&temp, &project, &["npm", "npx"], &[]);
@@ -317,9 +317,9 @@ fn cloudflare_gets_the_web_app_built_first() {
     );
 }
 
-/// What the server tells browsers never to do has to be told as well where it does not serve the pages.
+/// The security headers of the server must also be set where it does not serve the pages.
 #[test]
-fn pages_are_guarded_wherever_they_are_served() {
+fn security_headers_are_set_on_every_target() {
     let temp = TempProject::new();
     let (vercel, _) = app(&temp, "one", &["--deploy", "vercel"]);
     let (cloudflare, _) = app(&temp, "other", &["--deploy", "cloudflare"]);
@@ -340,7 +340,7 @@ fn pages_are_guarded_wherever_they_are_served() {
 }
 
 #[test]
-fn secrets_and_builds_stay_off_vercel() {
+fn secrets_and_builds_are_not_uploaded_to_vercel() {
     let temp = TempProject::new();
     let (project, _) = app(&temp, "quiet", &["--deploy", "vercel"]);
     let text = fs::read_to_string(project.join(".vercelignore")).unwrap();
@@ -353,13 +353,13 @@ fn secrets_and_builds_stay_off_vercel() {
 }
 
 #[test]
-fn on_vercel_what_answers_leaves_the_work_to_the_worker() {
+fn vercel_runs_the_api_and_the_worker_separately() {
     let temp = TempProject::new();
     let (project, _) = app(&temp, "split", &["--deploy", "vercel"]);
     let text = fs::read_to_string(project.join("vercel.json")).unwrap();
     let (services, daemons) = text.split_once("\"daemons\"").unwrap();
     assert!(services.contains("\"command\": [\"answer\"]"), "{text}");
-    // Without a command it runs as the image says: it serves, and works.
+    // Without a command, the default of the image runs: `serve`.
     assert!(!daemons.contains("command"), "{text}");
     let image = fs::read_to_string(project.join("Dockerfile")).unwrap();
     assert!(image.contains("ARG PACKAGE=split-api\n"), "{image}");

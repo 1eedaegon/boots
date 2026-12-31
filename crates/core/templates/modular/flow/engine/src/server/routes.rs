@@ -1,5 +1,4 @@
-//! The routes under `/api`, with a list of them, so that a test can see that
-//! access to each one is checked.
+//! The routes under `/api`, and a list of them for the test that checks access to each one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use serde::Deserialize;
 
 use super::http::Api;
 
-/// What stands in the places of a route: `org`, and `p1`, `p2` and so on.
+/// The path parameters of a route: `org`, and `p1`, `p2` and so on.
 #[derive(Deserialize)]
 #[serde(transparent)]
 pub(super) struct Places(HashMap<String, String>);
@@ -28,7 +27,7 @@ impl Places {
 
 pub(super) struct Routes {
     pub router: Router<Arc<Api>>,
-    /// The method and path of each.
+    /// The method and path of each route.
     #[allow(dead_code, reason = "only tests go through it")]
     pub all: Vec<(String, String)>,
 }
@@ -38,7 +37,7 @@ impl Routes {
         Self { router: Router::new(), all: Vec::new() }
     }
 
-    /// Has `handler` answer `method` at `/api{path}`.
+    /// Adds `handler` for `method` at `/api{path}`.
     pub fn add<H, T>(self, method: &str, path: &str, handler: H) -> Self
     where
         H: Handler<T, Arc<Api>>,
@@ -56,7 +55,7 @@ impl Routes {
         self.put(method, path, handler, Some(largest))
     }
 
-    /// Adds it at `/api{path}` and, if it is `of_org`, at `/api/orgs/{org}{path}` as well.
+    /// Adds the route at `/api{path}` and, if it is `of_org`, also at `/api/orgs/{org}{path}`.
     pub fn add_for<H, T>(self, of_org: bool, method: &str, path: &str, handler: H) -> Self
     where
         H: Handler<T, Arc<Api>>,
@@ -71,7 +70,7 @@ impl Routes {
         H: Handler<T, Arc<Api>>,
         T: 'static,
     {
-        // `app.yaml` was checked: it names no other methods.
+        // `app.yaml` was checked and contains no other methods.
         let filter = Method::from_bytes(method.as_bytes()).ok().and_then(|method| MethodFilter::try_from(method).ok());
         let Some(filter) = filter else {
             return self;
@@ -86,7 +85,7 @@ impl Routes {
     }
 }
 
-/// What the route has in the place called `name`.
+/// The path parameter `name`.
 pub(super) fn place<'a>(given: &'a Given, name: &str) -> &'a str {
     given.0.0.get(name).map_or("", String::as_str)
 }

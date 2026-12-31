@@ -1,4 +1,4 @@
-//! What organizations use is counted once, added up and limited.
+//! Tests for usage: counting once, sums and limits.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,12 +30,12 @@ async fn tester() -> Tester {
 }
 
 #[tokio::test]
-async fn a_key_counts_once_for_its_owner_however_often_it_is_recorded() {
+async fn usage_keys_count_once_per_owner() {
     let tester = tester().await;
     let once = Usage::new("acme", "tokens", 5, "request 1");
     assert!(tester.record(once.clone()).await);
     assert!(!tester.record(once.clone()).await);
-    // Not even with another amount, or after it was added up.
+    // Not even with another amount, or after it was summed.
     tester.later("1h").await;
     assert!(!tester.record(Usage { amount: 7, ..once.clone() }).await);
     assert!(tester.record(Usage { owner: "other".to_owned(), ..once }).await);
@@ -44,9 +44,9 @@ async fn a_key_counts_once_for_its_owner_however_often_it_is_recorded() {
 }
 
 #[tokio::test]
-async fn many_at_once_are_all_counted_while_they_are_added_up() {
+async fn concurrent_usage_is_counted_during_summing() {
     let tester = tester().await;
-    // Each key twice, in the same write or not.
+    // Each key twice, in the same batch or in different ones.
     let all = (0..600).map(|nth| tester.record(Usage::new("acme", "tokens", 3, &format!("r{}", nth % 300))));
     let (new, ()) = tokio::join!(join_all(all), async {
         for _ in 0..5 {
@@ -60,7 +60,7 @@ async fn many_at_once_are_all_counted_while_they_are_added_up() {
 }
 
 #[tokio::test]
-async fn what_comes_late_counts_for_the_hour_it_was_in() {
+async fn late_usage_counts_for_its_hour() {
     let tester = tester().await;
     let at = |hour: i64, key: &str| Usage::new("acme", "tokens", 10, key).at(hour * HOUR + 5);
     tester.record(at(100, "a")).await;
@@ -75,31 +75,31 @@ async fn what_comes_late_counts_for_the_hour_it_was_in() {
 }
 
 #[tokio::test]
-async fn a_retry_is_not_counted_again_and_who_used_up_the_limit_is_refused() {
+async fn retries_count_once_and_limits_are_enforced() {
     let tries = Arc::new(AtomicU32::new(0));
     let answers = move |cx: &Cx| {
-        // The first try fails after the model answered.
+        // The first attempt fails after the model responded.
         if tries.fetch_add(1, Ordering::SeqCst) == 0 { Err(broken("the line was cut")) } else { asked(cx) }
     };
     let tester = open(meter(answers, |_| async { Ok(()) })).await;
     let ann = tester.org().await;
-    // Else what they use is tried to be billed again and again.
+    // Otherwise billing their usage would be retried again and again.
     ann.post("/setup", json!({})).await;
     let ask = async |tokens: i64| ann.post("/ask", json!({"tokens": tokens})).await;
     ask(999).await;
     tester.later("1m").await;
     assert_eq!(tester.used(ann.org(), "tokens", 0).await, 999);
-    // There is one left, and what it takes more is known only afterwards.
+    // One is left, and the actual usage is only known afterwards.
     ask(50).await;
     assert_eq!(tester.used(ann.org(), "tokens", 0).await, 1_049);
     let refused = ask(1).await;
-    assert_eq!((refused.status, refused.error()), (422, "the limit of 1000 tokens is used up"));
-    // Another organization has its own.
+    assert_eq!((refused.status, refused.error()), (422, "the limit of 1000 tokens is reached"));
+    // Limits are per organization.
     assert_eq!(tester.org().await.post("/ask", json!({"tokens": 1})).await.status, 202);
 }
 
 #[tokio::test]
-async fn a_step_records_a_metric_once_and_only_outside_the_transaction() {
+async fn usage_is_recorded_once_per_metric_and_only_in_call_steps() {
     let yaml =
         "name: p\nroles: [user]\nflows:\n  twice: {on: POST /twice, as: user, steps: {a: {call: true, retry: 0}}}
   inside: {on: POST /inside, as: user, steps: {a: }}\n";
@@ -123,7 +123,7 @@ async fn a_step_records_a_metric_once_and_only_outside_the_transaction() {
 }
 
 #[tokio::test]
-async fn more_hours_than_are_looked_at_at_once_are_billed_as_well() {
+async fn billing_continues_after_a_full_batch() {
     let count = Arc::new(AtomicU32::new(0));
     let stripe = {
         let count = Arc::clone(&count);
@@ -145,7 +145,7 @@ async fn more_hours_than_are_looked_at_at_once_are_billed_as_well() {
 }
 
 #[tokio::test]
-async fn each_use_is_billed_once_even_if_it_comes_late_or_the_service_fails() {
+async fn usage_is_billed_once_despite_delays_and_failures() {
     let (told, fails) = (Arc::new(Mutex::new(Vec::<MeterEvent>::new())), Arc::new(AtomicU32::new(2)));
     let stripe = {
         let told = Arc::clone(&told);
@@ -153,7 +153,8 @@ async fn each_use_is_billed_once_even_if_it_comes_late_or_the_service_fails() {
             let (told, fails) = (Arc::clone(&told), Arc::clone(&fails));
             async move {
                 let mut told = told.lock().unwrap();
-                // It takes the event and the answer is lost; then it knows it by its identifier.
+                // The service accepts the event but the response is lost. The retry is recognized
+                // by its identifier.
                 if !told.iter().any(|one| one.identifier == event.identifier) {
                     told.push(event);
                 }

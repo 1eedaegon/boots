@@ -1,5 +1,5 @@
-//! Bills what organizations used at Stripe: a flow finds the hours that changed, and another
-//! sends each. Copy the handlers and what `usage.yaml` says of them into an app.
+//! Bills usage through Stripe: one flow finds the hours that changed, and another sends each one.
+//! Copy the handlers and the flows of `usage.yaml` into your app.
 
 use std::future::Future;
 
@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 const YAML: &str = include_str!("../usage.yaml");
 const LIMIT: i64 = 1_000;
-/// How many hours are looked at in one run.
+/// The maximum number of hours per run.
 pub const AT_ONCE: i64 = 100;
 
 #[derive(Deserialize)]
@@ -21,21 +21,21 @@ struct Cursor {
     changed: i64,
 }
 
-/// What a meter at Stripe is told, as `POST /v1/billing/meter_events` takes it.
+/// A Stripe meter event, as for `POST /v1/billing/meter_events`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeterEvent {
-    /// `event_name`, the one of the meter.
+    /// `event_name` of the meter.
     pub name: String,
     /// `payload[stripe_customer_id]` and `payload[value]`.
     pub customer: String,
     pub value: i64,
-    /// Stripe takes one with the same `identifier` once in 24 hours.
+    /// Stripe accepts the same `identifier` once within 24 hours.
     pub identifier: String,
-    /// In seconds, and no more than 35 days ago.
+    /// In seconds, at most 35 days ago.
     pub timestamp: i64,
 }
 
-/// `answers` is a language model, or anything else that says how much was used.
+/// `answers` is a language model, or any other service that reports usage.
 pub fn meter<A, S, Sent>(answers: A, stripe: S) -> App
 where
     A: Fn(&Cx) -> Result<i64> + Clone + Send + Sync + 'static,
@@ -44,7 +44,7 @@ where
 {
     App::new(YAML)
         .on("ask.allow", |cx: Cx| async move {
-            // Since the period began; here, since ever.
+            // From the start of the billing period; here, from the beginning.
             let left = cx.within(LIMIT, "tokens", 0).await?;
             Ok(Reply::out(json!({"left": left})))
         })
@@ -57,7 +57,7 @@ where
             }
         })
         .on("setup.save", |cx: Cx| async move {
-            // In an app, once Stripe made the customer.
+            // In an app, call this after creating the customer at Stripe.
             cx.put("customer", cx.org(), json!({"stripe": "cus_1"})).await?;
             Ok(Reply::done())
         })
@@ -87,7 +87,7 @@ impl Due {
         struct Customer {
             stripe: String,
         }
-        // Without one it is tried again, and billed once there is.
+        // Without a customer it is retried, and billed once there is one.
         let customer: Option<Customer> = cx.get("customer", &self.owner).await?;
         let customer = customer.ok_or_else(|| flow::broken("the organization is no customer at Stripe"))?;
         let (name, timestamp) = (self.metric, self.hour / 1000);
@@ -95,8 +95,8 @@ impl Due {
     }
 }
 
-/// Tells what is new of each hour that changed. What was found is kept with what is told, so
-/// nothing is told twice or left out, whatever stops the server.
+/// Records an event with the difference of each changed hour. The cursor is stored in the same
+/// commit as the events, so nothing is sent twice or skipped after a crash.
 async fn find(cx: Cx) -> Result {
     let cursor: Option<Cursor> = cx.get("cursor", "all").await?;
     let hours = cx.usage_since(cursor.map_or(0, |cursor| cursor.changed), AT_ONCE).await?;

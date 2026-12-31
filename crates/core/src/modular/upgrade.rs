@@ -79,7 +79,7 @@ impl Sums {
     }
 }
 
-/// What an upgrade does to the files of a workspace.
+/// The changes of an upgrade.
 #[derive(Debug, Default)]
 struct Plan {
     write: Vec<String>,
@@ -127,7 +127,7 @@ fn record(root: &Path, files: &Files) -> Result<()> {
     fs::write(root.join(SUMS), Sums::of(files)).with_context(|| format!("Writing {SUMS}"))
 }
 
-/// Web files that the app has under a name that boots uses only since a later version.
+/// Existing web files of the app with a name that a newer version of boots now uses.
 fn unrelated(current: &Files, recorded: &Files, new: &Files) -> Vec<String> {
     let differs =
         |path: &str, text: &str| current.get(path).is_some_and(|own| hash(own) != hash(text));
@@ -147,7 +147,7 @@ fn read(root: &Path, path: &str) -> Result<Option<String>> {
     }
 }
 
-/// The recorded hashes. Without a record the workspace is taken for one made by 0.2.1.
+/// The recorded hashes. Without a record, the workspace is assumed to be from 0.2.1.
 fn recorded(root: &Path, config: &Workspace) -> Result<Sums> {
     if let Some(text) = read(root, SUMS)? {
         return Sums::parse(&text).with_context(|| format!("Reading {SUMS}"));
@@ -156,7 +156,7 @@ fn recorded(root: &Path, config: &Workspace) -> Result<Sums> {
     let mut sums = Sums::parse(&text)?;
     sums.files
         .retain(|path, _| config.web.is_some() || !path.starts_with("apps/"));
-    // Those hashes are of the templates, before the project name was filled in.
+    // Those hashes are of the templates, without the project name filled in.
     for (path, expected) in &mut sums.files {
         if let Some(text) = read(root, path)?
             && hash(&text.replace(&config.name, "{{project_name}}")) == *expected
@@ -211,7 +211,7 @@ pub fn upgrade(root: &Path, config: &Workspace, options: Upgrade) -> Result<()> 
         recorded.version
     );
     for path in unrelated(&current, &recorded.files, &new) {
-        println!("not from boots, kept: {path}");
+        println!("not from boots, not changed: {path}");
         new.remove(&path);
     }
     let plan = plan(&current, &recorded.files, &new);
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn a_web_file_the_app_had_before_is_not_replaced() {
+    fn existing_web_files_are_not_replaced() {
         let web = "apps/client/web/src/Orgs.tsx";
         let (own, boots) = (files(&[(web, "own")]), files(&[(web, "boots")]));
         let none = Files::new();
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn the_record_can_be_read_back() {
+    fn recorded_hashes_can_be_read() {
         let written = files(&[("a b", "1"), ("c", "2")]);
         let read = Sums::parse(&Sums::of(&written)).unwrap();
         assert_eq!(read.version, VERSION);

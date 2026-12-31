@@ -1,5 +1,5 @@
-//! Organizations: how they are made, joined and left, and that nothing of one
-//! is seen in another. `src/server/access_tests.rs` goes through every route.
+//! Tests for organizations: creating, joining, leaving, and isolation between them.
+//! `src/server/access_tests.rs` checks every route.
 
 #[path = "common/desk.rs"]
 mod desk;
@@ -15,7 +15,7 @@ async fn invited(who: &Client, grade: &str) -> String {
 }
 
 #[tokio::test]
-async fn whoever_makes_an_organization_has_the_first_grade() {
+async fn creators_get_the_first_grade() {
     let tester = tester().await;
     let ann = tester.customer().await;
     let made = ann.post("/orgs", json!({"name": " Acme "})).await;
@@ -36,7 +36,7 @@ async fn whoever_makes_an_organization_has_the_first_grade() {
 }
 
 #[tokio::test]
-async fn an_invitation_is_for_one_person_and_a_week() {
+async fn invitations_work_once_and_expire_after_a_week() {
     let tester = tester().await;
     let ann = tester.org().await;
     let (bob, eve) = (tester.customer().await, tester.customer().await);
@@ -55,14 +55,14 @@ async fn an_invitation_is_for_one_person_and_a_week() {
     let taken_back = invited(&ann, "viewer").await;
     let listed = ann.get(&format!("/orgs/{}/invites", ann.org())).await;
     for one in listed.body["items"].as_array().unwrap() {
-        assert!(!one.to_string().contains(&taken_back) && one.get("code").is_none(), "the code is told once");
+        assert!(!one.to_string().contains(&taken_back) && one.get("code").is_none(), "the code is only returned once");
         ann.delete(&format!("/orgs/{}/invites/{}", ann.org(), one["id"].as_str().unwrap())).await;
     }
     assert_eq!(tester.customer().await.post("/join", json!({"code": taken_back})).await.status, 404);
 }
 
 #[tokio::test]
-async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
+async fn removed_members_cannot_use_their_own_invitations() {
     let tester = tester().await;
     let ann = tester.org().await;
     let bob = tester.member(&ann, "owner").await;
@@ -70,10 +70,10 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
     assert_eq!(ann.delete(&format!("/orgs/{}/members/{}", ann.org(), bob.id)).await.status, 204);
     assert_eq!(bob.post("/join", json!({"code": code})).await.status, 404);
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
-    // Nor does it hold again once they are back, or their account is.
+    // It stays invalid after they return or their account is unblocked.
     assert_eq!(bob.post("/join", json!({"code": invited(&ann, "owner").await})).await.status, 201);
     assert_eq!(tester.customer().await.post("/join", json!({"code": code})).await.status, 404);
-    // The same if they were blocked meanwhile.
+    // The same if they were blocked in between.
     let code = invited(&bob.within(ann.org()), "owner").await;
     let admin = tester.admin().await;
     for blocked in [true, false] {
@@ -83,7 +83,7 @@ async fn who_is_put_out_does_not_come_back_by_an_invitation_of_their_own() {
 }
 
 #[tokio::test]
-async fn what_someone_put_out_was_doing_is_not_kept() {
+async fn removing_a_member_discards_their_active_requests() {
     let (tester, held) = tester_held().await;
     let ann = tester.org().await;
     let bob = tester.member(&ann, "member").await;
@@ -94,7 +94,7 @@ async fn what_someone_put_out_was_doing_is_not_kept() {
 }
 
 #[tokio::test]
-async fn joining_twice_keeps_the_grade_and_the_code() {
+async fn joining_twice_changes_nothing() {
     let tester = tester().await;
     let ann = tester.org().await;
     let code = invited(&ann, "viewer").await;
@@ -104,7 +104,7 @@ async fn joining_twice_keeps_the_grade_and_the_code() {
 }
 
 #[tokio::test]
-async fn an_organization_keeps_an_owner() {
+async fn organizations_keep_at_least_one_owner() {
     let tester = tester().await;
     let ann = tester.org().await;
     let path = |id: &str| format!("/orgs/{}/members/{id}", ann.org());
@@ -112,7 +112,7 @@ async fn an_organization_keeps_an_owner() {
     assert_eq!(ann.patch(&path(&ann.id), json!({"grade": "viewer"})).await.status, 409);
     assert_eq!(ann.patch(&path(&ann.id), json!({"grade": "owner"})).await.status, 200, "nothing changes");
     for _ in 0..10 {
-        // Each could go alone; both at once cannot.
+        // Either can leave, but not both at once.
         let bob = tester.member(&ann, "owner").await;
         let (ann_id, bob_id) = (path(&ann.id), path(&bob.id));
         let down = json!({"grade": "member"});
@@ -122,7 +122,7 @@ async fn an_organization_keeps_an_owner() {
         assert_eq!(both, [200, 409]);
         let org = ann.get(&format!("/orgs/{}", ann.org())).await;
         assert_eq!(org.body["members"]["owner"], 1, "{org:?}");
-        // Ann again owns it alone.
+        // Ann is the only owner again.
         let (up, by) = (json!({"grade": "owner"}), if one.status == 200 { &bob } else { &ann });
         by.patch(&ann_id, &up).await;
         assert_eq!(ann.delete(&bob_id).await.status, 204);
@@ -130,7 +130,7 @@ async fn an_organization_keeps_an_owner() {
 }
 
 #[tokio::test]
-async fn one_person_sees_each_organization_apart() {
+async fn members_of_two_organizations_see_them_separately() {
     let tester = tester().await;
     let (here, there) = (tester.org().await, tester.org().await);
     let ann = tester.member(&here, "member").await;
@@ -147,20 +147,20 @@ async fn one_person_sees_each_organization_apart() {
     assert_eq!(ann.get(&format!("/project/{other}")).await.status, 404);
     assert_eq!(elsewhere.get(&format!("/project/{own}")).await.status, 404);
     assert_eq!(elsewhere.post("/project", json!({"name": "x"})).await.status, 403, "only a viewer there");
-    // The path says the same as the header, and counts if both are there.
+    // The path is equivalent to the header and takes precedence if both are set.
     assert_eq!(ids(ann.get(&format!("/orgs/{}/project", there.org())).await), [json!(other)]);
     let nowhere = ann.within("");
     assert_eq!(nowhere.get("/project").await.status, 400);
     assert_eq!(nowhere.post(&format!("/project/{own}/archive"), json!({})).await.status, 400);
     assert_eq!(ann.within("nothing").get("/project").await.status, 404);
 
-    // A run is not found by the path of another organization, though they are in both.
+    // A run is not found under the path of another organization, even if the caller is in both.
     let run = ann.post(&format!("/project/{own}/look"), json!({})).await;
     let run = run.body["id"].as_str().unwrap();
     assert_eq!(ann.get(&format!("/orgs/{}/runs/{run}", here.org())).await.status, 200);
     assert_eq!(ann.get(&format!("/orgs/{}/runs/{run}", there.org())).await.status, 404);
 
-    // The same idempotency key is another request in another organization.
+    // Idempotency keys are scoped to the organization.
     let (one, two) = (
         ann.send("POST", &format!("/project/{own}/look"), json!({}), Some("k")).await,
         elsewhere.send("POST", &format!("/project/{other}/look"), json!({}), Some("k")).await,
@@ -170,7 +170,7 @@ async fn one_person_sees_each_organization_apart() {
 }
 
 #[tokio::test]
-async fn who_was_put_out_is_turned_away_at_once() {
+async fn removed_members_lose_access_immediately() {
     let tester = tester().await;
     let ann = tester.org().await;
     let bob = tester.member(&ann, "member").await;
@@ -196,7 +196,7 @@ async fn who_was_put_out_is_turned_away_at_once() {
 }
 
 #[tokio::test]
-async fn a_step_asks_within_the_organization() {
+async fn ask_steps_are_scoped_to_the_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let (bob, eve) = (tester.member(&ann, "member").await, tester.member(&ann, "member").await);
@@ -217,7 +217,7 @@ async fn a_step_asks_within_the_organization() {
 }
 
 #[tokio::test]
-async fn tasks_of_the_app_are_listed_along_with_those_of_the_organization() {
+async fn task_list_includes_app_and_organization_tasks() {
     let tester = tester().await;
     let ann = tester.org().await;
     let clerk = tester.someone("clerk").await;
@@ -227,7 +227,7 @@ async fn tasks_of_the_app_are_listed_along_with_those_of_the_organization() {
     ann.post("/delete", json!({})).await;
     let flows = |answer: flow::Answer| {
         let items = answer.body["items"].as_array().unwrap();
-        // Those made in the same millisecond are in no order.
+        // Records created in the same millisecond have no defined order.
         let mut flows: Vec<_> = items.iter().map(|task| task["flow"].as_str().unwrap().to_owned()).collect();
         flows.sort();
         flows
@@ -239,7 +239,7 @@ async fn tasks_of_the_app_are_listed_along_with_those_of_the_organization() {
 }
 
 #[tokio::test]
-async fn a_handler_reaches_only_its_organization() {
+async fn handlers_only_access_their_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let (own, theirs) = (project(&ann).await, project(&other).await);
@@ -250,7 +250,7 @@ async fn a_handler_reaches_only_its_organization() {
             assert_eq!((run.status, seen), (200, &json!(found)), "{how}: {run:?}");
         }
     }
-    // Events start flows where they are of, and are in the history of what they are about.
+    // Events start flows in their own organization and appear in the history of their record.
     for (id, how, found) in [(other.org(), "org", false), (ann.org(), "org", true), ("not-yet", "tell", false)] {
         let run = ann.post("/reach", json!({"project": id, "how": how})).await;
         assert_eq!(run.body["steps"]["try"]["out"]["found"], json!(found), "{how} {id}");
@@ -263,7 +263,7 @@ async fn a_handler_reaches_only_its_organization() {
 }
 
 #[tokio::test]
-async fn an_id_another_organization_had_is_not_taken_over() {
+async fn ids_of_other_organizations_cannot_be_reused() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let theirs = project(&other).await;
@@ -274,7 +274,7 @@ async fn an_id_another_organization_had_is_not_taken_over() {
 }
 
 #[tokio::test]
-async fn an_event_starts_a_flow_in_the_organization_it_is_of() {
+async fn events_start_flows_in_their_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let id = project(&ann).await;
@@ -286,11 +286,11 @@ async fn an_event_starts_a_flow_in_the_organization_it_is_of() {
 }
 
 #[tokio::test]
-async fn an_event_from_outside_is_of_the_organization_of_its_record() {
+async fn webhook_events_use_the_organization_of_their_record() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let id = project(&ann).await;
-    // The hook knows of no organization.
+    // The webhook has no organization.
     for about in [id.as_str(), "unknown"] {
         tester.webhook("calendar", WebhookEvent::new("project.due", about)).await;
     }
@@ -302,7 +302,7 @@ async fn an_event_from_outside_is_of_the_organization_of_its_record() {
 }
 
 #[tokio::test]
-async fn a_flow_counts_only_what_is_of_its_organization() {
+async fn lists_in_flows_are_scoped_to_the_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let (id, _) = (project(&ann).await, project(&other).await);
@@ -311,27 +311,27 @@ async fn a_flow_counts_only_what_is_of_its_organization() {
 }
 
 #[test]
-fn what_does_not_fit_together_is_told() {
+fn invalid_organization_settings_are_reported() {
     let told = |yaml: &str| App::new(yaml).check().map(|_| ()).unwrap_err().join("\n");
     let of = |more: &str| format!("name: a\norgs: [owner, member]\n{more}");
     let cases = [
-        ("name: a\nrecords: { p: { of: org } }".to_owned(), "needs the grades"),
-        ("name: a\norgs: [all, admin, x, x]".to_owned(), "`admin` has a meaning"),
-        ("name: a\norgs: [x, x]".to_owned(), "there twice"),
+        ("name: a\nrecords: { p: { of: org } }".to_owned(), "requires the grades"),
+        ("name: a\norgs: [all, admin, x, x]".to_owned(), "`admin` is reserved"),
+        ("name: a\norgs: [x, x]".to_owned(), "defined twice"),
         (of("records: { p: { of: team } }"), "`team` is not `org`"),
         (of("records: { p: { of: org, crud: customer } }"), "no grade `customer`"),
         (of("records: { p: { crud: member } }"), "no role `member`"),
-        (of("records: { members: {} }"), "uses this name itself"),
-        (of("flows: { f: { on: POST /invites, as: customer, steps: { s: } } }"), "uses `/invites` itself"),
+        (of("records: { members: {} }"), "reserved by the API"),
+        (of("flows: { f: { on: POST /invites, as: customer, steps: { s: } } }"), "`/invites` is reserved by the API"),
         (of("flows: { f: { on: every 1h, of: org, steps: { s: } } }"), "one run for the whole app"),
-        (of("records: { p: { of: org } }\nflows: { f: { on: p.created, steps: { s: } } }"), "has to be `of: org` too"),
+        (of("records: { p: { of: org } }\nflows: { f: { on: p.created, steps: { s: } } }"), "must be `of: org` too"),
         (of("records: { p: {} }\nflows: { f: { on: p.created, of: org, steps: { s: } } }"), "cannot be `of: org`"),
-        (of("flows: { f: { on: org.joined, steps: { s: } } }"), "has to be `of: org` too"),
+        (of("flows: { f: { on: org.joined, steps: { s: } } }"), "must be `of: org` too"),
         (
             of(
                 "records: { p: { of: org } }\nflows: { f: { on: 'POST /p/{id}/x', as: customer, about: p, steps: { s: } } }",
             ),
-            "has to be `of: org` too",
+            "must be `of: org` too",
         ),
         (of("flows: { f: { on: POST /x, of: org, as: member, steps: { s: { ask: clerk } } } }"), "no grade `clerk`"),
     ];
@@ -339,7 +339,7 @@ fn what_does_not_fit_together_is_told() {
         let problems = told(&yaml);
         assert!(problems.contains(why), "{yaml}\n{problems}");
     }
-    // Without organizations their names are free.
+    // Without organizations, their reserved names can be used.
     let app = App::new("name: a\nrecords: { members: {}, orgs: {}, org: {}, invites: {} }");
     assert!(app.check().is_ok());
     assert!(desk().check().is_ok(), "{YAML}");

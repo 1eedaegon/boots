@@ -2,11 +2,11 @@ name: meter
 roles: [user]
 orgs: [owner, member]
 records:
-  customer:                                  # its id is that of the organization
+  customer:                                  # id: the organization
     fields: { stripe: text! }
-  reported:                                  # what was billed of an hour; its id is organization, metric and hour
+  reported:                                  # billed amount of an hour; id: organization, metric and hour
     fields: { amount: int! }
-  cursor:                                    # how far the hours were looked at
+  cursor:                                    # cursor of processed hours
     fields: { changed: int! }
 flows:
   ask:
@@ -25,10 +25,10 @@ flows:
   report:
     on: every 10m
     steps: { find: }
-  more:                                      # goes on at once if there was more than it takes at a time
+  more:                                      # continues immediately if a batch was full
     on: usage.more
     steps: { find: }
   bill:
     on: usage.due
     steps:
-      send: { call: true, retry: 50000 }     # a minute apart, for as long as Stripe takes it
+      send: { call: true, retry: 50000 }     # one minute apart, for as long as Stripe accepts it

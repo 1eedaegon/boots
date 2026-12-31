@@ -1,4 +1,4 @@
-//! Mail, and what sends it.
+//! Mail and mailers.
 
 use std::future::Future;
 
@@ -12,10 +12,9 @@ pub struct Mail {
     pub to: String,
     pub subject: String,
     pub text: String,
-    /// The same as HTML, for readers that show it.
+    /// HTML version, for mail clients that support it.
     pub html: Option<String>,
-    /// The same at every attempt, for a service that takes an idempotency key.
-    /// `cx.send` sets it.
+    /// Idempotency key for mail services; the same for all attempts. Set by `cx.send`.
     pub key: String,
 }
 
@@ -24,14 +23,14 @@ impl Mail {
         Self { to: to.to_owned(), subject: subject.to_owned(), text: text.into(), html: None, key: String::new() }
     }
 
-    /// Adds an HTML version. Escape what users wrote.
+    /// Adds an HTML version. Escape user input.
     pub fn html(self, html: impl Into<String>) -> Self {
         Self { html: Some(html.into()), ..self }
     }
 }
 
-/// Sends mail. An `async fn(Mail) -> flow::Result<()>` is one too. An error is
-/// tried again, except `refuse`.
+/// Sends mail. Implemented for `async fn(Mail) -> flow::Result<()>`. Errors are retried, except
+/// `refuse`.
 pub trait Mailer: Send + Sync + 'static {
     fn send(&self, mail: Mail) -> BoxFuture<'_, Result<()>>;
 }

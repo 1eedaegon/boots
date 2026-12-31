@@ -1,4 +1,4 @@
-//! What flows promise, over memory and (with TEST_DATABASE_URL) over PostgreSQL.
+//! Tests for flows, in memory and (with TEST_DATABASE_URL) on PostgreSQL.
 
 mod common;
 
@@ -13,7 +13,7 @@ struct Shop {
     item: String,
 }
 
-/// A shop with an item of which there are `stock`, over each store there is.
+/// A shop with an item with this `stock`, on each available store.
 async fn shops(stock: i64) -> Vec<Shop> {
     let bank = Bank::default();
     let mut testers = vec![(Tester::new(shop(&bank)), bank)];
@@ -53,16 +53,16 @@ impl Shop {
 }
 
 #[tokio::test]
-async fn an_order_is_shipped_once_it_is_paid() {
+async fn paid_orders_are_shipped() {
     for shop in shops(10).await {
         let bought = shop.buy(3, "good").await;
         assert_eq!((bought.status, bought.state()), (202, "waiting"), "{bought:?}");
         assert_eq!(shop.stock().await, 7);
-        // Only what the flow shows is told to who may not know the rest.
+        // Others only see the output fields in `shows`.
         assert_eq!(bought.body["steps"]["reserve"]["out"], json!({"left": 7}));
         shop.paid(&bought, "ok").await;
         assert_eq!(shop.state(bought.about()).await, "shipped");
-        // Told again, nothing happens again.
+        // A repeated signal has no effect.
         shop.paid(&bought, "ok").await;
         assert_eq!(shop.bank.calls("pay:"), (1, 1));
         assert_eq!(shop.stock().await, 7);
@@ -70,7 +70,7 @@ async fn an_order_is_shipped_once_it_is_paid() {
 }
 
 #[tokio::test]
-async fn a_refusal_keeps_nothing_and_says_why() {
+async fn refusals_discard_writes_and_return_the_reason() {
     for shop in shops(2).await {
         let bought = shop.buy(3, "good").await;
         assert_eq!((bought.status, bought.state(), bought.error()), (422, "failed", "out of stock"));
@@ -81,7 +81,7 @@ async fn a_refusal_keeps_nothing_and_says_why() {
 }
 
 #[tokio::test]
-async fn a_call_is_made_again_under_the_same_key() {
+async fn calls_are_retried_with_the_same_key() {
     for shop in shops(10).await {
         let bought = shop.buy(1, "flaky").await;
         assert_eq!(bought.state(), "waiting", "{bought:?}");
@@ -90,7 +90,7 @@ async fn a_call_is_made_again_under_the_same_key() {
 }
 
 #[tokio::test]
-async fn what_was_done_is_undone_when_a_later_step_fails() {
+async fn earlier_steps_are_undone_after_a_failure() {
     for shop in shops(10).await {
         for (card, error) in
             [("stolen", "the card is stolen"), ("dead", "something went wrong"), ("panics", "something went wrong")]
@@ -102,7 +102,7 @@ async fn what_was_done_is_undone_when_a_later_step_fails() {
         }
         let bought = shop.buy(4, "writes").await;
         assert!(bought.error().contains("cannot write"), "{bought:?}");
-        // Paid for, then declined: the payment is taken back as well.
+        // Paid, then declined: the payment is refunded as well.
         let bought = shop.buy(4, "good").await;
         shop.paid(&bought, "declined").await;
         assert_eq!(shop.state(bought.about()).await, "cancelled");
@@ -112,7 +112,7 @@ async fn what_was_done_is_undone_when_a_later_step_fails() {
 }
 
 #[tokio::test]
-async fn an_unknown_payment_is_left_for_a_person_to_look_at() {
+async fn payments_with_unknown_result_are_marked_stuck() {
     for shop in shops(10).await {
         let bought = shop.buy(1, "dead").await;
         let admin = shop.tester.admin().await;
@@ -127,36 +127,39 @@ async fn an_unknown_payment_is_left_for_a_person_to_look_at() {
             }
             after = items.last().unwrap()["seq"].as_i64().unwrap();
         };
-        assert!(stuck, "nobody is told of the payment that may have gone through");
+        assert!(stuck, "the payment with an unknown result was not reported");
     }
 }
 
 #[tokio::test]
-async fn a_wait_that_nobody_answers_ends_the_run_and_undoes_it() {
+async fn expired_waits_fail_and_undo_the_run() {
     for shop in shops(10).await {
         let bought = shop.buy(2, "good").await;
         shop.tester.later("4d").await;
         let run = shop.customer.get(&format!("/runs/{}", bought.body["id"].as_str().unwrap())).await;
-        assert_eq!((run.state(), run.error()), ("failed", "`paid` was not answered in time"));
+        assert_eq!((run.state(), run.error()), ("failed", "`paid` timed out"));
         assert_eq!(shop.stock().await, 10);
-        // Too late: it changes nothing any more.
+        // Too late, so it has no effect.
         shop.paid(&bought, "ok").await;
         assert_eq!(shop.state(bought.about()).await, "cancelled");
     }
 }
 
 #[tokio::test]
-async fn a_signal_may_come_before_anyone_waits_for_it() {
+async fn signals_can_arrive_before_the_wait() {
     for shop in shops(10).await {
-        // The payment service of a real app may well be faster than we are.
+        // A real payment service can send the signal before the run waits for it.
         let code = format!("parcel-{}", shop.item);
         shop.tester.signal(Signal::new("parcel.ready", &code).with(json!({"shelf": 4}))).await;
         let collected = shop.customer.post("/collect", json!({"code": code})).await;
         assert_eq!((collected.status, collected.state()), (200, "done"));
         assert_eq!(collected.body["steps"]["ready"]["out"], json!({"shelf": 4}));
-        // It was for that run, not for each that names the same parcel.
+        // It was for that run only, not for others with the same parcel.
         let again = shop.customer.post("/collect", json!({"code": code})).await;
-        assert_eq!((again.state(), again.error()), ("failed", "another run has what `ready` waits by"));
+        assert_eq!(
+            (again.state(), again.error()),
+            ("failed", "another run already waits for the reference of `ready`")
+        );
     }
 }
 
@@ -171,14 +174,14 @@ async fn the_same_idempotency_key_starts_one_run() {
         assert_eq!(shop.stock().await, 9);
         let other = shop.customer.send("POST", "/buy", json!({"item": shop.item, "count": 2}), Some("k1")).await;
         assert_eq!(other.status, 409);
-        // It is the caller's own: another's key is another key.
+        // Keys are scoped to the caller.
         let other = shop.tester.customer().await.send("POST", "/buy", &body, Some("k1")).await;
         assert_ne!(other.body["id"], first);
     }
 }
 
 #[tokio::test]
-async fn nothing_is_lost_or_sold_twice_when_many_buy_at_once() {
+async fn concurrent_orders_keep_the_stock_correct() {
     for shop in shops(5).await {
         let bought = futures_util::future::join_all((0..20).map(|_| shop.buy(1, "good"))).await;
         let sold = bought.iter().filter(|one| one.state() == "waiting").count();
@@ -189,7 +192,7 @@ async fn nothing_is_lost_or_sold_twice_when_many_buy_at_once() {
 }
 
 #[tokio::test]
-async fn what_was_only_read_still_holds_when_it_is_committed() {
+async fn changes_to_read_documents_prevent_the_commit() {
     for shop in shops(1).await {
         for day in 0..40 {
             let leave = async |who: &str| shop.customer.post(&format!("/leave/{day}/{who}"), json!({})).await.status;
@@ -200,7 +203,7 @@ async fn what_was_only_read_still_holds_when_it_is_committed() {
 }
 
 #[tokio::test]
-async fn a_person_is_asked_and_only_who_may_answers() {
+async fn only_the_asked_role_can_answer() {
     for shop in shops(100).await {
         let small = shop.buy(2, "good").await;
         shop.paid(&small, "ok").await;
@@ -234,14 +237,14 @@ async fn a_person_is_asked_and_only_who_may_answers() {
 }
 
 #[tokio::test]
-async fn an_event_starts_its_flows_once_and_a_loop_of_them_ends() {
+async fn events_start_flows_once_and_loops_end() {
     for shop in shops(1).await {
         let note = shop.customer.post("/note", json!({"title": "hello"})).await;
         let id = note.body["id"].as_str().unwrap();
         assert_eq!(shop.state(&format!("of-{id}")).await, "welcome");
         let history = shop.customer.get(&format!("/order/of-{id}/history")).await;
         assert_eq!(history.body["items"].as_array().unwrap().len(), 1, "{history:?}");
-        // Each mail makes another, which would never end.
+        // Each mail creates another one, an endless loop.
         assert_eq!(shop.customer.post("/chain", json!({})).await.status, 200);
         let mails = shop.customer.get("/mail").await;
         assert_eq!(mails.body["items"].as_array().unwrap().len(), 17, "the first and one for each event after");
@@ -249,7 +252,7 @@ async fn an_event_starts_its_flows_once_and_a_loop_of_them_ends() {
 }
 
 #[tokio::test]
-async fn a_flow_runs_every_so_often_and_once_each_time() {
+async fn periodic_flows_run_once_per_period() {
     let shop = shops(1).await.remove(0);
     let admin = shop.tester.admin().await;
     shop.tester.later("1h").await;

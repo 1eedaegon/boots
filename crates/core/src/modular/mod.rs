@@ -43,10 +43,10 @@ pub struct Workspace {
     pub cli: bool,
     pub lib: bool,
     pub targets: Vec<String>,
-    /// The major version of PostgreSQL the app is deployed with.
+    /// The major version of PostgreSQL for deployments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres: Option<u8>,
-    /// Where `boots deploy` puts the app unless told otherwise.
+    /// The default target of `boots deploy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy: Option<Backend>,
 }
@@ -164,11 +164,11 @@ impl Workspace {
         ensure!(!self.flow || self.api, "The flow component requires api");
         ensure!(
             !self.flow || !(self.stream || self.grpc || self.graphql || self.cli || self.lib),
-            "The flow server stands alone: leave out stream, grpc, graphql, --cli and --lib"
+            "The flow server cannot be combined with stream, grpc, graphql, --cli or --lib"
         );
         ensure!(
             !self.flow || !matches!(self.web, Some(Web::Nextjs)),
-            "The flow server goes with --web vite, which the desktop and mobile apps share"
+            "The flow server requires --web vite, which the desktop and mobile apps share"
         );
         if let Some(version) = self.postgres {
             ensure!(self.flow, "Only the flow server has a PostgreSQL version");

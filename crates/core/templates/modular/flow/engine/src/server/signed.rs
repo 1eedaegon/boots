@@ -1,4 +1,4 @@
-//! Whether something was signed by who holds the secret.
+//! Verifies webhook signatures.
 
 use axum::http::HeaderMap;
 use base64::Engine as _;
@@ -9,13 +9,13 @@ use sha2::Sha256;
 use crate::app::Signed;
 use crate::engine::{Fallible, Fault};
 
-/// How old what is signed may be, in seconds, so that it is not sent again later.
+/// The maximum age of a signature in seconds, to prevent replays.
 const OLDEST: i64 = 300;
-/// How many signatures of one request are looked at.
+/// The maximum number of signatures checked per request.
 const MOST_SIGNATURES: usize = 8;
 
 pub(super) fn mac(key: &[u8], message: &[&[u8]]) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a key of any length does");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
     for part in message {
         mac.update(part);
     }
@@ -29,18 +29,18 @@ impl Signed {
         }
     }
 
-    /// Turns away what is not signed with a secret the environment holds; there
-    /// may be several, separated by spaces, while one takes over from another.
+    /// Rejects requests without a valid signature. The environment variable can hold several
+    /// secrets separated by spaces, for rotation.
     pub(super) fn check(&self, headers: &HeaderMap, body: &[u8], now_ms: i64) -> Fallible<()> {
         let secrets = super::var(self.variable()).ok_or_else(|| {
-            tracing::error!("{} is not set, so nothing signed with it is taken", self.variable());
+            tracing::error!("{} is not set: webhooks signed with it are rejected", self.variable());
             Fault::new(503, "this is not set up")
         })?;
         self.check_with(&secrets, headers, body, now_ms)
     }
 
     pub(super) fn check_with(&self, secrets: &str, headers: &HeaderMap, body: &[u8], now_ms: i64) -> Fallible<()> {
-        let refused = || Fault::new(401, "the signature is not right");
+        let refused = || Fault::new(401, "the signature is invalid");
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
         let (time, signatures, prefix) = match self {
             Self::Standard(_) => {
@@ -122,7 +122,7 @@ mod tests {
         mac(key, &[message.as_bytes(), BODY]).finalize().into_bytes().to_vec()
     }
 
-    /// What each service would send at `time`, signed with `secret`.
+    /// The headers each service would send at `time`, signed with `secret`.
     fn sent(time: i64, secret: &str) -> [(Signed, String, HeaderMap); 3] {
         let standard = sign(secret.as_bytes(), &format!("msg_1.{time}."));
         [
@@ -155,16 +155,16 @@ mod tests {
     }
 
     #[test]
-    fn what_is_signed_with_a_secret_we_know_is_taken() {
+    fn valid_signatures_are_accepted() {
         for (signed, secret, headers) in sent(NOW_MS / 1_000, "a-secret") {
             signed.check_with(&secret, &headers, BODY, NOW_MS).unwrap();
-            // While a new secret takes over, both do.
+            // During rotation both secrets are accepted.
             signed.check_with(&format!("{} {secret}", "bmV3"), &headers, BODY, NOW_MS).unwrap();
         }
     }
 
     #[test]
-    fn anything_else_is_not() {
+    fn invalid_signatures_are_rejected() {
         for (signed, secret, headers) in sent(NOW_MS / 1_000, "a-secret") {
             for (secret, body, now) in [
                 ("b3RoZXI=", BODY, NOW_MS),
@@ -186,8 +186,8 @@ flows: { sync: { on: plan.changed, steps: { write: } } }
 ";
 
     #[tokio::test]
-    async fn only_a_signed_webhook_starts_a_flow() {
-        // Any variable that is always set does as the secret.
+    async fn unsigned_webhooks_do_not_start_flows() {
+        // Any variable that is always set can be used as the secret.
         let secret = std::env::var("PATH").unwrap().split_whitespace().next().unwrap().to_owned();
         let app = App::new(YAML)
             .on("sync.write", async |cx: Cx| {
@@ -213,7 +213,7 @@ flows: { sync: { on: plan.changed, steps: { write: } } }
     }
 
     #[test]
-    fn a_header_that_makes_no_sense_is_refused_and_does_no_harm() {
+    fn malformed_signature_headers_are_rejected() {
         for value in ["", "t=", "t=x,v1=zz", "t=99999999999999999999,v1=00", "t=-9223372036854775808,v1=é", ",,,==="] {
             let Ok(value) = axum::http::HeaderValue::from_bytes(value.as_bytes()) else { continue };
             let headers = HeaderMap::from_iter([("stripe-signature".parse().unwrap(), value)]);

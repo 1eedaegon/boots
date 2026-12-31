@@ -1,4 +1,4 @@
-//! What version 0.2.1 kept, with runs that wait, goes on in this one.
+//! Data stored by version 0.2.1, including waiting runs, continues in this version.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -31,11 +31,11 @@ async fn starter(tester: &Tester, store: &Memory, run: &Value) -> Client {
 }
 
 #[tokio::test]
-async fn runs_of_the_version_before_go_on_to_their_end() {
+async fn runs_of_older_versions_continue() {
     let store = Arc::new(Memory::of(STORED).unwrap());
     let tester = Tester::with(shop::shop(&shop::Bank::default()), Arc::<Memory>::clone(&store));
     let (bought, buy) = run_of(&store, "buy").await;
-    // As if no time went by since.
+    // Sets the clock back to that time.
     let since = buy["started_at"].as_i64().unwrap() - tester.engine.now();
     tester.engine.ahead.store(since + 1_000, Ordering::SeqCst);
     let ann = starter(&tester, &store, &buy).await;
@@ -56,7 +56,7 @@ async fn runs_of_the_version_before_go_on_to_their_end() {
 }
 
 #[tokio::test]
-async fn an_app_without_organizations_keeps_the_same_as_before() {
+async fn stored_format_is_unchanged_without_organizations() {
     let (before, now) = (Memory::of(STORED).unwrap(), Arc::new(Memory::default()));
     let tester = Tester::with(shop::shop(&shop::Bank::default()), Arc::<Memory>::clone(&now));
     tester.someone("clerk").await.post("/raise", json!({})).await;
@@ -65,7 +65,7 @@ async fn an_app_without_organizations_keeps_the_same_as_before() {
 }
 
 #[tokio::test]
-async fn what_was_written_before_it_was_dated_counts_from_now_on() {
+async fn documents_without_a_date_get_the_current_time() {
     let store = Memory::of(STORED).unwrap();
     let (_, run) = run_of(&store, "buy").await;
     let key = Key::new(ACCOUNTS, run["by"].as_str().unwrap());

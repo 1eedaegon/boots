@@ -1,4 +1,4 @@
-//! API keys: what one gets at, and when it stops.
+//! Tests for API keys: access and expiry.
 
 #[path = "common/desk.rs"]
 mod desk;
@@ -9,7 +9,7 @@ mod shop;
 use desk::{project, tester, tester_held};
 use flow::{Answer, Client, Tester, json};
 
-/// A new key of the organization of `who`, and requests with it.
+/// A new key for the organization of `who`, and a client with it.
 async fn key(who: &Client, grade: &str) -> (Answer, Client) {
     let made = who.post(&format!("/orgs/{}/api-keys", who.org()), json!({"name": "ci", "grade": grade})).await;
     assert_eq!(made.status, 201, "{made:?}");
@@ -18,7 +18,7 @@ async fn key(who: &Client, grade: &str) -> (Answer, Client) {
 }
 
 #[tokio::test]
-async fn a_key_works_in_its_organization_without_naming_it() {
+async fn keys_imply_their_organization() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let (made, ci) = key(&ann, "member").await;
@@ -28,7 +28,7 @@ async fn a_key_works_in_its_organization_without_naming_it() {
     assert_eq!(ci.within(ann.org()).get("/project").await.status, 200);
     assert_eq!(ci.within(other.org()).get("/project").await.status, 404);
     assert_eq!(ci.get(&format!("/orgs/{}/project", other.org())).await.status, 404);
-    // The history tells the key from the person who made it.
+    // The history distinguishes the key from its creator.
     let history = ann.get(&format!("/project/{id}/history")).await;
     let by = format!("key:{}", made.body["id"].as_str().unwrap());
     assert_eq!(history.body["items"][0]["by"], json!(by));
@@ -39,7 +39,7 @@ async fn a_key_works_in_its_organization_without_naming_it() {
 }
 
 #[tokio::test]
-async fn a_key_that_was_revoked_or_ran_out_is_refused_at_once() {
+async fn revoked_and_expired_keys_are_refused() {
     let tester = tester().await;
     let ann = tester.org().await;
     let (made, ci) = key(&ann, "viewer").await;
@@ -66,7 +66,7 @@ async fn a_key_that_was_revoked_or_ran_out_is_refused_at_once() {
 }
 
 #[tokio::test]
-async fn a_key_stops_with_who_made_it() {
+async fn keys_stop_working_when_their_creator_loses_access() {
     let tester = tester().await;
     let ann = tester.org().await;
     let path = |id: &str| format!("/orgs/{}/members/{id}", ann.org());
@@ -91,7 +91,7 @@ async fn a_key_stops_with_who_made_it() {
 }
 
 #[tokio::test]
-async fn an_admins_key_ends_with_the_admin() {
+async fn keys_of_an_admin_end_when_the_admin_role_ends() {
     let tester = tester().await;
     let (ann, admin, other) = (tester.org().await, tester.admin().await, tester.admin().await);
     let (_, ci) = key(&admin.within(ann.org()), "member").await;
@@ -103,7 +103,7 @@ async fn an_admins_key_ends_with_the_admin() {
 }
 
 #[tokio::test]
-async fn there_are_only_so_many_keys() {
+async fn number_of_keys_is_limited() {
     let tester = tester().await;
     let ann = tester.org().await;
     for _ in 0..100 {
@@ -115,7 +115,7 @@ async fn there_are_only_so_many_keys() {
 }
 
 #[tokio::test]
-async fn what_a_revoked_key_was_doing_is_not_kept() {
+async fn revoking_a_key_discards_its_active_requests() {
     let (tester, held) = tester_held().await;
     let ann = tester.org().await;
     let (made, ci) = key(&ann, "member").await;
@@ -126,7 +126,7 @@ async fn what_a_revoked_key_was_doing_is_not_kept() {
 }
 
 #[tokio::test]
-async fn an_admins_key_is_no_admin() {
+async fn keys_of_admins_have_no_admin_access() {
     let tester = tester().await;
     let (ann, other) = (tester.org().await, tester.org().await);
     let admin = tester.admin().await.within(ann.org());
@@ -138,7 +138,7 @@ async fn an_admins_key_is_no_admin() {
 }
 
 #[tokio::test]
-async fn a_key_sees_its_own_runs_and_its_maker_does_not_approve_them() {
+async fn keys_see_their_own_runs_and_creators_cannot_approve_them() {
     let tester = tester().await;
     let ann = tester.org().await;
     let bob = tester.member(&ann, "owner").await;
@@ -148,7 +148,7 @@ async fn a_key_sees_its_own_runs_and_its_maker_does_not_approve_them() {
     assert_eq!((run.status, ci.get(&path).await.status, other.get(&path).await.status), (202, 200, 404));
     let own = ann.post("/delete", json!({})).await;
     assert_eq!(ci.get(&format!("/runs/{}", own.body["id"].as_str().unwrap())).await.status, 404);
-    // The same idempotency key from another sender is another request.
+    // Idempotency keys are scoped to the sender.
     assert_ne!(other.send("POST", "/delete", json!({}), Some("once")).await.body["id"], run.body["id"]);
     assert_ne!(ann.send("POST", "/delete", json!({}), Some("once")).await.body["id"], run.body["id"]);
     let yes = json!({"outcome": "yes"});
@@ -158,7 +158,7 @@ async fn a_key_sees_its_own_runs_and_its_maker_does_not_approve_them() {
 }
 
 #[tokio::test]
-async fn without_organizations_a_key_has_the_role_of_its_maker() {
+async fn keys_have_the_role_of_their_creator_without_organizations() {
     let app = shop::shop(&shop::Bank::default());
     let tester = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) => Tester::over(app, &url).await,
@@ -189,7 +189,7 @@ async fn without_organizations_a_key_has_the_role_of_its_maker() {
     }
     assert_eq!(admin.post("/api-keys", json!({"name": "ci"})).await.status, 403);
     assert_eq!(eve.delete(&format!("/api-keys/{id}")).await.status, 404);
-    // Its maker becoming an admin does not make it one.
+    // It does not become an admin key when its creator becomes an admin.
     admin.patch(&format!("/accounts/{}", ann.id), json!({"role": "admin"})).await;
     assert_eq!(ci.get("/note").await.status, 401);
     admin.patch(&format!("/accounts/{}", ann.id), json!({"role": "customer"})).await;

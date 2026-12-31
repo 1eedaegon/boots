@@ -51,7 +51,7 @@ impl Engine {
         let work = async move {
             if let Err(fault) = work(engine).await {
                 // The run is still due and will be picked up again.
-                tracing::warn!(run, error = fault.message, "a run was put off");
+                tracing::warn!(run, error = fault.message, "a run was postponed");
             }
             drop(busy);
         }

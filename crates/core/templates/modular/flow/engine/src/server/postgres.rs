@@ -1,4 +1,4 @@
-//! Keeps everything in PostgreSQL: documents, events, and what was used.
+//! The PostgreSQL store: documents, events and usage.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -13,27 +13,26 @@ use crate::run::RUNS;
 use crate::store::{Batch, Doc, Event, Key, Listed, Old, Store, StoreError, Stored, Told, What};
 use crate::usage::{HOUR_MS, Usage, UsageHour};
 
-/// Any number that says "these tables", so that two processes that start
-/// together make them once.
+/// An arbitrary lock id for creating the tables, so that only one process does so at a time.
 const MAKING: i64 = 0x666c_6f77;
-/// Any other. Who writes events shares it, who reads them all has it alone: so
-/// none with a lower `seq` is still to come when one is read.
+/// Another lock id. Writers of events take it shared, readers of all events take it exclusively. A
+/// reader then never misses an event with a lower `seq` that is committed later.
 const TELLING: i64 = MAKING + 1;
-/// Any other, with what `ALONE` adds. Who adds up what was used has it, so the hours change in
+/// Another lock id, combined with `ALONE`. Held while summing usage, so that the hours change in
 /// the order of `changed`.
 const ADDING: i64 = MAKING + 2;
-/// How many connections a process opens at most, unless it is told.
+/// The default maximum number of connections per process.
 pub(super) const CONNECTIONS: u32 = 10;
-/// How long a connection has to answer before it is used. One may have died unnoticed while the
-/// process was stopped, as it is between requests in some places.
+/// The timeout for checking a connection before use. It may have been lost while the process was
+/// suspended, as some platforms do between requests.
 const ALIVE: Duration = Duration::from_secs(1);
 
-/// What PostgreSQL says when a lock was not to be had in time, and how often it is tried again.
+/// The PostgreSQL error code for a lock timeout, and the number of attempts.
 const LOCKED: &str = "55P03";
 const MAKING_TRIES: u32 = 15;
 
-/// Gives the documents of a version before the time at which this runs, without writing them. Nobody
-/// gets at the table meanwhile, so this is committed before the indexes are made.
+/// Adds the column `at` to the table of an older version, with the current time and without
+/// rewriting rows. It locks the table, so it is committed before the indexes are created.
 const DATED: &str = r"
 do $$ begin
     if to_regclass('flow_docs') is not null
@@ -43,7 +42,7 @@ do $$ begin
 end $$;
 ";
 
-/// Making an index keeps others from writing, not from reading: about 2 s for a million documents.
+/// Creating an index blocks writes but not reads: about 2 s for a million documents.
 const TABLES: &str = r#"
 create table if not exists flow_docs (
     kind text collate "C" not null,
@@ -108,10 +107,10 @@ do $$ begin
 end $$;
 "#;
 
-/// One statement, so one trip. What was read is locked for others to read, what
-/// is written is locked whole, each only if it still has its version; nobody
-/// waits for a lock, as whoever holds it is about to change that version. If
-/// something new turns out to be there already, dividing by zero takes it all back.
+/// A single statement, so one round trip. Rows that were read are locked shared, rows to write are
+/// locked exclusively, and only if they still have the expected version. Locked rows are skipped
+/// instead of waited for, because their version is about to change. If a new document already
+/// exists, a division by zero rolls everything back.
 const COMMIT: &str = r"
 with shared as materialized (
     select 1 from unnest($1::text[], $2::text[], $3::bigint[]) as e(kind, id, version)
@@ -146,9 +145,9 @@ with shared as materialized (
 select held.ok and 1 / (case when (select count(*) from put) = cardinality($7::text[]) then 1 else 0 end) = 1
 from held";
 
-/// Deletes documents that are over, and keeps that they were there: version and all, as a request
-/// that read one meanwhile is not to take a new one for it. Of what others remove, it takes none.
-/// $5 is the flow if only its runs are meant.
+/// Removes old documents but keeps their id and version, so that a transaction that read one cannot
+/// mistake a new document for it. Rows locked by another server are skipped. $5 is a flow if only
+/// its runs should be removed.
 const REMOVE_DOCS: &str = r"
 update flow_docs d set body = null, due_at = null, version = d.version + 1, at = $4
 from (
@@ -165,7 +164,7 @@ delete from flow_docs d using (
     limit $3 for update skip locked
 ) old where d.kind = old.kind and d.id = old.id";
 
-/// Only looks at the first ones, as they are told in the order of time.
+/// Only checks the first rows, since events are ordered by time.
 const REMOVE_EVENTS: &str = r"
 delete from flow_events e using (select seq, at from flow_events order by seq limit $2) old
 where e.seq = old.seq and old.at < $1";
@@ -175,7 +174,7 @@ delete from flow_usage u using (
     select owner, key from flow_usage where added_at < $1 limit $2 for update skip locked
 ) old where u.owner = old.owner and u.key = old.key";
 
-/// In the order of their keys, so that two servers that write the same ones do not wait for each other.
+/// Ordered by key, so that two servers writing the same rows do not deadlock.
 const RECORD: &str = r"
 insert into flow_usage (owner, key, metric, amount, at)
 select * from unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::bigint[]) as u(owner, key, metric, amount, at)
@@ -183,7 +182,7 @@ order by u.owner, u.key
 on conflict (owner, key) do nothing
 returning owner, key";
 
-/// For these tables only: another app may be in another schema of the same database.
+/// The lock includes the table id, because another app may use another schema of the same database.
 const ALONE: &str = "select pg_try_advisory_xact_lock($1 + 'flow_usage'::regclass::oid::bigint)";
 
 const ADD_UP: &str = r"
@@ -202,7 +201,8 @@ with taken as materialized (
 )
 select count(*) from added";
 
-/// One statement, so that a record is seen either as such or in its hour.
+/// A single statement, so that a record is counted either individually or in its hour, but not
+/// twice.
 const USED: &str = r"
 select least(coalesce(sum(amount), 0), 9223372036854775807)::bigint from (
     select amount from flow_usage_hours where owner = $1 and metric = $2 and hour >= $3
@@ -218,10 +218,10 @@ impl From<sqlx::Error> for StoreError {
     }
 }
 
-/// Whether `error` says that others were at the same rows, not that anything is wrong.
+/// Whether `error` is a conflict with another transaction and not a failure.
 fn raced(error: &sqlx::Error) -> bool {
     let code = error.as_database_error().and_then(|error| error.code());
-    // Division by zero, as COMMIT does; serialization failure, deadlock.
+    // Division by zero (from COMMIT), serialization failure, deadlock.
     code.is_some_and(|code| ["22012", "40001", "40P01"].contains(&code.as_ref()))
 }
 
@@ -242,8 +242,8 @@ impl Postgres {
     async fn open(to: PgConnectOptions, connections: u32) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(connections)
-            // The pool's own test waits for as long as a request may take. An error, unlike `false`,
-            // drops the connection without a goodbye, which would wait as well.
+            // The built-in test of the pool has no short timeout. Returning an error instead of
+            // `false` drops the connection without a graceful close, which would also block.
             .test_before_acquire(false)
             .before_acquire(|connection, _| {
                 Box::pin(async {
@@ -267,8 +267,8 @@ impl Postgres {
     }
 }
 
-/// Runs `sql` while no other server does, however long it takes. It does not wait long for a
-/// table, as all others at the table would wait behind it.
+/// Runs `sql` while holding the lock, without a time limit. It uses a short lock timeout for
+/// tables, because all later queries on the table would queue behind it.
 async fn make(pool: &PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
     let mut making = pool.begin().await?;
     raw_sql("set local statement_timeout = 0").execute(&mut *making).await?;
@@ -278,7 +278,7 @@ async fn make(pool: &PgPool, sql: &'static str) -> Result<(), sqlx::Error> {
     making.commit().await
 }
 
-/// The kinds, ids and versions of `expected`, each on its own.
+/// Splits `expected` into kinds, ids and versions.
 fn unzip(expected: Vec<(Key, i64)>) -> ((Vec<String>, Vec<String>), Vec<i64>) {
     expected.into_iter().map(|(key, version)| ((key.kind, key.id), version)).unzip()
 }
@@ -317,7 +317,8 @@ impl Store for Postgres {
             let Batch { expect, mut put, events } = batch;
             let writes: HashSet<Key> = put.iter().map(|(key, _)| key.clone()).collect();
             let (there, not_there): (Vec<_>, Vec<_>) = expect.into_iter().partition(|(_, version)| *version > 0);
-            // What was read and was not there is kept as such, so that it can be locked.
+            // Missing documents that were read are stored as empty ones, so that they can be
+            // locked.
             let nothing = not_there.into_iter().filter(|(key, _)| !writes.contains(key));
             put.extend(nothing.map(|(key, _)| (key, Doc::default())));
             let (taken, shared): (Vec<_>, Vec<_>) = there.into_iter().partition(|(key, _)| writes.contains(key));
@@ -356,7 +357,8 @@ impl Store for Postgres {
 
     fn list<'a>(&'a self, of: Listed<'a>) -> Stored<'a, Vec<(String, Doc)>> {
         Box::pin(async move {
-            // Only what is asked for is in the statement, so that each is planned for the index it needs.
+            // The statement only contains the given filters, so that the planner can choose the
+            // right index.
             let mut sql = QueryBuilder::new(
                 "select id, version, owner, body, due_at, at from flow_docs where body is not null and kind = ",
             );
@@ -447,7 +449,7 @@ impl Store for Postgres {
                 .await?;
             let new = rows.iter().map(|row| Ok((row.try_get("owner")?, row.try_get("key")?)));
             let mut new: HashSet<(String, String)> = new.collect::<Result<_, sqlx::Error>>()?;
-            // Of two with one key that came together, one is new.
+            // If two records in a batch have the same key, one is new.
             Ok(usages.into_iter().map(|one| new.remove(&(one.owner, one.key))).collect())
         })
     }
@@ -495,7 +497,7 @@ mod tests {
 
     use super::*;
 
-    /// Passes on what comes to it for the database, until it is told that those there now are dead.
+    /// A proxy to the database that can stop responding on its existing connections.
     async fn line_to(database: String, dead: tokio::sync::watch::Receiver<u32>) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -507,7 +509,7 @@ mod tests {
                     let mut there = tokio::net::TcpStream::connect(database).await.unwrap();
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut here, &mut there) => {}
-                        // Nobody is told: what is sent is not answered.
+                        // The connections stay open, but nothing is answered.
                         _ = dead.changed() => std::future::pending().await,
                     }
                 });
@@ -517,13 +519,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_connection_that_died_in_its_sleep_does_not_hold_up_a_request() {
+    async fn dead_connections_do_not_block_requests() {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
         let to: PgConnectOptions = url.parse().unwrap();
         let (kill, dead) = tokio::sync::watch::channel(0);
         let port = line_to(format!("{}:{}", to.get_host(), to.get_port()), dead).await;
         let store = Postgres::open(to.host("127.0.0.1").port(port), 1).await.unwrap();
-        // It is asked once more as it goes back to the pool.
+        // It is checked again when it is returned to the pool.
         while store.0.num_idle() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -533,7 +535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_supabase_whoever_has_the_public_key_reads_nothing() {
+    async fn supabase_anon_role_cannot_read_tables() {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
         let mut admin = PgConnection::connect(&url).await.unwrap();
         // Another test run may have made it.
@@ -554,7 +556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn servers_that_add_up_at_once_count_each_record_once() {
+    async fn concurrent_servers_sum_each_record_once() {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
         let store = Postgres::connect_apart(&url).await.unwrap();
         for part in 0..4 {
@@ -572,12 +574,12 @@ mod tests {
         assert_eq!((hours.len(), hours.iter().map(|hour| hour.amount).sum::<i64>()), (5, 2_000));
         assert!(hours.windows(2).all(|two| two[0].changed < two[1].changed));
         assert_eq!(store.used("acme", "tokens", 3 * HOUR_MS).await.unwrap(), 800);
-        // None is left to be added.
+        // No records are left to sum.
         assert_eq!(store.add_up(5, 100).await.unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn servers_that_remove_at_once_remove_each_once_and_no_more_than_asked() {
+    async fn concurrent_servers_remove_each_row_once_within_the_limit() {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
         let store = Postgres::connect_apart(&url).await.unwrap();
         let run = |nth: i64| {
@@ -600,7 +602,7 @@ mod tests {
         assert_eq!(a + b + c, 370);
         let left = store.list(Listed { kind: RUNS, limit: 2_000, ..Listed::default() }).await.unwrap();
         assert_eq!(left.len(), 600);
-        // Whoever read one before does not take a new one for it.
+        // A transaction that read the old document must not commit against the new one.
         let (key, doc) = run(0);
         let late = Batch { expect: vec![(key, 1)], put: vec![(Key::new("x", "y"), doc)], ..Batch::default() };
         assert!(!store.commit(late).await.unwrap());
@@ -609,7 +611,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tables_of_a_version_before_get_what_is_new() {
+    async fn tables_of_older_versions_are_migrated() {
         let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
         let store = Postgres::connect_apart(&url).await.unwrap();
         let before = "drop index flow_docs_old, flow_docs_removed; alter table flow_docs drop column at;
@@ -619,7 +621,7 @@ mod tests {
             make(&store.0, sql).await.unwrap();
         }
         let doc = store.get(&[Key::new(RUNS, "r")]).await.unwrap().remove(0);
-        // As if it was written when the column came.
+        // Dated with the time when the column was added.
         assert!((millis() - doc.at).abs() < 60_000, "{doc:?}");
         for sql in [DATED, TABLES] {
             make(&store.0, sql).await.unwrap();

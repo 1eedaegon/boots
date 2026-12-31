@@ -1,4 +1,4 @@
-//! One run of a flow, as it is kept.
+//! A stored run of a flow.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -8,20 +8,20 @@ use crate::access::Member;
 use crate::spec::Step;
 use crate::tx::Author;
 
-/// Where runs are kept.
+/// The document kind of runs.
 pub(crate) const RUNS: &str = "_run";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
-    /// Something of it is being done.
+    /// A step is running.
     Running,
-    /// It waits for a signal or a person.
+    /// Waiting for a signal or a person.
     Waiting,
     Done,
-    /// A step failed, and what was done before it is being undone.
+    /// A step failed, and earlier steps are being undone.
     Undoing,
-    /// A step failed, and nothing of it is left.
+    /// A step failed, and earlier steps were undone.
     Failed,
 }
 
@@ -39,7 +39,7 @@ pub enum StepState {
     Running,
     Waiting,
     Done,
-    /// Nothing led to it.
+    /// Its conditions were not met.
     Skipped,
     Failed,
     Undoing,
@@ -56,10 +56,10 @@ pub struct StepRun {
     pub out: Value,
     #[serde(skip_serializing_if = "is_zero")]
     pub attempt: u32,
-    /// When it is given up on, or tried again.
+    /// When it times out or is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_at: Option<i64>,
-    /// Whether the call is still to be made, by a process that works.
+    /// Whether the call is left for a process that runs calls.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub left: bool,
 }
@@ -73,14 +73,14 @@ pub struct Run {
     pub flow: String,
     pub by: String,
     pub role: String,
-    /// The organization it runs for, and what whoever started it was there.
+    /// The organization of the run, and the starter's grade in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<Member>,
-    /// The API key that started it, which `by` made.
+    /// The API key that started it, created by `by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// What the run is about: the `{id}` of its route, the record its event
-    /// tells of, or else the run's own id.
+    /// The id the run is about: the `{id}` of the route, the record of the event, or the id of the
+    /// run.
     pub about: String,
     pub params: IndexMap<String, String>,
     pub input: Value,
@@ -88,10 +88,9 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub steps: IndexMap<String, StepRun>,
-    /// The steps as they were when the run started: a run goes on as it began,
-    /// whatever `app.yaml` says by then.
+    /// The steps at the time the run started. Later changes of `app.yaml` do not affect it.
     pub plan: Vec<Step>,
-    /// How many events led to it, one after another.
+    /// The length of the chain of events that led to it.
     pub depth: u32,
     pub started_at: i64,
 }
@@ -105,7 +104,7 @@ impl Run {
         self.member.as_ref().map(|member| member.org.as_str())
     }
 
-    /// Who writes when the run `run_id` does.
+    /// The author of writes by the run `run_id`.
     pub fn author(&self, run_id: &str) -> Author {
         Author {
             by: self.by.clone(),
@@ -115,8 +114,8 @@ impl Run {
         }
     }
 
-    /// When it is to be looked at next: soon if it goes on, at the first
-    /// timeout if it waits, never once it ended.
+    /// When it is due next: soon while it is running, at the first timeout while it waits, never
+    /// after it ended.
     pub fn due_at(&self) -> Option<i64> {
         if self.state.ended() {
             return None;

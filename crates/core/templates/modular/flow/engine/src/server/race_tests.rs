@@ -1,4 +1,5 @@
-//! Someone who signed up with the address of another, and is quick.
+//! An attacker who signed up with the address of someone else and sends requests at the critical
+//! moment.
 
 use std::pin::pin;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use crate::usage::{Usage, UsageHour};
 const ANN: &str = "ann@example.com";
 const EVES: &str = "a password of Eve";
 
-/// Holds back the nth read of an account until it is let go.
+/// Blocks the nth read of an account until released.
 #[derive(Default)]
 struct Held {
     memory: Memory,
@@ -65,7 +66,7 @@ impl Store for Held {
     }
 }
 
-/// How `path` is answered to Eve if Ann resets the password of the account while it is done.
+/// The response to Eve's request to `path` when Ann resets the password of the account during it.
 async fn answered_across_a_reset(yaml: &str, path: &str, body: Value) -> u16 {
     let store = Arc::new(Held::default());
     let tester = Tester::with(App::new(yaml), Arc::<Held>::clone(&store));
@@ -80,12 +81,12 @@ async fn answered_across_a_reset(yaml: &str, path: &str, body: Value) -> u16 {
     anyone.post("/password/forgot", json!({"email": ANN})).await;
     let link = json!({"token": tester.link(ANN, "reset").unwrap(), "password": "a password of Ann"});
     let path = path.replace("{org}", eve.org());
-    // The first read finds that Eve is signed in; Ann comes before the second.
+    // The first read sees Eve signed in. Ann resets the password before the second.
     store.nth.store(2, Ordering::SeqCst);
     let mut asks = pin!(eve.asked("POST", &path, &body, None));
     let over = tokio::select! {
         () = store.held.notified() => None,
-        // It did not look again.
+        // The account was not read a second time.
         answer = &mut asks => Some(answer),
     };
     store.nth.store(0, Ordering::SeqCst);
@@ -106,7 +107,7 @@ async fn signs_in(anyone: &Client, password: &str) {
 }
 
 #[tokio::test]
-async fn nothing_outlasts_a_reset_that_comes_meanwhile() {
+async fn concurrent_password_reset_revokes_everything() {
     const ALONE: &str = "name: p\nroles: [user]\n";
     const ORGS: &str = "name: p\nroles: [user]\norgs: [owner, member]\n";
     let password = json!({"old": EVES, "new": "another of Eve"});

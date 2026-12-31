@@ -1,5 +1,5 @@
-//! One piece of work on the store: what it read, with the versions it saw, and
-//! what it will write, committed together or not at all.
+//! A transaction on the store: the documents read, with their versions, and the writes. Committed
+//! atomically or not at all.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,35 +12,34 @@ use crate::store::{Batch, Doc, Event, Key, Store, StoreError, fits};
 pub(crate) struct Tx {
     store: Arc<dyn Store>,
     pub now: i64,
-    /// Every document read, as it was.
+    /// Documents as they were read.
     read: HashMap<Key, Doc>,
-    /// Every document written, as it will be.
+    /// Documents to write.
     written: HashMap<Key, Doc>,
     events: Vec<Told>,
-    /// Whether the store failed under it, so that whatever came of it is not to
-    /// be believed.
+    /// Whether the store failed during it. Its results are then invalid.
     pub broken: bool,
 }
 
-/// What a piece of work was to write at some moment, to go back to.
+/// A savepoint of the pending writes.
 pub(crate) struct Mark(HashMap<Key, Doc>, Vec<Told>);
 
-/// An event, and who told of it.
+/// An event and its author.
 #[derive(Clone)]
 pub(crate) struct Told {
     pub event: Event,
     pub author: Author,
 }
 
-/// Who writes, for the events that tell of it.
+/// The author of writes, used in events.
 #[derive(Clone, Default)]
 pub(crate) struct Author {
     /// The account.
     pub by: String,
-    /// The API key, if it was one of that account.
+    /// The API key of that account, if one was used.
     pub key: Option<String>,
     pub run: Option<String>,
-    /// The organization it is done for.
+    /// The organization of the write.
     pub org: Option<String>,
 }
 
@@ -49,13 +48,13 @@ impl Tx {
         Self { store, now, read: HashMap::new(), written: HashMap::new(), events: Vec::new(), broken: false }
     }
 
-    /// The document under `key`, as this work has it by now.
+    /// The document under `key`, including pending writes.
     pub async fn get(&mut self, key: &Key) -> Result<Doc, StoreError> {
         if let Some(doc) = self.written.get(key).or_else(|| self.read.get(key)) {
             return Ok(doc.clone());
         }
         if !key.fits() {
-            return Err(StoreError::Unfit("an id is too long, or has a zero byte in it"));
+            return Err(StoreError::Unfit("an id is too long or contains a zero byte"));
         }
         let found = self.store.get(std::slice::from_ref(key)).await.inspect_err(|_| self.broken = true)?;
         let doc = found.into_iter().next().unwrap_or_default();
@@ -63,7 +62,7 @@ impl Tx {
         Ok(doc)
     }
 
-    /// Reads all of `keys` that were not read yet, in one trip to the store.
+    /// Reads all of `keys` that were not read yet, in one round trip.
     pub async fn look_at(&mut self, keys: &[Key]) -> Result<(), StoreError> {
         let seen = |key: &&Key| self.written.contains_key(key) || self.read.contains_key(key) || !key.fits();
         let new: Vec<Key> = keys.iter().filter(|key| !seen(key)).cloned().collect();
@@ -75,7 +74,7 @@ impl Tx {
         Ok(())
     }
 
-    /// Writes `body` under `key`, whatever it held; none deletes it.
+    /// Replaces the document under `key` with `body`; none deletes it.
     pub async fn put(
         &mut self,
         key: Key,
@@ -90,8 +89,8 @@ impl Tx {
         Ok(())
     }
 
-    /// Writes a record, telling of it: `note.created`, `note.updated`, `note.deleted`.
-    /// A new one belongs to `owner`.
+    /// Writes a record and its event: `note.created`, `note.updated`, `note.deleted`. A new one
+    /// belongs to `owner`.
     pub async fn put_record(
         &mut self,
         key: Key,
@@ -135,12 +134,12 @@ impl Tx {
         Mark(self.written.clone(), self.events.clone())
     }
 
-    /// Forgets what was to be written since `mark`, but not what was read.
+    /// Discards writes since `mark`, but keeps the reads.
     pub fn back_to(&mut self, mark: Mark) {
         (self.written, self.events) = (mark.0, mark.1);
     }
 
-    /// Commits it all; false if something it read has changed since.
+    /// Commits everything. False if something it read has changed.
     pub async fn commit(self) -> Result<bool, StoreError> {
         if self.written.is_empty() && self.events.is_empty() {
             return Ok(true);
