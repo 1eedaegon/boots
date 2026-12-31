@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/1eedaegon/boots/compare/boots-core-v0.2.1...boots-core-v0.2.2) - 2026-12-31
+
+### Added
+
+- add structured logs, metrics and a readiness route
+- remove old runs, keys and events as app.yaml says
+- record what organizations use, for limits and billing
+- let an organization sign its members in with its own OpenID Connect provider
+- sign in with OpenID Connect providers such as Google
+- reset passwords, confirm addresses and invite by mail
+- send mail from flows, over SMTP or a sender of the app
+- API keys for programs
+- organizations with members, grades and invitations
+- let webhooks start flows
+- add boots upgrade to replace the engine in existing apps
+
+### Fixed
+
+- ask a provider once per sign-in, and keep unconfirmed accounts out of organizations
+- name what the settings of the native plugins need
+- end what an account made before its address was confirmed, and limit mail
+- print mail only when SMTP_URL is `print`, as boots dev sets it
+- end API keys and invitations for good, found in review
+- close gaps between organizations found in review
+
+### Other
+
+- correct comments and messages after review
+- do not assume that every summing call gets the lock
+- use plain wording in comments, messages and test names
+- use plain wording in the README files and the guide
+- a handler is not given the email that a provider names
+- Merge branch 'account-mail' into oidc
+- wait for the request and not for a time
+- do not wait for ever
+- Merge branch 'api-keys' into mail
+- Merge branch 'organizations' into api-keys
+
 ## [0.2.1](https://github.com/1eedaegon/boots/compare/boots-core-v0.2.0...boots-core-v0.2.1) - 2026-12-28
 
 ### Added
