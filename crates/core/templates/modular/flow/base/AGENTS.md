@@ -322,6 +322,18 @@ server.within(100_000, &org, "tokens", since).await?;                  // or 402
 - To measure it on your database: `DATABASE_URL=... cargo run --release -p flow --example usage --features load`.
 - Tests: `tester.record(Usage::new(org, "tokens", 5, "key"))`, `tester.used(org, "tokens", 0)`.
 
+## Logs and metrics
+
+- A request is logged by its route, status and time, never with its path, query, headers or body. What handlers log and what goes wrong
+  in a step has `run`, `flow`, `step` and `org`, and the id of the request that led to it. The answer has that id as `x-request-id`; one that a proxy sent is kept.
+- In a handler: `use flow::tracing;`, then `tracing::info!(count, "sent")`. The text of an error is logged as well, also of one passed on with `?`.
+  Put no passwords, tokens or personal data in either. A `reqwest` error contains the URL: use `.without_url()` if that has a secret.
+- `METRICS_ADDRESS=127.0.0.1:9090` serves `/metrics`: `flow_requests_total`, `flow_request_seconds`, `flow_runs_total` (`done`, `failed`),
+  `flow_retries_total`, `flow_races_total`, `flow_runs_overdue`, `flow_database_up`. It is not among the routes of the app.
+- An app with a route `/ready` of its own keeps it in place of that of the engine.
+- Traces go to an OpenTelemetry collector if `crates/server/api/Cargo.toml` has `flow = { ..., features = ["server", "otel"] }` and
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
 ## Not included
 
 Deleting an organization, file upload, push messages, full-text search. For axum routes of your own,

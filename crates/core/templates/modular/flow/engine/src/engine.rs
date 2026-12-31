@@ -17,12 +17,14 @@ use futures_util::FutureExt;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
+use tracing::Instrument;
 
 use crate::access::{Caller, Member, ORGS};
 use crate::app::{App, Handler};
 use crate::cx::{Cx, Error, Reply, refuse};
 use crate::live::Lives;
 use crate::mail::Mailer;
+use crate::meter::{Meter, RACES_LOST};
 use crate::run::{RUNS, Run, State, StepRun, StepState};
 use crate::spec::{About, After as Led, Kind, ORG, Spec, Step, TIMEOUT, Trigger};
 use crate::steps::{
@@ -81,7 +83,7 @@ impl From<StoreError> for Fault {
         if let StoreError::Unfit(why) = error {
             return Self::new(400, why);
         }
-        eprintln!("{error}");
+        tracing::error!(%error, "the store failed");
         Self::new(503, "try again in a moment")
     }
 }
@@ -110,8 +112,8 @@ pub(crate) struct Launch {
 /// What a settled run leaves to be done after it is committed.
 #[derive(Default)]
 pub(crate) struct After {
-    calls: Vec<Launch>,
-    started: Vec<String>,
+    pub(crate) calls: Vec<Launch>,
+    pub(crate) started: Vec<String>,
 }
 
 pub struct Engine {
@@ -120,6 +122,7 @@ pub struct Engine {
     mailer: Option<Arc<dyn Mailer>>,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) recorder: Recorder,
+    pub(crate) meter: Meter,
     /// When what is not kept any more is looked for next.
     pub(crate) tidied: AtomicI64,
     /// How far ahead of the machine's clock the app's is; for tests.
@@ -135,10 +138,10 @@ pub struct Engine {
 }
 
 /// Counts work in hand, so that a test can wait for it.
-struct Busy(Arc<Engine>);
+pub(crate) struct Busy(Arc<Engine>);
 
 impl Busy {
-    fn new(engine: &Arc<Engine>) -> Self {
+    pub(crate) fn new(engine: &Arc<Engine>) -> Self {
         engine.busy.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(engine))
     }
@@ -162,6 +165,7 @@ impl Engine {
             mailer,
             recorder: Recorder::new(Arc::clone(&store)),
             tidied: AtomicI64::new(0),
+            meter: Meter::new(),
             store,
             ahead: AtomicI64::new(0),
             hurried: AtomicBool::new(false),
@@ -177,7 +181,7 @@ impl Engine {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX) + self.ahead.load(Ordering::SeqCst)
     }
 
-    fn works(&self) -> bool {
+    pub(crate) fn works(&self) -> bool {
         self.works.load(Ordering::SeqCst)
     }
 
@@ -283,6 +287,11 @@ impl Engine {
         if !tx.commit().await? {
             return Ok(None);
         }
+        self.meter.ended(&run);
+        if run.state.ended() {
+            let (flow, org, error) = (&run.flow, run.org(), run.error.as_deref());
+            tracing::debug!(run = run_id, flow, org, error, state = ?run.state, "a run ended");
+        }
         // Before what follows sends anything of its own.
         self.lives.close(run_id);
         self.follow(after);
@@ -301,11 +310,20 @@ impl Engine {
                 }
                 let org = if flow.of_org { self.org_of(tx, &told).await? } else { None };
                 if flow.of_org && org.is_none() {
-                    eprintln!("flow {name}: not started, `{}` about {} is of no organization", event.name, event.id);
+                    tracing::warn!(
+                        flow = name,
+                        event = event.name,
+                        id = event.id,
+                        "not started: the event is of no organization"
+                    );
                     continue;
                 }
                 if depth >= DEEPEST {
-                    eprintln!("flow {name}: not started, {DEEPEST} events have led to one another");
+                    tracing::warn!(
+                        flow = name,
+                        event = event.name,
+                        "not started: {DEEPEST} events have led to one another"
+                    );
                     continue;
                 }
                 let member = org.map(|org| Member { org, grade: String::new() });
@@ -347,45 +365,6 @@ impl Engine {
         Ok(if doc.version == 0 { org.clone() } else { Some(if kind == ORG { key.id } else { doc.owner }) })
     }
 
-    pub(crate) fn follow(self: &Arc<Self>, after: After) {
-        for launch in after.calls {
-            self.in_background(move |engine| async move { engine.call(launch).await });
-        }
-        self.take_up(after.started);
-    }
-
-    /// Goes on with each of `runs` in the background, if this process works.
-    pub(crate) fn take_up(self: &Arc<Self>, runs: Vec<String>) {
-        if !self.works() {
-            return;
-        }
-        for run_id in runs {
-            self.in_background(move |engine| async move {
-                let advanced = engine.advance(&run_id).await;
-                if advanced.as_ref().is_err_and(|fault| fault.status != 503) {
-                    engine.put_off(&run_id).await?;
-                }
-                advanced.map(|_| ())
-            });
-        }
-    }
-
-    fn in_background<F, Fut>(self: &Arc<Self>, work: F)
-    where
-        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
-        Fut: Future<Output = Fallible<()>> + Send + 'static,
-    {
-        let busy = Busy::new(self);
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(fault) = work(engine).await {
-                // The run is still due, so it is taken up again.
-                eprintln!("a run was put off: {}", fault.message);
-            }
-            drop(busy);
-        });
-    }
-
     /// Takes the run as far as it goes now.
     pub(crate) async fn advance(self: &Arc<Self>, run_id: &str) -> Fallible<Option<Run>> {
         self.change(run_id, |_, _| Ok(true)).await
@@ -393,7 +372,7 @@ impl Engine {
 
     /// Has a run that will not go on, whatever the reason, looked at less often,
     /// so that many of them do not keep the others from their turn.
-    async fn put_off(&self, run_id: &str) -> Fallible<()> {
+    pub(crate) async fn put_off(&self, run_id: &str) -> Fallible<()> {
         let mut tx = self.tx();
         let key = Key::new(RUNS, run_id);
         let doc = tx.get(&key).await?;
@@ -589,7 +568,15 @@ impl Engine {
                     match answer {
                         Ok(_) => set(run, step, StepRun { state: StepState::Undone, ..at }),
                         Err(error) => {
-                            eprintln!("run {run_id}: `{}` was not undone: {}", step.name, error.message);
+                            let (flow, step_name, org) = (&run.flow, &step.name, run.org());
+                            tracing::error!(
+                                run = run_id,
+                                flow,
+                                step = step_name,
+                                org,
+                                error = error.message,
+                                "not undone"
+                            );
                             let mut tx = tx.lock().await;
                             tx.back_to(mark);
                             stuck(run_id, run, step, &mut tx);
@@ -664,7 +651,8 @@ impl Engine {
     ) -> Result<(), Error> {
         let made = run.steps.get(&step.name).map_or(1, |at| at.attempt.max(1));
         if made > step.retry {
-            eprintln!("run {run_id}: `{}` was tried {made} times: {why}", step.name);
+            let (flow, org) = (&run.flow, run.org());
+            tracing::error!(run = run_id, flow, step = step.name, org, attempt = made, error = why, "tried enough");
             return Err(Error { message: why.to_owned(), refused: false });
         }
         let wait = FIRST_BACKOFF_MS.saturating_mul(1 << (made - 1).min(20)).min(LONGEST_BACKOFF_MS);
@@ -704,8 +692,12 @@ impl Engine {
             recorded: Arc::default(),
         };
         let work = AssertUnwindSafe(async { handler(cx).await }).catch_unwind();
-        let answer =
-            work.await.unwrap_or_else(|_| Err(Error { message: format!("`{name}` panicked"), refused: false }))?;
+        let (flow, org) = (&run.flow, run.org());
+        let span = tracing::error_span!("step", run = run_id, flow, step = step.name, org, attempt, undo);
+        let answer = work
+            .instrument(span)
+            .await
+            .unwrap_or_else(|_| Err(Error { message: format!("`{name}` panicked"), refused: false }))?;
         fits(&answer.out)?;
         Ok(answer)
     }
@@ -722,6 +714,7 @@ async fn sound(tx: &Arc<Mutex<Tx>>) -> Fallible<()> {
 
 /// Waits a little after losing a race, longer the more were lost.
 pub(crate) async fn lost(race: u32) {
+    RACES_LOST.inc();
     let most = 1_u64 << race.min(6);
     let mut byte = [0_u8; 1];
     let _ = getrandom::fill(&mut byte);
@@ -734,6 +727,11 @@ pub(crate) fn new_id(now: i64) -> String {
     // Without chance there are no tokens either: the process does not go on.
     getrandom::fill(&mut chance).expect("the system gives randomness");
     format!("{now:011x}{:016x}", u64::from_be_bytes(chance))
+}
+
+/// Whether `text` has the form of `new_id`.
+pub(crate) fn is_id(text: &str) -> bool {
+    text.len() == 27 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) async fn load(tx: &mut Tx, run_id: &str) -> Fallible<Option<Run>> {

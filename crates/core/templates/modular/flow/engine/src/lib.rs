@@ -14,12 +14,14 @@ mod access;
 mod answers;
 mod api_key;
 mod app;
+mod background;
 mod cx;
 mod engine;
 mod fields;
 mod letter;
 mod live;
 mod mail;
+mod meter;
 mod run;
 #[cfg(feature = "server")]
 mod server;
@@ -40,6 +42,9 @@ pub use mail::{Mail, Mailer};
 pub use serde_json::{Value, json};
 pub use sso::Sso;
 pub use store::{Memory, Store};
+/// For what handlers log: `use flow::tracing;` and `tracing::info!(count, "sent")`. The run, flow and
+/// step are there already.
+pub use tracing;
 pub use usage::{Usage, UsageHour};
 
 #[cfg(feature = "server")]

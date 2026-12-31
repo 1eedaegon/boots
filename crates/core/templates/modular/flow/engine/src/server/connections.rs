@@ -200,7 +200,7 @@ pub(super) async fn connect(State(api): Shared, headers: HeaderMap, given: Given
     };
     api.engine.committed(tried).await?;
     sign_ins.of_orgs.is_there(&new.issuer).await.map_err(|error| {
-        eprintln!("provider of organization {org}: {error}");
+        tracing::warn!(org, error, "the provider of an organization is not there");
         Fault::new(400, "there is no provider of OpenID Connect at this issuer")
     })?;
     let secret = new.client_secret.as_ref().map(|secret| api.auth.signer.sealed(&sealed_as(org), secret));

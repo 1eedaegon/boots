@@ -23,6 +23,17 @@ spec:
               containerPort: 8080
           readinessProbe:
             httpGet:
+              path: /ready
+              port: http
+            timeoutSeconds: 5
+          # The server listens after it has updated its tables, which can take minutes on a large database.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            failureThreshold: 90
+          livenessProbe:
+            httpGet:
               path: /health
               port: http
 ---

@@ -179,9 +179,14 @@ impl App {
     /// The words of the app, or those of the engine with the app's name in them.
     pub(crate) fn words(&self) -> Words {
         self.words.clone().unwrap_or_else(|| {
-            let name = Spec::parse(&self.yaml).map(|spec| spec.name).unwrap_or_default();
+            let name = self.name();
             Arc::new(move |to, letter, link| worded(&name, to, letter, link))
         })
+    }
+
+    /// The one in `app.yaml`.
+    pub(crate) fn name(&self) -> String {
+        Spec::parse(&self.yaml).map(|spec| spec.name).unwrap_or_default()
     }
 
     pub(crate) fn has_orgs(&self) -> bool {

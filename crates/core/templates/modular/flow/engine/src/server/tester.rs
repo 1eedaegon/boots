@@ -35,7 +35,7 @@ const TEST_URL: &str = "https://app.test";
 pub struct Tester {
     pub(super) engine: Arc<Engine>,
     pub(super) auth: Arc<Auth>,
-    router: Router,
+    pub(super) router: Router,
     mails: Outbox,
 }
 
@@ -53,7 +53,7 @@ impl Mailer for Outbox {
 /// Someone signed in.
 pub struct Client {
     pub id: String,
-    token: String,
+    pub(super) token: String,
     /// The organization it asks for; empty if none.
     org: String,
     engine: Arc<Engine>,
